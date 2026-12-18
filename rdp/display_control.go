@@ -1,0 +1,449 @@
+package rdp
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"sync"
+
+	"github.com/orkuhh/gordp/protocol/drdynvc"
+	"github.com/orkuhh/gordp/protocol/mcs"
+	"github.com/orkuhh/gordp/protocol/rdpedisp"
+)
+
+// DisplayControlHandler manages the display control dynamic channel
+type DisplayControlHandler struct {
+	client           *Client
+	drdynvcChannelID uint16 // Static channel ID for drdynvc
+	dispChannelID    uint32 // Dynamic channel ID for display control
+	caps             *rdpedisp.CapsPDU
+	drdynvcVersion   uint16
+	ready            bool
+	mu               sync.Mutex
+	sendMu           sync.Mutex // serializes multi-chunk sends on DRDYNVC
+
+	// Pending resize request
+	pendingWidth  uint32
+	pendingHeight uint32
+	hasPending    bool
+
+	// gfxChannelID is the graphics pipeline's channel, when open.
+	gfxChannelID  uint32
+	gfxOpenedOnce bool
+	// Reusable reassembly buffer for the high-frequency graphics pipeline
+	// channel (reader goroutine only; zero steady-state allocs per frame).
+	gfxReasm  []byte
+	gfxTotal  int
+	gfxActive bool
+	// partial holds the messages arriving in pieces for non-gfx channels.
+	partial map[uint32]*partialMessage
+}
+
+type partialMessage struct {
+	data  []byte
+	total int
+}
+
+func (h *DisplayControlHandler) graphicsChannel() uint32 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gfxChannelID
+}
+
+// NewDisplayControlHandler creates a new display control handler
+func NewDisplayControlHandler(client *Client) *DisplayControlHandler {
+	return &DisplayControlHandler{
+		client: client,
+	}
+}
+
+// Initialize sets up the display control handler
+func (h *DisplayControlHandler) Initialize(drdynvcChannelID uint16) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.drdynvcChannelID = drdynvcChannelID
+	h.ready = false
+}
+
+// HandleDRDYNVC processes DRDYNVC channel data
+func (h *DisplayControlHandler) HandleDRDYNVC(data []byte) error {
+	if len(data) < 1 {
+		return fmt.Errorf("empty DRDYNVC data")
+	}
+
+	cmd, cbChID, remaining, err := drdynvc.ParsePDU(data)
+	if err != nil {
+		return err
+	}
+
+	switch cmd {
+	case drdynvc.CmdCapability:
+		return h.handleCaps(data)
+	case drdynvc.CmdCreate:
+		return h.handleCreateRequest(cbChID, remaining)
+	case drdynvc.CmdData, drdynvc.CmdDataFirst:
+		return h.handleData(cbChID, remaining, cmd == drdynvc.CmdDataFirst, data[0]>>2&0x3)
+	case drdynvc.CmdClose:
+		return h.handleClose(cbChID, remaining)
+	default:
+		// Ignore unknown commands
+		return nil
+	}
+}
+
+// handleCaps processes DYNVC_CAPS from server
+func (h *DisplayControlHandler) handleCaps(data []byte) error {
+	caps := &drdynvc.CapsPDU{}
+	if err := caps.Deserialize(bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("parse DRDYNVC caps: %w", err)
+	}
+
+	// xrdp only accepts version 2 or 3 - validate
+	if caps.Version < drdynvc.CapsVersion2 {
+		return fmt.Errorf("unsupported DRDYNVC version %d (need >= 2)", caps.Version)
+	}
+
+	// The client speaks version 2, with neither compression nor soft
+	// sync; the response has only the version (MS-RDPEDYC 2.2.1.2).
+	version := caps.Version
+	if version > drdynvc.CapsVersion2 {
+		version = drdynvc.CapsVersion2
+	}
+	h.mu.Lock()
+	h.drdynvcVersion = version
+	h.mu.Unlock()
+
+	response := &drdynvc.CapsPDU{Version: version}
+	return h.sendDRDYNVC(response.Serialize())
+}
+
+// handleCreateRequest answers the server opening a dynamic channel
+// (DYNVC_CREATE_REQ, MS-RDPEDYC 2.2.2.1): the client takes the display
+// control channel and refuses the others.
+func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) error {
+	channelID, rest, err := drdynvc.ReadChannelID(data, cbChID)
+	if err != nil {
+		return err
+	}
+	name := string(rest)
+	if i := bytes.IndexByte(rest, 0); i >= 0 {
+		name = string(rest[:i])
+	}
+	status := drdynvc.CreateResultNoListener
+	gfx := h.client.graphics
+	switch {
+	case name == rdpedisp.ChannelName:
+		status = drdynvc.CreateResultOK
+		h.mu.Lock()
+		h.dispChannelID = channelID
+		delete(h.partial, channelID)
+		h.mu.Unlock()
+	case name == GraphicsChannelName && gfx != nil:
+		status = drdynvc.CreateResultOK
+		h.mu.Lock()
+		h.gfxChannelID = channelID
+		delete(h.partial, channelID)
+		h.mu.Unlock()
+		if h.gfxOpenedOnce {
+			gfx.reset()
+		}
+		h.gfxOpenedOnce = true
+		h.gfxActive = false
+		h.gfxTotal = 0
+		h.gfxReasm = h.gfxReasm[:0]
+	}
+	resp := &drdynvc.CreateResponsePDU{ChannelID: channelID, CreationCode: status}
+	if err := h.sendDRDYNVC(resp.Serialize(cbChID)); err != nil {
+		return err
+	}
+	if name == GraphicsChannelName && gfx != nil && gfx.h.Opened != nil {
+		gfx.h.Opened()
+	}
+	return nil
+}
+
+// handleData takes a DYNVC_DATA or DYNVC_DATA_FIRST (MS-RDPEDYC 2.2.3):
+// a whole message, or a piece of one, whose first gives its length in
+// lenSize (Sp) bytes.
+//
+// Runs exclusively on the connection reader goroutine (the only writer to
+// dispChannelID, gfxChannelID, gfxReasm, and partial), so hot-path graphics
+// chunks require no mutex and perform zero steady-state allocations.
+func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool, lenSize uint8) error {
+	channelID, remaining, err := drdynvc.ReadChannelID(data, cbChID)
+	if err != nil {
+		return err
+	}
+
+	isGfx := channelID != 0 && channelID == h.gfxChannelID && h.client.graphics != nil
+	if isGfx {
+		if first {
+			n := 1 << lenSize // 1, 2 or 4 bytes
+			if lenSize > 2 || len(remaining) < n {
+				return fmt.Errorf("short DYNVC_DATA_FIRST")
+			}
+			var total uint64
+			for i := n - 1; i >= 0; i-- {
+				total = total<<8 | uint64(remaining[i])
+			}
+			remaining = remaining[n:]
+			if total > uint64(len(remaining)) {
+				if total > maxDynamicMessage {
+					h.gfxActive = false
+					h.gfxTotal = 0
+					return fmt.Errorf("dynamic channel message of %d bytes", total)
+				}
+				initCap := min(int(total), 2<<20)
+				if initCap < len(remaining) {
+					initCap = len(remaining)
+				}
+				if cap(h.gfxReasm) < initCap {
+					h.gfxReasm = make([]byte, 0, initCap)
+				}
+				h.gfxReasm = append(h.gfxReasm[:0], remaining...)
+				h.gfxTotal = int(total)
+				h.gfxActive = true
+				return nil
+			}
+			h.gfxActive = false
+			h.gfxTotal = 0
+		} else if h.gfxActive {
+			if len(h.gfxReasm)+len(remaining) > maxDynamicMessage {
+				h.gfxActive = false
+				h.gfxTotal = 0
+				h.gfxReasm = nil
+				return fmt.Errorf("dynamic channel message exceeds %d bytes", maxDynamicMessage)
+			}
+			h.gfxReasm = append(h.gfxReasm, remaining...)
+			if len(h.gfxReasm) < h.gfxTotal {
+				return nil
+			}
+			h.gfxActive = false
+			remaining = h.gfxReasm[:h.gfxTotal]
+			err := h.client.graphics.receive(remaining)
+			if cap(h.gfxReasm) > 4<<20 {
+				h.gfxReasm = nil
+			} else {
+				h.gfxReasm = h.gfxReasm[:0]
+			}
+			h.gfxTotal = 0
+			return err
+		}
+		return h.client.graphics.receive(remaining)
+	}
+
+	isDisp := channelID != 0 && channelID == h.dispChannelID
+	if !isDisp {
+		return nil // Not an open channel we handle
+	}
+	if first {
+		n := 1 << lenSize // 1, 2 or 4 bytes
+		if lenSize > 2 || len(remaining) < n {
+			return fmt.Errorf("short DYNVC_DATA_FIRST")
+		}
+		var total uint64
+		for i := n - 1; i >= 0; i-- {
+			total = total<<8 | uint64(remaining[i])
+		}
+		remaining = remaining[n:]
+		if total > uint64(len(remaining)) {
+			if total > maxDynamicMessage {
+				delete(h.partial, channelID)
+				return fmt.Errorf("dynamic channel message of %d bytes", total)
+			}
+			if h.partial == nil {
+				h.partial = map[uint32]*partialMessage{}
+			}
+			initCap := min(int(total), 64<<10)
+			if initCap < len(remaining) {
+				initCap = len(remaining)
+			}
+			h.partial[channelID] = &partialMessage{data: append(make([]byte, 0, initCap), remaining...), total: int(total)}
+			return nil
+		}
+		delete(h.partial, channelID)
+	} else if p := h.partial[channelID]; p != nil {
+		if len(p.data)+len(remaining) > maxDynamicMessage {
+			delete(h.partial, channelID)
+			return fmt.Errorf("dynamic channel message exceeds %d bytes", maxDynamicMessage)
+		}
+		p.data = append(p.data, remaining...)
+		if len(p.data) < p.total {
+			return nil
+		}
+		delete(h.partial, channelID)
+		remaining = p.data[:p.total]
+	}
+
+	// Parse display control PDU
+	if len(remaining) < 4 {
+		return fmt.Errorf("display control data too short")
+	}
+
+	pduType, err := rdpedisp.ParsePDUType(remaining)
+	if err != nil {
+		return err
+	}
+
+	if pduType == rdpedisp.PDUTypeCaps {
+		caps := &rdpedisp.CapsPDU{}
+		if err := caps.Deserialize(bytes.NewReader(remaining)); err != nil {
+			return fmt.Errorf("parse display caps: %w", err)
+		}
+
+		h.mu.Lock()
+		h.caps = caps
+		h.ready = true
+
+		// If we have a pending resize, send it now
+		if h.hasPending {
+			width := h.pendingWidth
+			height := h.pendingHeight
+			h.hasPending = false
+			h.mu.Unlock()
+			return h.RequestResize(width, height)
+		}
+		h.mu.Unlock()
+	}
+
+	return nil
+}
+
+// handleClose processes channel close
+func (h *DisplayControlHandler) handleClose(cbChID uint8, data []byte) error {
+	channelID, _, err := drdynvc.ReadChannelID(data, cbChID)
+	if err != nil {
+		return err
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if channelID == h.dispChannelID {
+		h.ready = false
+		h.dispChannelID = 0
+	}
+	if channelID == h.gfxChannelID {
+		h.gfxChannelID = 0
+		h.gfxActive = false
+		h.gfxTotal = 0
+		h.gfxReasm = nil
+	}
+	delete(h.partial, channelID)
+
+	return nil
+}
+
+// RequestResize sends a display resize request to the server
+func (h *DisplayControlHandler) RequestResize(width, height uint32) error {
+	h.mu.Lock()
+	if !h.ready {
+		// Queue the request for when the channel is ready
+		h.pendingWidth = width
+		h.pendingHeight = height
+		h.hasPending = true
+		h.mu.Unlock()
+		return nil
+	}
+
+	// Validate against server capabilities
+	if h.caps != nil {
+		maxArea := h.caps.MaxMonitorAreaSize
+		if maxArea > 0 && uint64(width)*uint64(height) > uint64(maxArea) {
+			h.mu.Unlock()
+			return fmt.Errorf("requested resolution %dx%d exceeds server max area %d", width, height, maxArea)
+		}
+	}
+
+	dispChannelID := h.dispChannelID
+	client := h.client
+	h.mu.Unlock()
+
+	// Build monitor layout PDU
+	layoutPDU := rdpedisp.NewSingleMonitorLayout(width, height)
+	layoutPDU.Monitors[0].DesktopScaleFactor, layoutPDU.Monitors[0].DeviceScaleFactor = client.opts.scale()
+	layoutData := layoutPDU.Serialize()
+
+	// Wrap in DRDYNVC data PDU
+	dataPDU := &drdynvc.DataPDU{
+		ChannelID: dispChannelID,
+		Data:      layoutData,
+	}
+
+	return h.sendDRDYNVC(dataPDU.Serialize())
+}
+
+// sendDRDYNVC sends data on the DRDYNVC static channel
+func (h *DisplayControlHandler) sendDRDYNVC(data []byte) error {
+	h.sendMu.Lock()
+	defer h.sendMu.Unlock()
+	return h.sendDRDYNVCLocked(data)
+}
+
+func (h *DisplayControlHandler) sendDRDYNVCLocked(data []byte) error {
+	h.mu.Lock()
+	channelID := h.drdynvcChannelID
+	client := h.client
+	h.mu.Unlock()
+
+	if channelID == 0 {
+		return fmt.Errorf("DRDYNVC channel not initialized")
+	}
+
+	chunkLen := client.vcChunkSize()
+	if mp, ok := client.mcsLayer.(*mcs.Protocol); ok {
+		client.mu.RLock()
+		userID := client.userID
+		client.mu.RUnlock()
+		var zeroPrefix [10]byte
+		for off := 0; off == 0 || off < len(data); off += chunkLen {
+			end := min(off+chunkLen, len(data))
+			var flags ChannelFlag
+			if off == 0 {
+				flags |= ChannelFlagFirst
+			}
+			if end == len(data) {
+				flags |= ChannelFlagLast
+			}
+			if err := mp.SendSVCChunk(userID, channelID, uint32(len(data)), uint32(flags), zeroPrefix, 0, data[off:end]); err != nil { // #nosec G115
+				return err
+			}
+			if len(data) == 0 {
+				break
+			}
+		}
+		return nil
+	}
+
+	for off := 0; off == 0 || off < len(data); off += chunkLen {
+		end := min(off+chunkLen, len(data))
+		var flags ChannelFlag
+		if off == 0 {
+			flags |= ChannelFlagFirst
+		}
+		if end == len(data) {
+			flags |= ChannelFlagLast
+		}
+		totalLen := 8 + (end - off)
+		pkt := make([]byte, totalLen)
+		// Total length first (4 bytes), then flags (4 bytes)
+		binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(data))) // #nosec G115
+		binary.LittleEndian.PutUint32(pkt[4:8], uint32(flags))
+		copy(pkt[8:], data[off:end])
+		if err := client.sendChannelData(channelID, pkt); err != nil {
+			return err
+		}
+		if len(data) == 0 {
+			break
+		}
+	}
+	return nil
+}
+
+// sendChannelData sends data on a specific channel
+func (c *Client) sendChannelData(channelID uint16, data []byte) error {
+	c.mu.RLock()
+	userID := c.userID
+	c.mu.RUnlock()
+	return c.mcsLayer.Send(userID, channelID, data)
+}

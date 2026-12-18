@@ -1,0 +1,631 @@
+package progressive
+
+import (
+	"bytes"
+	"errors"
+	"math"
+	"math/rand"
+	"testing"
+
+	"github.com/orkuhh/gordp/codec/rfx"
+)
+
+// surfaceBuf is a surface's pixels, filled with a marker colour.
+type surfaceBuf struct {
+	w, h, stride int
+	pix          []byte
+}
+
+func newSurfaceBuf(w, h int) *surfaceBuf {
+	s := &surfaceBuf{w: w, h: h, stride: w * 4, pix: make([]byte, w*h*4)}
+	for i := 0; i < len(s.pix); i += 4 {
+		copy(s.pix[i:], []byte{1, 2, 3, 4})
+	}
+	return s
+}
+
+func (s *surfaceBuf) at(x, y int) []byte { return s.pix[y*s.stride+x*4 : y*s.stride+x*4+4] }
+
+// decode decodes data into s, failing the test on an error, and returns
+// the updated rects.
+func decode(t *testing.T, d *Decoder, id uint16, s *surfaceBuf, data []byte) []xywh {
+	t.Helper()
+	var up []xywh
+	if err := d.Decode(id, data, s.pix, s.stride, func(x, y, w, h int) { up = append(up, xywh{x, y, w, h}) }); err != nil {
+		t.Fatal(err)
+	}
+	return up
+}
+
+func randCoeffs(rng *rand.Rand, layout *[10]band, amp int) []int16 {
+	c := make([]int16, 4096)
+	for i, bd := range layout {
+		a := amp * 2 // LL3
+		if i < 9 {
+			a = amp >> (2 - i/3) // smaller in the finer bands
+		}
+		for j := bd.off; j < bd.off+bd.n; j++ {
+			if rng.Intn(3) == 0 {
+				continue // some zeros, for the runs
+			}
+			c[j] = int16(rng.Intn(2*a+1) - a)
+		}
+	}
+	return c
+}
+
+// Without RFX_DWT_REDUCE_EXTRAPOLATE a TILE_SIMPLE is a RemoteFX tile:
+// RLGR1, LL3 differential, dequantization, the classic DWT and the
+// colour conversion must give what package rfx (checked against the
+// MS-RDPRFX sample) gives for the same tile. The quant values pair up
+// HL and LH of each level, where progressive.c and rfx.c name the
+// nibbles differently.
+func TestSimpleMatchesRemoteFX(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	q := quant{qLL3: 6, qHL3: 7, qLH3: 7, qHH3: 8, qHL2: 7, qLH2: 7, qHH2: 8, qHL1: 8, qLH1: 8, qHH1: 9}
+	var comp [3][]byte
+	for c := range comp {
+		comp[c] = encodeComponent(randCoeffs(rng, &bandsClassic, 40), false)
+	}
+
+	d := NewDecoder()
+	d.CreateSurface(7, 128, 64)
+	s := newSurfaceBuf(128, 64)
+	up := decode(t, d, 7, s, message(regionBlock(regionSpec{
+		rects:  []xywh{{0, 0, 128, 64}},
+		quants: []quant{q},
+		tiles:  [][]byte{simpleTile([3]uint8{0, 0, 0}, 1, 0, 0, comp)},
+	})))
+	if len(up) != 1 || up[0] != (xywh{64, 0, 64, 64}) {
+		t.Fatalf("updated %v", up)
+	}
+
+	// The same tile as a RemoteFX tileset.
+	rq := packQuant(q)
+	rtile := cat(le16(0xCAC3), le32(19+len(comp[0])+len(comp[1])+len(comp[2])), []byte{0, 0, 0},
+		le16(1), le16(0), le16(len(comp[0])), le16(len(comp[1])), le16(len(comp[2])), comp[0], comp[1], comp[2])
+	tileset := cat([]byte{1, 0}, le16(0xCAC2), le16(0), le16(1<<10), []byte{1, 64}, le16(1), le32(len(rtile)), rq, rtile)
+	frame, err := rfx.ParseRFXMessage(block(0xCCC7, tileset), rfx.NewContext())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := frame.Tiles[0].RGBA
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			if got := s.at(64+x, y); !bytes.Equal(got, want[(y*64+x)*4:(y*64+x)*4+4]) {
+				t.Fatalf("pixel %d,%d: %v, rfx %v", x, y, got, want[(y*64+x)*4:(y*64+x)*4+4])
+			}
+		}
+	}
+	if !bytes.Equal(s.at(0, 0), []byte{1, 2, 3, 4}) {
+		t.Fatal("tile 0,0 drawn")
+	}
+}
+
+// A smooth picture through the forward reduce-extrapolate DWT,
+// quantization and RLGR1 comes back close: the band layout, the
+// extrapolated edges and the level order all have to be right for it
+// to (a wrong one is off by tens of levels).
+func TestExtrapolateRoundTrip(t *testing.T) {
+	pics := map[string]func(x, y int) float64{
+		"gradient": func(x, y int) float64 { return 30 + 1.5*float64(x) + 1.4*float64(y) },
+		"waves":    func(x, y int) float64 { return 128 + 60*math.Sin(float64(x)/5)*math.Cos(float64(y)/7) },
+		"edge": func(x, y int) float64 {
+			if x+y > 70 {
+				return 200
+			}
+			return 50
+		},
+	}
+	for name, f := range pics {
+		t.Run(name, func(t *testing.T) {
+			pix := make([]int, 4096)
+			for y := 0; y < 64; y++ {
+				for x := 0; x < 64; x++ {
+					pix[y*64+x] = int(math.Round((f(x, y) - 128) * 32))
+				}
+			}
+			coef := forwardDWTExtrapolate(pix)
+			yq := make([]int16, 4096)
+			for i, v := range coef {
+				yq[i] = int16(math.Round(float64(v) / 32)) // quant 6: shift 5
+			}
+			zero := encodeComponent(make([]int16, 4096), true)
+			comp := [3][]byte{encodeComponent(yq, true), zero, zero}
+
+			d := NewDecoder()
+			d.CreateSurface(1, 64, 64)
+			s := newSurfaceBuf(64, 64)
+			decode(t, d, 1, s, message(regionBlock(regionSpec{
+				rects:  []xywh{{0, 0, 64, 64}},
+				quants: []quant{uniformQuant(6)},
+				flags:  dwtReduceExtrapolate,
+				tiles:  [][]byte{simpleTile([3]uint8{0, 0, 0}, 0, 0, 0, comp)},
+			})))
+			worst := 0
+			for y := 0; y < 64; y++ {
+				for x := 0; x < 64; x++ {
+					p := s.at(x, y)
+					want := int(math.Round(min(255, max(0, f(x, y)))))
+					for c := 0; c < 3; c++ {
+						worst = max(worst, abs(int(p[c])-want))
+					}
+					if p[3] != 255 {
+						t.Fatalf("alpha %d", p[3])
+					}
+				}
+			}
+			t.Logf("worst error %d", worst)
+			const limit = 4
+			if worst > limit {
+				t.Fatalf("worst error %d", worst)
+			}
+		})
+	}
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// upgradeSequence makes random quantized coefficients for a tile and
+// the streams that send them: TILE_SIMPLE all at once, and TILE_FIRST
+// at coarse progressive quants then TILE_UPGRADEs down to none.
+type upgradeSequence struct {
+	quants []quant
+	progs  []progQuant // the passes' progressive quants, coarse to fine
+	simple []byte
+	passes [][]byte    // first, then upgrades; the last upgrade has quality 0xFF
+	parts  [][6][]byte // each pass's streams: first Y, Cb, Cr; upgrade SRL, RAW per component
+	x, y   int
+	flags  byte
+}
+
+func newUpgradeSequence(rng *rand.Rand, x, y int, flags byte) *upgradeSequence {
+	u := &upgradeSequence{x: x, y: y, flags: flags}
+	var q quant
+	for i := range q {
+		q[i] = uint8(6 + rng.Intn(3))
+	}
+	u.quants = []quant{q}
+
+	// Progressive quants per pass, each band's not above the last's.
+	nPass := 3
+	var cur [3]quant
+	for c := range cur {
+		for i := range cur[c] {
+			cur[c][i] = uint8(rng.Intn(4))
+		}
+	}
+	for p := 0; p < nPass; p++ {
+		u.progs = append(u.progs, progQuant{quality: uint8(p * 30), q: cur})
+		for c := range cur {
+			for i := range cur[c] {
+				if cur[c][i] > 0 {
+					cur[c][i] -= uint8(rng.Intn(int(cur[c][i]) + 1))
+				}
+			}
+		}
+	}
+
+	var coders [3]progressiveCoder
+	var simple, first [3][]byte
+	for c := range coders {
+		coders[c].target = randCoeffs(rng, &bandsExtrapolate, 120)
+		simple[c] = encodeComponent(coders[c].target, true)
+		first[c] = coders[c].first(u.progs[0].q[c])
+	}
+	qi := [3]uint8{0, 0, 0}
+	u.simple = simpleTile(qi, x, y, flags, simple)
+	u.passes = append(u.passes, firstTile(qi, x, y, flags, 0, first))
+	u.parts = append(u.parts, [6][]byte{first[0], first[1], first[2]})
+	for p := 1; p <= nPass; p++ {
+		var srl, raw [3][]byte
+		quality := byte(0xFF)
+		pq := fullQuality.q
+		if p < nPass {
+			quality = byte(p)
+			pq = u.progs[p].q
+		}
+		for c := range coders {
+			srl[c], raw[c] = coders[c].upgrade(pq[c])
+		}
+		u.passes = append(u.passes, upgradeTile(qi, x, y, quality, srl, raw))
+		u.parts = append(u.parts, [6][]byte{srl[0], raw[0], srl[1], raw[1], srl[2], raw[2]})
+	}
+	return u
+}
+
+// rebuild re-encodes pass p with each of its streams passed through f.
+func (u *upgradeSequence) rebuild(p int, f func(i int, s []byte) []byte) []byte {
+	var s [6][]byte
+	for i, b := range u.parts[p] {
+		s[i] = f(i, b)
+	}
+	qi := [3]uint8{}
+	if p == 0 {
+		return firstTile(qi, u.x, u.y, u.flags, 0, [3][]byte{s[0], s[1], s[2]})
+	}
+	quality := byte(p)
+	if p == len(u.parts)-1 {
+		quality = 0xFF
+	}
+	return upgradeTile(qi, u.x, u.y, quality, [3][]byte{s[0], s[2], s[4]}, [3][]byte{s[1], s[3], s[5]})
+}
+
+func (u *upgradeSequence) region(tiles ...[]byte) []byte {
+	return regionBlock(regionSpec{
+		rects:  []xywh{{0, 0, 4096, 4096}},
+		quants: u.quants,
+		progs:  u.progs,
+		flags:  dwtReduceExtrapolate,
+		tiles:  tiles,
+	})
+}
+
+// TILE_FIRST and TILE_UPGRADEs down to full quality must end with the
+// very coefficients and pixels TILE_SIMPLE gives: this exercises the
+// SRL and RAW passes, the sign buffer, the bit positions and the
+// shifts (each pass a separate message, as servers send them).
+func TestUpgradesConvergeToSimple(t *testing.T) {
+	for seed := int64(0); seed < 20; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		u := newUpgradeSequence(rng, 1, 1, 0)
+
+		ds := NewDecoder()
+		ds.CreateSurface(3, 200, 150)
+		ss := newSurfaceBuf(200, 150)
+		decode(t, ds, 3, ss, message(u.region(u.simple)))
+
+		dp := NewDecoder()
+		dp.CreateSurface(3, 200, 150)
+		sp := newSurfaceBuf(200, 150)
+		var after [][]byte
+		for i, p := range u.passes {
+			up := decode(t, dp, 3, sp, message(u.region(p)))
+			if len(up) != 1 || up[0] != (xywh{64, 64, 64, 64}) {
+				t.Fatalf("seed %d pass %d: updated %v", seed, i, up)
+			}
+			after = append(after, append([]byte(nil), sp.pix...))
+		}
+		zs := ds.surfaces[3].tiles[ds.surfaces[3].gridW+1]
+		zp := dp.surfaces[3].tiles[dp.surfaces[3].gridW+1]
+		if zs.current != zp.current {
+			t.Fatalf("seed %d: coefficients differ", seed)
+		}
+		if !bytes.Equal(ss.pix, sp.pix) {
+			t.Fatalf("seed %d: pixels differ", seed)
+		}
+		if bytes.Equal(after[0], ss.pix) {
+			t.Logf("seed %d: first pass already exact", seed)
+		}
+		if zp.pass != uint16(len(u.passes)) {
+			t.Fatalf("pass %d", zp.pass)
+		}
+	}
+}
+
+// All passes in one region (a tile sent several times in a region has
+// its blocks applied in order) and with several tiles decoded in
+// parallel.
+func TestUpgradesOneMessageManyTiles(t *testing.T) {
+	const gw, gh = 8, 5
+	var simple, progressive [][]byte
+	// The region's quant tables, and per tile its own coefficients.
+	base := newUpgradeSequence(rand.New(rand.NewSource(99)), 0, 0, 0)
+	for i := 0; i < gw*gh; i++ {
+		x, y := i%gw, i/gw
+		r := rand.New(rand.NewSource(int64(i)))
+		var coders [3]progressiveCoder
+		var sc, fc [3][]byte
+		for c := range coders {
+			coders[c].target = randCoeffs(r, &bandsExtrapolate, 100)
+			sc[c] = encodeComponent(coders[c].target, true)
+			fc[c] = coders[c].first(base.progs[0].q[c])
+		}
+		qi := [3]uint8{0, 0, 0}
+		simple = append(simple, simpleTile(qi, x, y, 0, sc))
+		progressive = append(progressive, firstTile(qi, x, y, 0, 0, fc))
+		for p := 1; p <= len(base.progs); p++ {
+			var srl, raw [3][]byte
+			quality, pq := byte(0xFF), fullQuality.q
+			if p < len(base.progs) {
+				quality, pq = byte(p), base.progs[p].q
+			}
+			for c := range coders {
+				srl[c], raw[c] = coders[c].upgrade(pq[c])
+			}
+			progressive = append(progressive, upgradeTile(qi, x, y, quality, srl, raw))
+		}
+	}
+	w, h := gw*64-10, gh*64-20
+	ds, dp := NewDecoder(), NewDecoder()
+	ds.CreateSurface(0, w, h)
+	dp.CreateSurface(0, w, h)
+	ss, sp := newSurfaceBuf(w, h), newSurfaceBuf(w, h)
+	decode(t, ds, 0, ss, message(base.region(simple...)))
+	up := decode(t, dp, 0, sp, message(base.region(progressive...)))
+	if len(up) != gw*gh {
+		t.Fatalf("%d updates", len(up))
+	}
+	if !bytes.Equal(ss.pix, sp.pix) {
+		t.Fatal("pixels differ")
+	}
+}
+
+// The difference flag adds the tile's coefficients to its current ones.
+func TestDifferenceTile(t *testing.T) {
+	rng := rand.New(rand.NewSource(5))
+	a := randCoeffs(rng, &bandsExtrapolate, 50)
+	b := randCoeffs(rng, &bandsExtrapolate, 50)
+	sum := make([]int16, 4096)
+	for i := range sum {
+		sum[i] = a[i] + b[i]
+	}
+	enc := func(c []int16) [3][]byte {
+		e := encodeComponent(c, true)
+		return [3][]byte{e, e, e}
+	}
+	reg := func(tile []byte) []byte {
+		return regionBlock(regionSpec{rects: []xywh{{0, 0, 64, 64}}, quants: []quant{uniformQuant(6)}, flags: dwtReduceExtrapolate, tiles: [][]byte{tile}})
+	}
+	qi := [3]uint8{}
+	d1 := NewDecoder()
+	d1.CreateSurface(0, 64, 64)
+	s1 := newSurfaceBuf(64, 64)
+	decode(t, d1, 0, s1, message(reg(simpleTile(qi, 0, 0, 0, enc(a)))))
+	decode(t, d1, 0, s1, message(reg(simpleTile(qi, 0, 0, tileDifference, enc(b)))))
+
+	d2 := NewDecoder()
+	d2.CreateSurface(0, 64, 64)
+	s2 := newSurfaceBuf(64, 64)
+	decode(t, d2, 0, s2, message(reg(simpleTile(qi, 0, 0, 0, enc(sum)))))
+	if !bytes.Equal(s1.pix, s2.pix) {
+		t.Fatal("difference tile differs from the sum")
+	}
+}
+
+func solidTile(x, y int) []byte {
+	z := encodeComponent(make([]int16, 4096), true)
+	return simpleTile([3]uint8{}, x, y, 0, [3][]byte{z, z, z})
+}
+
+// Tiles are drawn only inside the region's rects and the surface, and
+// the updated rects say exactly where.
+func TestClipping(t *testing.T) {
+	d := NewDecoder()
+	d.CreateSurface(2, 100, 70) // grid 2×2
+	s := newSurfaceBuf(100, 70)
+	up := decode(t, d, 2, s, message(regionBlock(regionSpec{
+		rects:  []xywh{{10, 5, 20, 10}, {20, 10, 30, 10}, {60, 60, 100, 100}},
+		quants: []quant{uniformQuant(6)},
+		flags:  dwtReduceExtrapolate,
+		tiles:  [][]byte{solidTile(0, 0), solidTile(1, 1)},
+	})))
+	inside := func(x, y int) bool {
+		in := func(r xywh) bool { return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h }
+		inRects := in(xywh{10, 5, 20, 10}) || in(xywh{20, 10, 30, 10}) || in(xywh{60, 60, 100, 100})
+		inTiles := (x < 64 && y < 64) || (x >= 64 && y >= 64)
+		return inRects && inTiles
+	}
+	covered := make([]int, 100*70)
+	for _, r := range up {
+		for y := r.y; y < r.y+r.h; y++ {
+			for x := r.x; x < r.x+r.w; x++ {
+				covered[y*100+x]++
+			}
+		}
+	}
+	grey := []byte{128, 128, 128, 255}
+	for y := 0; y < 70; y++ {
+		for x := 0; x < 100; x++ {
+			want := []byte{1, 2, 3, 4}
+			n := 0
+			if inside(x, y) {
+				want, n = grey, 1
+			}
+			if !bytes.Equal(s.at(x, y), want) {
+				t.Fatalf("pixel %d,%d = %v, want %v", x, y, s.at(x, y), want)
+			}
+			if covered[y*100+x] != n {
+				t.Fatalf("pixel %d,%d in %d updated rects", x, y, covered[y*100+x])
+			}
+		}
+	}
+}
+
+func TestErrors(t *testing.T) {
+	q := []quant{uniformQuant(6)}
+	reg := func(tiles ...[]byte) []byte {
+		return regionBlock(regionSpec{rects: []xywh{{0, 0, 64, 64}}, quants: q, flags: dwtReduceExtrapolate, tiles: tiles})
+	}
+	d := NewDecoder()
+	d.CreateSurface(1, 128, 64) // grid 3×2: FreeRDP's extra column and row
+	s := newSurfaceBuf(128, 64)
+
+	if err := d.Decode(9, message(reg(solidTile(0, 0))), s.pix, s.stride, nil); !errors.Is(err, ErrNoSurface) {
+		t.Fatalf("unknown surface: %v", err)
+	}
+	if err := d.Decode(1, nil, s.pix[:100], s.stride, nil); !errors.Is(err, ErrDestination) {
+		t.Fatalf("small destination: %v", err)
+	}
+	if err := d.Decode(1, message(reg(solidTile(3, 0))), s.pix, s.stride, nil); !errors.Is(err, ErrTileIndex) {
+		t.Fatalf("tile outside: %v", err)
+	}
+	// The extra column is accepted and draws nothing.
+	if err := d.Decode(1, message(reg(solidTile(2, 1))), s.pix, s.stride, func(x, y, w, h int) {
+		t.Fatalf("drew %d,%d %dx%d", x, y, w, h)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An upgrade of a tile never sent fails that tile only.
+	z := encodeComponent(make([]int16, 4096), true)
+	upg := upgradeTile([3]uint8{}, 1, 0, 0xFF, [3][]byte{z, z, z}, [3][]byte{})
+	var drawn []xywh
+	err := d.Decode(1, message(reg(upg, solidTile(0, 0))), s.pix, s.stride, func(x, y, w, h int) { drawn = append(drawn, xywh{x, y, w, h}) })
+	if !errors.Is(err, ErrTile) || !errors.Is(err, ErrUpgrade) {
+		t.Fatalf("upgrade without first: %v", err)
+	}
+	if len(drawn) != 1 || drawn[0] != (xywh{0, 0, 64, 64}) {
+		t.Fatalf("drawn %v", drawn)
+	}
+	// A bad quant index.
+	bad := simpleTile([3]uint8{0, 1, 0}, 0, 0, 0, [3][]byte{z, z, z})
+	if err := d.Decode(1, message(reg(bad)), s.pix, s.stride, nil); !errors.Is(err, ErrQuantIndex) {
+		t.Fatalf("quant index: %v", err)
+	}
+	// Quant values below 6.
+	if err := d.Decode(1, message(regionBlock(regionSpec{rects: []xywh{{0, 0, 1, 1}}, quants: []quant{uniformQuant(5)}})), s.pix, s.stride, nil); !errors.Is(err, ErrRegion) {
+		t.Fatalf("quant 5: %v", err)
+	}
+	// A region outside a frame is skipped.
+	if err := d.Decode(1, cat(reg(solidTile(0, 0))), s.pix, s.stride, func(x, y, w, h int) {
+		t.Fatal("region outside a frame drawn")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Unknown block, bad sync, two frame begins.
+	for name, data := range map[string][]byte{
+		"unknown":      block(0xCCCF),
+		"sync":         block(blockSync, le32(1), le16(0x100)),
+		"frame begins": cat(frameBeginBlock(1, 1), frameBeginBlock(2, 1)),
+		"truncated":    cat(frameBeginBlock(1, 1), regionBlock(regionSpec{rects: []xywh{{0, 0, 1, 1}}})[:6+12], le16(0)), // truncated
+	} {
+		if err := d.Decode(1, data, s.pix, s.stride, nil); err == nil {
+			t.Fatalf("%s: no error", name)
+		}
+	}
+	// Deleted surfaces are gone; remade ones start empty.
+	d.DeleteSurface(1)
+	if err := d.Decode(1, nil, s.pix, s.stride, nil); !errors.Is(err, ErrNoSurface) {
+		t.Fatalf("deleted surface: %v", err)
+	}
+}
+
+// fuzzStreams are valid messages to cut and mutate.
+func fuzzStreams() [][]byte {
+	rng := rand.New(rand.NewSource(3))
+	u := newUpgradeSequence(rng, 1, 0, 0)
+	v := newUpgradeSequence(rng, 0, 1, tileDifference)
+	var out [][]byte
+	out = append(out, message(u.region(u.simple, v.simple)))
+	for i := range u.passes {
+		out = append(out, message(u.region(u.passes[i], v.passes[i])))
+	}
+	cl := regionBlock(regionSpec{rects: []xywh{{0, 0, 30, 30}, {20, 20, 100, 10}}, quants: []quant{uniformQuant(6)}, tiles: [][]byte{solidTile(0, 0), solidTile(1, 1)}})
+	out = append(out, message(cl, cl))
+	return out
+}
+
+func TestTruncatedNoPanic(t *testing.T) {
+	// Cut streams: every prefix (the block lengths then disagree).
+	streams := fuzzStreams()
+	s := newSurfaceBuf(130, 130)
+	for _, data := range streams {
+		d := NewDecoder()
+		d.CreateSurface(0, 130, 130)
+		for _, prev := range streams[:2] {
+			_ = d.Decode(0, prev, s.pix, s.stride, nil)
+		}
+		for n := 0; n < len(data); n++ {
+			_ = d.Decode(0, data[:n], s.pix, s.stride, nil)
+		}
+	}
+
+	// Well-formed blocks whose entropy-coded streams (RLGR, SRL, RAW)
+	// are cut short: they decode as if the rest were zero bits.
+	rng := rand.New(rand.NewSource(4))
+	u := newUpgradeSequence(rng, 0, 0, 0)
+	d := NewDecoder()
+	d.CreateSurface(0, 64, 64)
+	for p := range u.parts {
+		for trial := 0; trial < 300; trial++ {
+			tile := u.rebuild(p, func(i int, b []byte) []byte {
+				if rng.Intn(2) == 0 || len(b) == 0 {
+					return b
+				}
+				return b[:rng.Intn(len(b))]
+			})
+			// Bring the tile to this pass's starting point first.
+			for q := 0; q < p; q++ {
+				_ = d.Decode(0, message(u.region(u.passes[q])), s.pix, 64*4, nil)
+			}
+			_ = d.Decode(0, message(u.region(tile)), s.pix, 64*4, nil)
+		}
+	}
+}
+
+func TestMutatedNoPanic(t *testing.T) {
+	streams := fuzzStreams()
+	rng := rand.New(rand.NewSource(11))
+	s := newSurfaceBuf(130, 130)
+	d := NewDecoder()
+	d.CreateSurface(0, 130, 130)
+	for i := 0; i < 6000; i++ {
+		data := append([]byte(nil), streams[rng.Intn(len(streams))]...)
+		for n := 1 + rng.Intn(6); n > 0; n-- {
+			p := rng.Intn(len(data))
+			switch rng.Intn(4) {
+			case 0:
+				data[p] ^= 1 << rng.Intn(8)
+			case 1:
+				data[p] = byte(rng.Intn(256))
+			case 2:
+				data[p] = 0xFF
+			default:
+				data[p] = 0
+			}
+		}
+		_ = d.Decode(0, data, s.pix, s.stride, nil)
+		if i%500 == 0 {
+			d.CreateSurface(0, 130, 130)
+		}
+	}
+}
+
+func FuzzDecode(f *testing.F) {
+	for _, s := range fuzzStreams() {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		d := NewDecoder()
+		d.CreateSurface(0, 130, 130)
+		s := newSurfaceBuf(130, 130)
+		_ = d.Decode(0, data, s.pix, s.stride, nil)
+		_ = d.Decode(0, data, s.pix, s.stride, nil)
+	})
+}
+
+// A 1080p screen of upgrades, as a server refines a full desktop.
+func BenchmarkUpgrade1080p(b *testing.B) {
+	rng := rand.New(rand.NewSource(1))
+	u := newUpgradeSequence(rng, 0, 0, 0)
+	const gw, gh = 30, 17
+	msgs := make([][]byte, len(u.passes))
+	for p := range u.passes {
+		var tiles [][]byte
+		for y := 0; y < gh; y++ {
+			for x := 0; x < gw; x++ {
+				t := append([]byte(nil), u.passes[p]...)
+				copy(t[9:], le16(x))
+				copy(t[11:], le16(y))
+				tiles = append(tiles, t)
+			}
+		}
+		msgs[p] = message(u.region(tiles...))
+	}
+	d := NewDecoder()
+	d.CreateSurface(0, 1920, 1080)
+	s := newSurfaceBuf(1920, 1080)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, m := range msgs {
+			if err := d.Decode(0, m, s.pix, s.stride, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}

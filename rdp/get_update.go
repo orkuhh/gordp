@@ -1,0 +1,357 @@
+package rdp
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"sync/atomic"
+
+	"github.com/orkuhh/gordp/logging"
+	"github.com/orkuhh/gordp/protocol/audio"
+	"github.com/orkuhh/gordp/protocol/mcs"
+	"github.com/orkuhh/gordp/protocol/pdu"
+)
+
+var debugPDUs = os.Getenv("GORDP_DEBUG") != ""
+
+// updateCounter tracks total updates processed (for debugging/metrics)
+var updateCounter atomic.Int64
+
+// GetUpdate reads the next screen update from the RDP server.
+// The returned Update contains raw bitmap data for rendering.
+func (c *Client) GetUpdate() (*Update, error) {
+	for {
+		// If we have a pending slow-path update, return it first
+		if c.pendingSlowPathUpdate != nil {
+			update := c.pendingSlowPathUpdate
+			c.pendingSlowPathUpdate = nil
+			return update, nil
+		}
+
+		protocol, err := receiveProtocol(c.buffReader)
+		if err != nil {
+			return nil, err
+		}
+
+		updateCounter.Add(1)
+
+		if protocol.IsX224() {
+			update, err := c.getX224Update()
+			switch {
+			case err == nil:
+				if update != nil {
+					// Got a converted slow-path bitmap update
+					return update, nil
+				}
+				// Non-bitmap X224 update, continue reading iteratively.
+				continue
+			case errors.Is(err, pdu.ErrDeactivateAll):
+				// The server reactivates the session, as after a resize
+				// (MS-RDPBCGR 1.3.1.3).
+				if err := c.reactivate(); err != nil {
+					return nil, fmt.Errorf("reactivation: %w", err)
+				}
+				return &Update{Reactivated: true}, nil
+
+			default:
+				return nil, fmt.Errorf("get X.224 update: %w", err)
+			}
+		}
+
+		fpUpdate, err := c.fastPath.Receive()
+		if err != nil {
+			return nil, err
+		}
+
+		// FastPath bitmap updates already contain bitmapUpdateData with:
+		// [updateType:2] [numberRectangles:2] [rectangles...]
+		// The JS parser expects: [updateHeader:1] [size:2] [updateType:2] [numberRectangles:2] [...]
+		// which is exactly what fpUpdate.Data contains, so no modification needed.
+
+		data, err := c.decompressFastPath(fpUpdate.Data)
+		if err != nil {
+			return nil, err
+		}
+		c.rxUpdate = Update{Data: data}
+		return &c.rxUpdate, nil
+	}
+}
+
+// decompressFastPath returns the fast-path updates of a PDU
+// (TS_FP_UPDATE), those compressed decompressed, in order: they share the
+// history.
+func (c *Client) decompressFastPath(data []byte) ([]byte, error) {
+	var out []byte
+	for rest := data; len(rest) > 0; {
+		hdr := rest[0]
+		if hdr>>6&0x2 == 0 { // FASTPATH_OUTPUT_COMPRESSION_USED
+			if len(rest) < 3 {
+				return nil, errors.New("short fast-path update")
+			}
+			n := 3 + int(binary.LittleEndian.Uint16(rest[1:]))
+			if len(rest) < n {
+				return nil, errors.New("short fast-path update")
+			}
+			if out != nil {
+				out = append(out, rest[:n]...)
+			}
+			rest = rest[n:]
+			continue
+		}
+		if len(rest) < 4 {
+			return nil, errors.New("short fast-path update")
+		}
+		flags := rest[1]
+		n := 4 + int(binary.LittleEndian.Uint16(rest[2:]))
+		if len(rest) < n {
+			return nil, errors.New("short fast-path update")
+		}
+		body, err := c.bulk.Decompress(rest[4:n], flags)
+		if err != nil {
+			return nil, fmt.Errorf("fast-path update (flags %#x, %d bytes): %w", flags, n-4, err)
+		}
+		if len(body) > 0xffff {
+			return nil, errors.New("fast-path update too large")
+		}
+		if out == nil {
+			out = append(make([]byte, 0, len(data)*2), data[:len(data)-len(rest)]...)
+		}
+		out = append(out, hdr&^0xc0)
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(body))) // #nosec G115 -- checked
+		out = append(out, body...)
+		rest = rest[n:]
+	}
+	if out == nil {
+		return data, nil
+	}
+	return out, nil
+}
+
+// Slow-path update types
+const (
+	SlowPathUpdateTypeOrders      uint16 = 0x0000
+	SlowPathUpdateTypeBitmap      uint16 = 0x0001
+	SlowPathUpdateTypePalette     uint16 = 0x0002
+	SlowPathUpdateTypeSynchronize uint16 = 0x0003
+)
+
+// Fastpath update codes (for conversion)
+const (
+	FastPathUpdateCodeBitmap      uint8 = 0x01
+	FastPathUpdateCodePalette     uint8 = 0x02
+	FastPathUpdateCodeSynchronize uint8 = 0x03
+)
+
+func (c *Client) getX224Update() (*Update, error) {
+	var (
+		channelID uint16
+		payload   []byte
+		wire      io.Reader
+		err       error
+	)
+	if mp, ok := c.mcsLayer.(*mcs.Protocol); ok {
+		channelID, payload, err = mp.ReceiveBytes()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		channelID, wire, err = c.mcsLayer.Receive()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if debugPDUs {
+		log.Printf("rdp debug: x224 on channel %d", channelID)
+	}
+
+	rdpsndCh := c.rdpsndCh
+	if rdpsndCh == 0 && c.audioHandler != nil {
+		c.mu.RLock()
+		rdpsndCh = c.channelIDMap[audio.ChannelRDPSND]
+		c.mu.RUnlock()
+		c.rdpsndCh = rdpsndCh
+	}
+
+	// Handle rdpsnd audio channel
+	if rdpsndCh != 0 && channelID == rdpsndCh {
+		if c.audioHandler != nil {
+			data := payload
+			if data == nil && wire != nil {
+				if b, ok := wire.(*bytes.Buffer); ok {
+					data = b.Bytes()
+					b.Reset()
+				} else {
+					data, err = io.ReadAll(wire)
+					if err != nil {
+						logging.Debug("Audio: Error reading channel data: %v", err)
+						return nil, nil
+					}
+				}
+			}
+			if err := c.audioHandler.HandleChannelData(data); err != nil {
+				logging.Debug("Audio: Error handling channel data: %v", err)
+			}
+		}
+		return nil, nil
+	}
+
+	// Static virtual channels: cliprdr, and drdynvc for display control / EGFX
+	var handled bool
+	if payload != nil {
+		handled, err = c.channelDataBytes(channelID, payload)
+	} else {
+		handled, err = c.channelData(channelID, wire)
+	}
+	if handled {
+		if err != nil {
+			logging.Debug("Virtual channel %d: %v", channelID, err)
+		}
+		return nil, nil
+	}
+
+	// Continuous auto-detection: answered, not an update.
+	if payload != nil {
+		wire, handled, err = c.autodetectOrBytes(payload)
+	} else {
+		wire, handled, err = c.autodetectOr(wire)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if handled {
+		return nil, nil
+	}
+
+	// Read ShareControlHeader first to check PDU type
+	var shareControlHeader pdu.ShareControlHeader
+	if err = shareControlHeader.Deserialize(wire); err != nil {
+		return nil, err
+	}
+
+	if debugPDUs {
+		log.Printf("rdp debug: x224 channel=%d pduType=%v", channelID, shareControlHeader.PDUType)
+	}
+	if shareControlHeader.PDUType.IsDeactivateAll() {
+		return nil, pdu.ErrDeactivateAll
+	}
+
+	// Read ShareDataHeader fields
+	var shareID uint32
+	var padding uint8
+	var streamID uint8
+	var uncompressedLength uint16
+	var pduType2 pdu.Type2
+	var compressedType uint8
+	var compressedLength uint16
+
+	if err := binary.Read(wire, binary.LittleEndian, &shareID); err != nil {
+		return nil, fmt.Errorf("read shareID: %w", err)
+	}
+	if err := binary.Read(wire, binary.LittleEndian, &padding); err != nil {
+		return nil, fmt.Errorf("read padding: %w", err)
+	}
+	if err := binary.Read(wire, binary.LittleEndian, &streamID); err != nil {
+		return nil, fmt.Errorf("read streamID: %w", err)
+	}
+	if err := binary.Read(wire, binary.LittleEndian, &uncompressedLength); err != nil {
+		return nil, fmt.Errorf("read uncompressedLength: %w", err)
+	}
+	if err := binary.Read(wire, binary.LittleEndian, &pduType2); err != nil {
+		return nil, fmt.Errorf("read pduType2: %w", err)
+	}
+	if err := binary.Read(wire, binary.LittleEndian, &compressedType); err != nil {
+		return nil, fmt.Errorf("read compressedType: %w", err)
+	}
+	if err := binary.Read(wire, binary.LittleEndian, &compressedLength); err != nil {
+		return nil, fmt.Errorf("read compressedLength: %w", err)
+	}
+
+	if debugPDUs {
+		log.Printf("rdp debug: x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
+	}
+	// Handle bitmap updates (PDUTYPE2_UPDATE = 0x02)
+	if pduType2.IsUpdate() {
+		return c.handleSlowPathGraphicsUpdate(wire)
+	}
+
+	// Handle error info
+	if pduType2.IsErrorInfo() {
+		var errorInfo pdu.ErrorInfoPDUData
+		if err := errorInfo.Deserialize(wire); err != nil {
+			logging.Warn("Error deserializing error info PDU: %v", err)
+		} else {
+			logging.Warn("Received error info: %s", errorInfo.String())
+			c.lastErrorInfo.Store(errorInfo.ErrorInfo)
+		}
+	}
+
+	return nil, nil
+}
+
+func (c *Client) handleSlowPathGraphicsUpdate(wire io.Reader) (*Update, error) {
+	// Read updateType (2 bytes) - [MS-RDPBCGR] 2.2.9.1.1.3 Slow-Path Graphics Update
+	var updateType uint16
+	if err := binary.Read(wire, binary.LittleEndian, &updateType); err != nil {
+		return nil, err
+	}
+
+	// Read the rest of the data (bitmap data including numberRectangles)
+	var (
+		updateData []byte
+		err        error
+	)
+	if b, ok := wire.(*bytes.Buffer); ok {
+		updateData = b.Bytes()
+		b.Reset()
+	} else {
+		updateData, err = io.ReadAll(wire)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+	}
+	if debugPDUs {
+		log.Printf("rdp debug: slow-path update type=%d len=%d", updateType, len(updateData))
+	}
+
+	// Convert to fastpath format for the browser
+	// The JavaScript parseBitmapUpdate expects: [updateType (2 bytes)] [numberRectangles (2 bytes)] [bitmap data...]
+	// So we need to include the updateType in the data we send
+
+	var fastpathCode uint8
+	switch updateType {
+	case SlowPathUpdateTypeBitmap:
+		fastpathCode = FastPathUpdateCodeBitmap
+	case SlowPathUpdateTypePalette:
+		fastpathCode = FastPathUpdateCodePalette
+	case SlowPathUpdateTypeSynchronize:
+		fastpathCode = FastPathUpdateCodeSynchronize
+	default:
+		// Unknown update type, skip
+		return nil, nil
+	}
+
+	// Build fastpath-style data for the browser
+	// Format: [updateHeader (1 byte)] [size (2 bytes LE)] [updateType (2 bytes LE)] [bitmap data...]
+	// The size field should be the size of everything after the updateHeader+size, i.e. updateType + bitmapData
+	if len(updateData) > 0xfffd {
+		return nil, fmt.Errorf("slow-path graphics update too large: %d bytes", len(updateData))
+	}
+	updateHeader := fastpathCode                 // fragmentation=0 (single), compression=0 (none)
+	totalDataSize := uint16(2 + len(updateData)) // #nosec G115 -- checked above
+
+	fpData := make([]byte, 3+2+len(updateData))
+	fpData[0] = updateHeader
+	binary.LittleEndian.PutUint16(fpData[1:3], totalDataSize)
+	binary.LittleEndian.PutUint16(fpData[3:5], updateType)
+	copy(fpData[5:], updateData)
+
+	return &Update{Data: fpData}, nil
+}
+
+// PDUsRead is how many PDUs GetUpdate has read, fast-path and X.224, for
+// debugging.
+func PDUsRead() int64 { return updateCounter.Load() }

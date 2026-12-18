@@ -1,0 +1,779 @@
+// Package clear decodes ClearCodec bitmaps (MS-RDPEGFX 2.2.4.1), the
+// lossless codec of the RDP graphics pipeline. It is a port of FreeRDP's
+// clear_decompress (libfreerdp/codec/clear.c, Apache-2.0).
+//
+// A ClearCodec stream is composed of up to four layers drawn in order
+// over the destination: a glyph cache lookup, a run-length residual
+// layer, a bands layer built from cached vertical bars, and a subcodec
+// layer (raw, NSCodec or RLEX rectangles). The glyph and V-bar caches
+// live for the whole graphics channel, so one Decoder must be used for
+// every ClearCodec bitmap of a session.
+package clear
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/bits"
+
+	"github.com/orkuhh/gordp/codec"
+)
+
+// Glyph flags (MS-RDPEGFX 2.2.4.1).
+const (
+	flagGlyphIndex = 0x01
+	flagGlyphHit   = 0x02
+	flagCacheReset = 0x04
+)
+
+// Cache sizes (MS-RDPEGFX 3.3.8.1).
+const (
+	glyphCacheSize    = 4000
+	vBarStorageSize   = 32768
+	shortVBarSize     = 16384
+	maxVBarHeight     = 52
+	maxGlyphPixels    = 1024 * 1024
+	maxRLEXPalette    = 127
+	subcodecHeaderLen = 13
+)
+
+// Subcodec ids (MS-RDPEGFX 2.2.4.1.1.3.1).
+const (
+	subcodecUncompressed = 0
+	subcodecNSCodec      = 1
+	subcodecRLEX         = 2
+)
+
+var errTruncated = errors.New("clear: truncated stream")
+
+// glyphEntry holds cached RGBA pixels for a glyph cache slot.
+// count is the number of pixels in use; the buffer only ever grows,
+// as FreeRDP's entries do, so a shorter count keeps older pixels past it.
+type glyphEntry struct {
+	rgba  []byte
+	count int
+}
+
+func (g *glyphEntry) size() int { return len(g.rgba) / 4 }
+
+func (g *glyphEntry) setCount(n int) {
+	if n*4 > len(g.rgba) {
+		grown := make([]byte, n*4)
+		copy(grown, g.rgba)
+		g.rgba = grown
+	}
+	g.count = n
+}
+
+// vBar is a pointer-free, pre-packed RGBA V-bar storage slot (at most 52 pixels).
+// Storing fixed-size uint32 arrays inline eliminates up to 98,304 per-slot heap
+// allocations and GC pointer scans, and avoids RGB->RGBA packing on every blit.
+type vBar struct {
+	rgba  [maxVBarHeight]uint32
+	count uint8
+	size  uint8 // high-water mark of initialized pixels (0..maxVBarHeight)
+}
+
+func (v *vBar) setCount(n int) {
+	un := uint8(n)
+	if un > v.size {
+		for i := int(v.size); i < n; i++ {
+			v.rgba[i] = 0xFF000000 // opaque black, matching zero-grown RGB + A=255
+		}
+		v.size = un
+	}
+	v.count = un
+}
+
+// Decoder holds the ClearCodec state of one graphics channel: the
+// expected sequence number, the glyph cache and the V-bar storages.
+// The zero value is not ready for use; call NewDecoder.
+type Decoder struct {
+	seqNumber   uint32
+	glyphs      []glyphEntry
+	vBars       []vBar // lazily allocated on first bands() call
+	vBarCursor  int
+	shortVBars  []vBar // lazily allocated on first bands() call
+	shortCursor int
+}
+
+// NewDecoder returns a Decoder with empty caches.
+func NewDecoder() *Decoder {
+	return &Decoder{
+		glyphs: make([]glyphEntry, glyphCacheSize),
+	}
+}
+
+func (d *Decoder) ensureVBars() {
+	if d.vBars == nil {
+		d.vBars = make([]vBar, vBarStorageSize)
+		d.shortVBars = make([]vBar, shortVBarSize)
+	}
+}
+
+// reader reads little-endian values from a ClearCodec stream.
+type reader struct {
+	b []byte
+	p int
+}
+
+func (r *reader) remaining() int { return len(r.b) - r.p }
+
+// has reports whether n more bytes can be read.
+func (r *reader) has(n uint64) bool { return n <= uint64(r.remaining()) }
+
+func (r *reader) u8() byte {
+	v := r.b[r.p]
+	r.p++
+	return v
+}
+
+func (r *reader) u16() uint32 {
+	v := uint32(r.b[r.p]) | uint32(r.b[r.p+1])<<8
+	r.p += 2
+	return v
+}
+
+func (r *reader) u32() uint32 {
+	v := uint32(r.b[r.p]) | uint32(r.b[r.p+1])<<8 | uint32(r.b[r.p+2])<<16 | uint32(r.b[r.p+3])<<24
+	r.p += 4
+	return v
+}
+
+// runLength reads the rest of a run length whose first byte is first: 0xFF
+// escapes to 16 bits and 0xFFFF to 32 bits (MS-RDPEGFX 2.2.4.1.1.1.1).
+func (r *reader) runLength(first uint32) (uint32, error) {
+	if first < 0xFF {
+		return first, nil
+	}
+	if !r.has(2) {
+		return 0, errTruncated
+	}
+	n := r.u16()
+	if n < 0xFFFF {
+		return n, nil
+	}
+	if !r.has(4) {
+		return 0, errTruncated
+	}
+	return r.u32(), nil
+}
+
+// surface is the destination rectangle: RGBA pixels with a row stride.
+type surface struct {
+	pix    []byte
+	stride int
+	w, h   int
+}
+
+// fillRGBA32 fills dst (length a multiple of 4) with repeated little-endian pixel px.
+func fillRGBA32(dst []byte, px uint32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if n == 4 {
+		binary.LittleEndian.PutUint32(dst, px)
+		return
+	}
+	px64 := uint64(px) | uint64(px)<<32
+	if n <= 64 {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			binary.LittleEndian.PutUint64(dst[i:], px64)
+		}
+		if i < n {
+			binary.LittleEndian.PutUint32(dst[i:], px)
+		}
+		return
+	}
+	binary.LittleEndian.PutUint64(dst[0:], px64)
+	binary.LittleEndian.PutUint64(dst[8:], px64)
+	binary.LittleEndian.PutUint64(dst[16:], px64)
+	binary.LittleEndian.PutUint64(dst[24:], px64)
+	for m := 32; m < n; {
+		m += copy(dst[m:], dst[:m])
+	}
+}
+
+// Decode decodes one ClearCodec bitmap of width×height into dst, an RGBA
+// image (4 bytes per pixel: R, G, B, A; A=255 for opaque), at dst offset 0
+// with row stride dstStride bytes. dst holds the surface's current pixels
+// for that rectangle: glyph-hit and partially-covering layers compose over
+// it as FreeRDP's do over its destination. Returns an error on corrupt or
+// truncated input; never panics on any input.
+//
+// Every pixel ClearCodec writes is opaque. As in FreeRDP, a layer that
+// fails part way may leave some pixels already written, and the sequence
+// number advances once the two-byte header has been read.
+func (d *Decoder) Decode(src []byte, width, height int, dst []byte, dstStride int) error {
+	if d == nil || d.glyphs == nil {
+		return errors.New("clear: decoder not created with NewDecoder")
+	}
+	if width <= 0 || height <= 0 {
+		return fmt.Errorf("clear: invalid size %dx%d", width, height)
+	}
+	if width > 0xFFFF || height > 0xFFFF {
+		return fmt.Errorf("clear: size %dx%d too large", width, height)
+	}
+	if dstStride < width*4 || uint64(len(dst)) < uint64(height-1)*uint64(dstStride)+uint64(width)*4 {
+		return fmt.Errorf("clear: destination too small for %dx%d with stride %d", width, height, dstStride)
+	}
+	out := surface{pix: dst, stride: dstStride, w: width, h: height}
+	r := reader{b: src}
+
+	// Header: glyphFlags and seqNumber (MS-RDPEGFX 2.2.4.1).
+	if !r.has(2) {
+		return errTruncated
+	}
+	glyphFlags := r.u8()
+	seq := uint32(r.u8())
+	if d.seqNumber == 0 && seq != 0 {
+		d.seqNumber = seq
+	}
+	if seq != d.seqNumber {
+		return fmt.Errorf("clear: sequence number %d, expected %d", seq, d.seqNumber)
+	}
+	d.seqNumber = (seq + 1) % 256
+
+	if glyphFlags&flagCacheReset != 0 {
+		d.vBarCursor = 0
+		d.shortCursor = 0
+	}
+
+	glyph, err := d.glyph(&r, glyphFlags, &out)
+	if err != nil {
+		return err
+	}
+
+	// Composition payload header: the three layer byte counts.
+	if r.remaining() < 12 {
+		if glyphFlags&(flagGlyphHit|flagGlyphIndex) == flagGlyphHit|flagGlyphIndex {
+			return nil
+		}
+		return errors.New("clear: missing composition payload")
+	}
+	residualByteCount := r.u32()
+	bandsByteCount := r.u32()
+	subcodecByteCount := r.u32()
+
+	if residualByteCount > 0 {
+		if err := d.residual(&r, residualByteCount, &out); err != nil {
+			return err
+		}
+	}
+	if bandsByteCount > 0 {
+		if err := d.bands(&r, bandsByteCount, &out); err != nil {
+			return err
+		}
+	}
+	if subcodecByteCount > 0 {
+		if err := d.subcodecs(&r, subcodecByteCount, &out); err != nil {
+			return err
+		}
+	}
+
+	// A glyph index without a hit stores the finished bitmap in the cache.
+	if glyph != nil {
+		rowBytes := width * 4
+		const alphaMask64 = 0xFF000000FF000000
+		for y := range height {
+			row := dst[y*dstStride : y*dstStride+rowBytes]
+			dstRow := glyph.rgba[y*rowBytes : (y+1)*rowBytes]
+			i := 0
+			for ; i+8 <= rowBytes; i += 8 {
+				binary.LittleEndian.PutUint64(dstRow[i:], binary.LittleEndian.Uint64(row[i:])|alphaMask64)
+			}
+			if i < rowBytes {
+				binary.LittleEndian.PutUint32(dstRow[i:], binary.LittleEndian.Uint32(row[i:])|0xFF000000)
+			}
+		}
+	}
+	return nil
+}
+
+// glyph handles the glyph flags (MS-RDPEGFX 2.2.4.1). On a glyph hit it
+// draws the cached glyph; on a glyph index without a hit it returns the
+// cache entry the finished bitmap is to be stored in.
+func (d *Decoder) glyph(r *reader, flags byte, out *surface) (*glyphEntry, error) {
+	if flags&flagGlyphHit != 0 && flags&flagGlyphIndex == 0 {
+		return nil, fmt.Errorf("clear: invalid glyph flags %#02x", flags)
+	}
+	if flags&flagGlyphIndex == 0 {
+		return nil, nil
+	}
+	n := out.w * out.h
+	if n > maxGlyphPixels {
+		return nil, fmt.Errorf("clear: glyph too large: %dx%d", out.w, out.h)
+	}
+	if !r.has(2) {
+		return nil, errTruncated
+	}
+	index := r.u16()
+	if index >= glyphCacheSize {
+		return nil, fmt.Errorf("clear: invalid glyph index %d", index)
+	}
+	entry := &d.glyphs[index]
+
+	if flags&flagGlyphHit != 0 {
+		if entry.rgba == nil {
+			return nil, fmt.Errorf("clear: glyph %d not cached", index)
+		}
+		if n > entry.count {
+			return nil, fmt.Errorf("clear: glyph %d holds %d pixels, need %d", index, entry.count, n)
+		}
+		rowBytes := out.w * 4
+		if out.stride == rowBytes {
+			copy(out.pix[:out.h*rowBytes], entry.rgba[:out.h*rowBytes])
+		} else {
+			for y := range out.h {
+				copy(out.pix[y*out.stride:y*out.stride+rowBytes], entry.rgba[y*rowBytes:(y+1)*rowBytes])
+			}
+		}
+		return nil, nil
+	}
+
+	// Like FreeRDP, the count only changes when the entry has to grow.
+	if n > entry.size() {
+		entry.setCount(n)
+	}
+	return entry, nil
+}
+
+// residual decodes the residual layer (MS-RDPEGFX 2.2.4.1.1.1): runs of
+// one color covering the whole bitmap in row order.
+func (d *Decoder) residual(r *reader, byteCount uint32, out *surface) error {
+	if !r.has(uint64(byteCount)) {
+		return errTruncated
+	}
+	pixelCount := uint64(out.w) * uint64(out.h)
+	pix, stride, w := out.pix, out.stride, out.w
+	x, rowOff := 0, 0
+	var pixelIndex uint64
+	for suboffset := uint64(0); suboffset < uint64(byteCount); {
+		if !r.has(4) {
+			return errTruncated
+		}
+		b, g, rr := r.u8(), r.u8(), r.u8()
+		start := r.p
+		run, err := r.runLength(uint32(r.u8()))
+		if err != nil {
+			return err
+		}
+		suboffset += 1 + uint64(r.p-start) + 2
+		if pixelIndex >= pixelCount || uint64(run) > pixelCount-pixelIndex {
+			return fmt.Errorf("clear: residual run of %d at pixel %d exceeds %d", run, pixelIndex, pixelCount)
+		}
+		px := uint32(rr) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
+		for n := int(run); n > 0; {
+			k := min(n, w-x)
+			fillRGBA32(pix[rowOff+x*4:rowOff+(x+k)*4], px)
+			n -= k
+			if x += k; x == w {
+				x = 0
+				rowOff += stride
+			}
+		}
+		pixelIndex += uint64(run)
+	}
+	if pixelIndex != pixelCount {
+		return fmt.Errorf("clear: residual covers %d of %d pixels", pixelIndex, pixelCount)
+	}
+	return nil
+}
+
+// flushVBarBatch writes nb adjacent V-bars starting at column bx row-by-row
+// into out so each scanline store is contiguous across wide surface strides.
+func flushVBarBatch(pix []byte, stride, bx, yStart, count int, batch *[8]*vBar, nb int) {
+	if nb == 0 || count == 0 {
+		return
+	}
+	rowOff := yStart*stride + bx*4
+	if nb == 8 {
+		b0, b1, b2, b3 := batch[0], batch[1], batch[2], batch[3]
+		b4, b5, b6, b7 := batch[4], batch[5], batch[6], batch[7]
+		for y := range count {
+			dst := pix[rowOff : rowOff+32 : rowOff+32]
+			binary.LittleEndian.PutUint64(dst[0:], uint64(b0.rgba[y])|uint64(b1.rgba[y])<<32)
+			binary.LittleEndian.PutUint64(dst[8:], uint64(b2.rgba[y])|uint64(b3.rgba[y])<<32)
+			binary.LittleEndian.PutUint64(dst[16:], uint64(b4.rgba[y])|uint64(b5.rgba[y])<<32)
+			binary.LittleEndian.PutUint64(dst[24:], uint64(b6.rgba[y])|uint64(b7.rgba[y])<<32)
+			rowOff += stride
+		}
+		return
+	}
+	for y := range count {
+		dst := pix[rowOff : rowOff+nb*4 : rowOff+nb*4]
+		for k := range nb {
+			binary.LittleEndian.PutUint32(dst[k*4:], batch[k].rgba[y])
+		}
+		rowOff += stride
+	}
+}
+
+// bands decodes the bands layer (MS-RDPEGFX 2.2.4.1.1.2): each band is a
+// row of vertical bars, each taken from the V-bar storage or built from a
+// short V-bar and the band's background color.
+func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
+	if !r.has(uint64(byteCount)) {
+		return errTruncated
+	}
+	d.ensureVBars()
+	vBars := d.vBars
+	shortVBars := d.shortVBars
+	pix, stride := out.pix, out.stride
+
+	for suboffset := uint64(0); suboffset < uint64(byteCount); {
+		if !r.has(11) {
+			return errTruncated
+		}
+		xStart, xEnd := int(r.u16()), int(r.u16())
+		yStart, yEnd := int(r.u16()), int(r.u16())
+		bb, bg, br := r.u8(), r.u8(), r.u8()
+		bgPx := uint32(br) | uint32(bg)<<8 | uint32(bb)<<16 | 0xFF000000
+		suboffset += 11
+		if xEnd < xStart {
+			return fmt.Errorf("clear: band xEnd %d < xStart %d", xEnd, xStart)
+		}
+		if yEnd < yStart {
+			return fmt.Errorf("clear: band yEnd %d < yStart %d", yEnd, yStart)
+		}
+		vBarCount := xEnd - xStart + 1
+		vBarHeight := yEnd - yStart + 1
+		fastBounds := vBarCount <= out.w && xStart+vBarCount <= out.w && yStart+vBarHeight <= out.h
+
+		var batch [8]*vBar
+		nb := 0
+		batchX := xStart
+
+		for i := range vBarCount {
+			if !r.has(2) {
+				if nb > 0 {
+					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+				}
+				return errTruncated
+			}
+			header := r.u16()
+			suboffset += 2
+			if vBarHeight > maxVBarHeight {
+				if nb > 0 {
+					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+				}
+				return fmt.Errorf("clear: V-bar height %d > %d", vBarHeight, maxVBarHeight)
+			}
+
+			var entry, short *vBar
+			update := false
+			yOn, shortCount := 0, 0
+			switch {
+			case header&0xC000 == 0x4000: // SHORT_VBAR_CACHE_HIT
+				short = &shortVBars[header&0x3FFF]
+				if !r.has(1) {
+					if nb > 0 {
+						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					}
+					return errTruncated
+				}
+				yOn = int(r.u8())
+				suboffset++
+				shortCount = int(short.count)
+				update = true
+			case header&0xC000 == 0x0000: // SHORT_VBAR_CACHE_MISS
+				yOn = int(header & 0xFF)
+				yOff := int(header>>8) & 0x3F
+				if yOff < yOn {
+					if nb > 0 {
+						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					}
+					return fmt.Errorf("clear: short V-bar yOff %d < yOn %d", yOff, yOn)
+				}
+				shortCount = yOff - yOn
+				if shortCount > maxVBarHeight {
+					if nb > 0 {
+						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					}
+					return fmt.Errorf("clear: short V-bar of %d pixels > %d", shortCount, maxVBarHeight)
+				}
+				if !r.has(uint64(shortCount) * 3) {
+					if nb > 0 {
+						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					}
+					return errTruncated
+				}
+				short = &shortVBars[d.shortCursor]
+				short.setCount(shortCount)
+				src := r.b[r.p : r.p+shortCount*3 : r.p+shortCount*3]
+				for y := range shortCount {
+					o := y * 3
+					short.rgba[y] = uint32(src[o+2]) | uint32(src[o+1])<<8 | uint32(src[o])<<16 | 0xFF000000
+				}
+				r.p += shortCount * 3
+				suboffset += uint64(shortCount) * 3
+				d.shortCursor = (d.shortCursor + 1) % shortVBarSize
+				update = true
+			case header&0x8000 == 0x8000: // VBAR_CACHE_HIT
+				entry = &vBars[header&0x7FFF]
+				if entry.size == 0 {
+					entry.setCount(vBarHeight)
+				}
+			default:
+				if nb > 0 {
+					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+				}
+				return fmt.Errorf("clear: invalid V-bar header %#04x", header)
+			}
+
+			if update {
+				// Flush any buffered V-bars before mutating vBars[d.vBarCursor]
+				// so an earlier batched bar cannot be aliased by this overwrite.
+				if nb > 0 {
+					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					nb = 0
+				}
+				entry = &vBars[d.vBarCursor]
+				entry.setCount(vBarHeight)
+				topN := min(yOn, vBarHeight)
+				for y := range topN {
+					entry.rgba[y] = bgPx
+				}
+				count := 0
+				if yOn < vBarHeight {
+					count = min(shortCount, vBarHeight-yOn)
+				}
+				if count > int(short.count) {
+					return errors.New("clear: short V-bar too short")
+				}
+				copy(entry.rgba[topN:topN+count], short.rgba[:count])
+				for y := topN + count; y < vBarHeight; y++ {
+					entry.rgba[y] = bgPx
+				}
+				d.vBarCursor = (d.vBarCursor + 1) % vBarStorageSize
+			}
+
+			if int(entry.count) != vBarHeight {
+				if nb > 0 {
+					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					nb = 0
+				}
+				entry.setCount(vBarHeight)
+			}
+
+			if fastBounds {
+				if nb == 0 {
+					batchX = xStart + i
+				}
+				batch[nb] = entry
+				nb++
+				if nb == 8 {
+					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, 8)
+					nb = 0
+				}
+				continue
+			}
+
+			// Slow bounds-checked path when band approaches or exceeds surface edges.
+			if i < out.w {
+				count := min(int(entry.count), out.h)
+				x := xStart + i
+				if x >= out.w {
+					return fmt.Errorf("clear: V-bar column %d outside width %d", x, out.w)
+				}
+				for y := range count {
+					if yStart+y >= out.h {
+						return fmt.Errorf("clear: V-bar row %d outside height %d", yStart+y, out.h)
+					}
+					binary.LittleEndian.PutUint32(pix[(yStart+y)*stride+x*4:], entry.rgba[y])
+				}
+			}
+		}
+		if nb > 0 {
+			flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+		}
+	}
+	return nil
+}
+
+// subcodecs decodes the subcodec layer (MS-RDPEGFX 2.2.4.1.1.3):
+// rectangles each coded raw, with NSCodec or with RLEX.
+func (d *Decoder) subcodecs(r *reader, byteCount uint32, out *surface) error {
+	if !r.has(uint64(byteCount)) {
+		return errTruncated
+	}
+	for suboffset := uint64(0); suboffset < uint64(byteCount); {
+		if !r.has(subcodecHeaderLen) {
+			return errTruncated
+		}
+		xStart, yStart := int(r.u16()), int(r.u16())
+		w, h := int(r.u16()), int(r.u16())
+		dataLen := r.u32()
+		id := r.u8()
+		suboffset += subcodecHeaderLen
+		if !r.has(uint64(dataLen)) {
+			return errTruncated
+		}
+		if xStart+w > out.w || yStart+h > out.h {
+			return fmt.Errorf("clear: subcodec rectangle %d,%d %dx%d outside %dx%d", xStart, yStart, w, h, out.w, out.h)
+		}
+
+		switch id {
+		case subcodecUncompressed:
+			if uint64(dataLen) != uint64(w)*uint64(h)*3 {
+				return fmt.Errorf("clear: uncompressed subcodec has %d bytes for %dx%d", dataLen, w, h)
+			}
+			data := r.b[r.p : r.p+int(dataLen)]
+			srcStride := w * 3
+			dstRowBytes := w * 4
+			dstOff := yStart*out.stride + xStart*4
+			for y := range h {
+				codec.BGR24ToRGBA(data[y*srcStride:(y+1)*srcStride], out.pix[dstOff:dstOff+dstRowBytes])
+				dstOff += out.stride
+			}
+			r.p += int(dataLen)
+		case subcodecNSCodec:
+			// Decode NSCodec directly into the destination surface rectangle (zero intermediate alloc/copy).
+			dstOff := yStart*out.stride + xStart*4
+			if err := codec.DecodeNSCodecInto(out.pix[dstOff:], out.stride, r.b[r.p:r.p+int(dataLen)], w, h, false); err != nil {
+				return errors.New("clear: bad NSCodec subcodec data")
+			}
+			r.p += int(dataLen)
+		case subcodecRLEX:
+			sub := reader{b: r.b[r.p : r.p+int(dataLen)]}
+			if err := rlex(&sub, dataLen, xStart, yStart, w, h, out); err != nil {
+				return err
+			}
+			r.p += int(dataLen)
+		default:
+			return fmt.Errorf("clear: unknown subcodec id %d", id)
+		}
+		suboffset += uint64(dataLen)
+	}
+	return nil
+}
+
+// rlex decodes an RLEX subcodec rectangle (MS-RDPEGFX 2.2.4.1.1.3.1.1): a
+// palette, then segments of a run of one palette color followed by a
+// suite of consecutive palette colors. As in FreeRDP, the segments are
+// read until at least dataLen bytes are used.
+func rlex(r *reader, dataLen uint32, x0, y0, w, h int, out *surface) error {
+	if !r.has(1) {
+		return errTruncated
+	}
+	paletteCount := int(r.u8())
+	offset := uint64(1 + paletteCount*3)
+	if paletteCount < 1 || paletteCount > maxRLEXPalette {
+		return fmt.Errorf("clear: RLEX palette of %d colors", paletteCount)
+	}
+	if offset > uint64(dataLen) || !r.has(uint64(paletteCount)*3) {
+		return errTruncated
+	}
+	var palette [128]uint32
+	palSrc := r.b[r.p : r.p+paletteCount*3 : r.p+paletteCount*3]
+	for i := range paletteCount {
+		o := i * 3
+		palette[i] = uint32(palSrc[o+2]) | uint32(palSrc[o+1])<<8 | uint32(palSrc[o])<<16 | 0xFF000000
+	}
+	r.p += paletteCount * 3
+
+	pixelCount := uint64(w) * uint64(h)
+	var pixelIndex uint64
+	numBits := max(1, bits.Len(uint(paletteCount-1)))
+	stopMask := (1 << numBits) - 1
+	suiteMask := (1 << (8 - numBits)) - 1
+
+	x := 0
+	pix, stride := out.pix, out.stride
+	rowOff := y0*stride + x0*4
+
+	for offset < uint64(dataLen) {
+		if !r.has(2) {
+			return errTruncated
+		}
+		packed := int(r.u8())
+		first := uint32(r.u8())
+		var run uint32
+		if first < 0xFF {
+			run = first
+			offset += 2
+		} else {
+			start := r.p
+			var err error
+			run, err = r.runLength(first)
+			if err != nil {
+				return err
+			}
+			offset += 2 + uint64(r.p-start)
+		}
+
+		suiteDepth := (packed >> numBits) & suiteMask
+		stopIndex := packed & stopMask
+		startIndex := int(byte(stopIndex - suiteDepth))
+		if startIndex >= paletteCount {
+			return fmt.Errorf("clear: RLEX start index %d >= %d", startIndex, paletteCount)
+		}
+		if stopIndex >= paletteCount {
+			return fmt.Errorf("clear: RLEX stop index %d >= %d", stopIndex, paletteCount)
+		}
+		if pixelIndex+uint64(run) > pixelCount {
+			return fmt.Errorf("clear: RLEX run of %d at pixel %d exceeds %d", run, pixelIndex, pixelCount)
+		}
+
+		if run > 0 {
+			px := palette[startIndex]
+			n := int(run)
+			if x+n <= w {
+				fillRGBA32(pix[rowOff+x*4:rowOff+(x+n)*4], px)
+				if x += n; x == w {
+					x = 0
+					rowOff += stride
+				}
+			} else {
+				for n > 0 {
+					k := min(n, w-x)
+					fillRGBA32(pix[rowOff+x*4:rowOff+(x+k)*4], px)
+					n -= k
+					if x += k; x == w {
+						x = 0
+						rowOff += stride
+					}
+				}
+			}
+			pixelIndex += uint64(run)
+		}
+
+		suiteLen := suiteDepth + 1
+		if pixelIndex+uint64(suiteLen) > pixelCount {
+			return fmt.Errorf("clear: RLEX suite of %d at pixel %d exceeds %d", suiteLen, pixelIndex, pixelCount)
+		}
+		if x+suiteLen <= w {
+			dst := pix[rowOff+x*4 : rowOff+(x+suiteLen)*4]
+			for i := range suiteLen {
+				binary.LittleEndian.PutUint32(dst[i*4:], palette[startIndex+i])
+			}
+			if x += suiteLen; x == w {
+				x = 0
+				rowOff += stride
+			}
+		} else {
+			for i := range suiteLen {
+				binary.LittleEndian.PutUint32(pix[rowOff+x*4:], palette[startIndex+i])
+				if x++; x == w {
+					x = 0
+					rowOff += stride
+				}
+			}
+		}
+		pixelIndex += uint64(suiteLen)
+	}
+	if pixelIndex != pixelCount {
+		return fmt.Errorf("clear: RLEX covers %d of %d pixels", pixelIndex, pixelCount)
+	}
+	return nil
+}
+
+// log2Floor returns floor(log2(n)) for 0 < n < 256, and 0 for n = 0.
+func log2Floor(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return bits.Len(uint(n)) - 1
+}

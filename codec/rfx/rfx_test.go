@@ -1,0 +1,413 @@
+package rfx
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math/rand"
+	"testing"
+)
+
+// decodeSample parses data, failing the test on an error.
+func decodeSample(t *testing.T, ctx *Context, data []byte) *Frame {
+	t.Helper()
+	frame, err := ParseRFXMessage(data, ctx)
+	if err != nil {
+		t.Fatalf("ParseRFXMessage: %v", err)
+	}
+	return frame
+}
+
+func checkSampleTile(t *testing.T, tile *Tile) {
+	t.Helper()
+	if len(tile.RGBA) != TileRGBASize {
+		t.Fatalf("tile has %d bytes", len(tile.RGBA))
+	}
+	exact := 0
+	for i, want := range samplePicture {
+		px := tile.RGBA[i*4 : i*4+4]
+		w := [3]byte{byte(want >> 16), byte(want >> 8), byte(want)}
+		if px[3] != 255 || diff(px[0], w[0]) > 1 || diff(px[1], w[1]) > 1 || diff(px[2], w[2]) > 1 {
+			t.Fatalf("pixel %d,%d: %v, want %v", i%64, i/64, px, w)
+		}
+		if px[0] == w[0] && px[1] == w[1] && px[2] == w[2] {
+			exact++
+		}
+	}
+	// The reference is the picture before lossy coding, so not every
+	// pixel can match; rounding YCbCr->RGB matches 3411 (flooring, as
+	// FreeRDP, 751).
+	if exact < 3400 {
+		t.Errorf("only %d of 4096 pixels match exactly", exact)
+	}
+}
+
+// The sample decodes exactly as FreeRDP decodes it, not just within ±1.
+func TestSampleExact(t *testing.T) {
+	ctx := NewContext()
+	decodeSample(t, ctx, sampleHeader)
+	if ctx.Width != 64 || ctx.Height != 64 || ctx.EntropyMode != RLGR3 {
+		t.Errorf("context %+v", *ctx)
+	}
+	frame := decodeSample(t, ctx, sampleData)
+	if len(frame.Tiles) != 1 {
+		t.Fatalf("%d tiles", len(frame.Tiles))
+	}
+	if tl := frame.Tiles[0]; tl.X != 0 || tl.Y != 0 {
+		t.Errorf("tile at %d,%d", tl.X, tl.Y)
+	}
+	checkSampleTile(t, frame.Tiles[0])
+	if len(frame.Rects) != 1 || frame.Rects[0] != (Rect{0, 0, 64, 64}) {
+		t.Errorf("rects %v", frame.Rects)
+	}
+}
+
+// Header and frame messages in one stream, as in a WireToSurface1.
+func TestSampleOneStream(t *testing.T) {
+	data := append(append([]byte{}, sampleHeader...), sampleData...)
+	frame := decodeSample(t, NewContext(), data)
+	if len(frame.Tiles) != 1 {
+		t.Fatalf("%d tiles", len(frame.Tiles))
+	}
+	checkSampleTile(t, frame.Tiles[0])
+}
+
+// Frame messages with no header ever seen use the tileset's entropy mode.
+func TestSampleNoHeader(t *testing.T) {
+	frame := decodeSample(t, NewContext(), sampleData)
+	if len(frame.Tiles) != 1 {
+		t.Fatalf("%d tiles", len(frame.Tiles))
+	}
+	checkSampleTile(t, frame.Tiles[0])
+}
+
+// Header messages can repeat, and unknown blocks are skipped.
+func TestRepeatedHeadersAndUnknownBlocks(t *testing.T) {
+	unknown := []byte{0x34, 0x12, 10, 0, 0, 0, 1, 2, 3, 4}
+	var data []byte
+	data = append(data, sampleHeader...)
+	data = append(data, unknown...)
+	data = append(data, sampleHeader...)
+	data = append(data, sampleData[:14]...) // frame begin
+	data = append(data, unknown...)
+	data = append(data, sampleData[14:]...)
+	data = append(data, 0xff, 0xff) // trailing bytes shorter than a block header
+	frame := decodeSample(t, NewContext(), data)
+	if len(frame.Tiles) != 1 {
+		t.Fatalf("%d tiles", len(frame.Tiles))
+	}
+	checkSampleTile(t, frame.Tiles[0])
+}
+
+// An empty region is the channel's size.
+func TestEmptyRegion(t *testing.T) {
+	ctx := NewContext()
+	decodeSample(t, ctx, sampleHeader)
+	region := []byte{0xc6, 0xcc, 15, 0, 0, 0, 1, 0, 1, 0, 0, 0xc1, 0xca, 1, 0}
+	frame := decodeSample(t, ctx, region)
+	if len(frame.Rects) != 1 || frame.Rects[0] != (Rect{0, 0, 64, 64}) {
+		t.Errorf("rects %v", frame.Rects)
+	}
+	frame = decodeSample(t, NewContext(), region)
+	if len(frame.Rects) != 0 {
+		t.Errorf("rects %v with no channel size", frame.Rects)
+	}
+}
+
+func TestBadHeaders(t *testing.T) {
+	for name, mutate := range map[string]func([]byte){
+		"sync magic":    func(b []byte) { b[6] = 0 },
+		"sync version":  func(b []byte) { b[10] = 2 },
+		"context id":    func(b []byte) { b[18] = 2 },
+		"context chan":  func(b []byte) { b[19] = 0 },
+		"entropy":       func(b []byte) { b[24] = 0xa0 },
+		"codec version": func(b []byte) { b[31] = 2 },
+		"channel size":  func(b []byte) { b[43], b[44] = 0, 0 },
+	} {
+		b := append([]byte{}, sampleHeader...)
+		mutate(b)
+		if _, err := ParseRFXMessage(b, NewContext()); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	b := append([]byte{}, sampleData...)
+	b[2] = 0xff // frame begin longer than the stream
+	if _, err := ParseRFXMessage(b, NewContext()); !errors.Is(err, ErrInvalidBlockLength) {
+		t.Errorf("long block: %v", err)
+	}
+}
+
+// tilesetStream builds the sample's frame with the sample tile repeated
+// at n positions.
+func tilesetStream(n int) []byte {
+	const tsOff = 14 + 23 // frame begin, region
+	ts := sampleData[tsOff:]
+	tsLen := binary.LittleEndian.Uint32(ts[2:])
+	ts = ts[:tsLen]
+	head := append([]byte{}, ts[:27]...) // block header, channel, tileset fields, 1 quant
+	tile := ts[27:]
+	var tiles []byte
+	for i := 0; i < n; i++ {
+		t := append([]byte{}, tile...)
+		binary.LittleEndian.PutUint16(t[9:], uint16(i%30))
+		binary.LittleEndian.PutUint16(t[11:], uint16(i/30))
+		tiles = append(tiles, t...)
+	}
+	binary.LittleEndian.PutUint16(head[16:], uint16(n))
+	binary.LittleEndian.PutUint32(head[18:], uint32(len(tiles)))
+	binary.LittleEndian.PutUint32(head[2:], uint32(len(head)+len(tiles)))
+	var out []byte
+	out = append(out, sampleData[:tsOff]...)
+	out = append(out, head...)
+	out = append(out, tiles...)
+	out = append(out, sampleData[tsOff+int(tsLen):]...)
+	return out
+}
+
+// A full-screen frame's worth of tiles decodes, in parallel, the same.
+func TestManyTiles(t *testing.T) {
+	ctx := NewContext()
+	decodeSample(t, ctx, sampleHeader)
+	frame := decodeSample(t, ctx, tilesetStream(510))
+	if len(frame.Tiles) != 510 {
+		t.Fatalf("%d tiles", len(frame.Tiles))
+	}
+	for i, tl := range frame.Tiles {
+		if int(tl.X) != i%30 || int(tl.Y) != i/30 {
+			t.Fatalf("tile %d at %d,%d", i, tl.X, tl.Y)
+		}
+		if !bytes.Equal(tl.RGBA, frame.Tiles[0].RGBA) {
+			t.Fatalf("tile %d differs", i)
+		}
+	}
+	checkSampleTile(t, frame.Tiles[0])
+}
+
+// No input makes ParseRFXMessage panic: every prefix of the sample, and
+// random mutations of it.
+func TestMalformedInput(t *testing.T) {
+	full := append(append([]byte{}, sampleHeader...), tilesetStream(2)...)
+	for n := 0; n <= len(full); n++ {
+		_, _ = ParseRFXMessage(full[:n], NewContext())
+		ctx := NewContext()
+		_, _ = ParseRFXMessage(sampleHeader, ctx)
+		_, _ = ParseRFXMessage(sampleData[:min(n, len(sampleData))], ctx)
+	}
+	rng := rand.New(rand.NewSource(1))
+	iters := 5000
+	if testing.Short() {
+		iters = 500
+	}
+	b := make([]byte, len(full))
+	for i := 0; i < iters; i++ {
+		copy(b, full)
+		for m := rng.Intn(8) + 1; m > 0; m-- {
+			p := rng.Intn(len(b))
+			switch rng.Intn(3) {
+			case 0:
+				b[p] = byte(rng.Intn(256))
+			case 1:
+				b[p] ^= 1 << rng.Intn(8)
+			case 2:
+				b[p] = []byte{0, 0xff, 0x7f, 0x80}[rng.Intn(4)]
+			}
+		}
+		_, _ = ParseRFXMessage(b[:rng.Intn(len(b)+1)], NewContext())
+		_, _ = ParseRFXMessage(b, NewContext())
+	}
+	// Random component data in a valid tile.
+	for i := 0; i < 500; i++ {
+		copy(b, full)
+		hdr := len(sampleHeader) + 14 + 23 + 27 + 19
+		for p := hdr; p < hdr+2000; p++ {
+			b[p] = byte(rng.Intn(256))
+		}
+		_, _ = ParseRFXMessage(b, NewContext())
+	}
+}
+
+// rlgrEncode is FreeRDP's rfx_rlgr_encode, for round trips.
+func rlgrEncode(mode uint8, data []int16) []byte {
+	var out []byte
+	var acc uint64
+	var nacc uint
+	put := func(n uint, v uint32) {
+		for ; n > 0; n-- {
+			acc = acc<<1 | uint64(v>>(n-1)&1)
+			nacc++
+			if nacc == 8 {
+				out = append(out, byte(acc))
+				acc, nacc = 0, 0
+			}
+		}
+	}
+	putBit := func(count uint32, bit uint32) {
+		for ; count > 0; count-- {
+			put(1, bit)
+		}
+	}
+	update := func(p *uint32, d int) uint32 {
+		v := int(*p) + d
+		v = max(0, min(v, kpMax))
+		*p = uint32(v)
+		return *p >> lsGR
+	}
+	codeGR := func(krp *uint32, val uint32) {
+		kr := *krp >> lsGR
+		vk := val >> kr
+		putBit(vk, 1)
+		putBit(1, 0)
+		if kr > 0 {
+			put(uint(kr), val&(1<<kr-1))
+		}
+		if vk == 0 {
+			update(krp, -2)
+		} else if vk > 1 {
+			update(krp, int(vk))
+		}
+	}
+	twoMS := func(v int16) uint32 {
+		if v >= 0 {
+			return 2 * uint32(v)
+		}
+		return uint32(-2*int32(v) - 1)
+	}
+	k, kp, krp := uint32(1), uint32(8), uint32(8)
+	i := 0
+	next := func() int16 {
+		if i < len(data) {
+			i++
+			return data[i-1]
+		}
+		return 0
+	}
+	for i < len(data) {
+		if k != 0 {
+			zeros := uint32(0)
+			in := next()
+			for in == 0 && i < len(data) {
+				zeros++
+				in = next()
+			}
+			if in == 0 && i == len(data) {
+				zeros++
+			}
+			for runmax := uint32(1) << k; zeros >= runmax; runmax = 1 << k {
+				putBit(1, 0)
+				zeros -= runmax
+				k = update(&kp, upGR)
+			}
+			putBit(1, 1)
+			put(uint(k), zeros)
+			mag := uint32(in)
+			sign := uint32(0)
+			if in < 0 {
+				mag, sign = uint32(-int32(in)), 1
+			}
+			putBit(1, sign)
+			if mag > 0 {
+				mag--
+			}
+			codeGR(&krp, mag)
+			k = update(&kp, -dnGR)
+		} else if mode == RLGR1 {
+			v := twoMS(next())
+			codeGR(&krp, v)
+			if v != 0 {
+				k = update(&kp, -dqGR)
+			} else {
+				k = update(&kp, uqGR)
+			}
+		} else {
+			v1, v2 := twoMS(next()), twoMS(next())
+			sum := v1 + v2
+			codeGR(&krp, sum)
+			n := uint(0)
+			for s := sum; s != 0; s >>= 1 {
+				n++
+			}
+			put(n, v1)
+			if v1 != 0 && v2 != 0 {
+				k = update(&kp, -2*dqGR)
+			} else if v1 == 0 && v2 == 0 {
+				k = update(&kp, 2*uqGR)
+			}
+		}
+	}
+	if nacc > 0 {
+		out = append(out, byte(acc<<(8-nacc)))
+	}
+	return out
+}
+
+func TestRLGRRoundTrip(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	in := make([]int16, TilePixels)
+	out := make([]int16, TilePixels)
+	for _, mode := range []uint8{RLGR1, RLGR3} {
+		for iter := 0; iter < 300; iter++ {
+			density := rng.Float64()
+			scale := []int{2, 16, 300, 4000}[rng.Intn(4)]
+			for i := range in {
+				in[i] = 0
+				if rng.Float64() < density {
+					in[i] = int16(rng.Intn(2*scale+1) - scale)
+				}
+			}
+			enc := rlgrEncode(mode, in)
+			for i := range out {
+				out[i] = 12345
+			}
+			if err := rlgrDecode(mode, enc, out); err != nil {
+				t.Fatalf("mode %d: %v", mode, err)
+			}
+			for i := range in {
+				if in[i] != out[i] {
+					t.Fatalf("mode %d iter %d: coefficient %d is %d, want %d", mode, iter, i, out[i], in[i])
+				}
+			}
+		}
+	}
+}
+
+func TestDequantizeBands(t *testing.T) {
+	buf := make([]int16, TilePixels)
+	for i := range buf {
+		buf[i] = 1
+	}
+	q := quantValues{1, 2, 3, 4, 5, 6, 7, 8, 9, 10} // LL3 LH3 HL3 HH3 LH2 HL2 HH2 LH1 HL1 HH1
+	if err := dequantize(buf, &q); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		off  int
+		want int16
+	}{
+		{offsetHL1, 1 << 8}, {offsetLH1, 1 << 7}, {offsetHH1, 1 << 9},
+		{offsetHL2, 1 << 5}, {offsetLH2, 1 << 4}, {offsetHH2, 1 << 6},
+		{offsetHL3, 1 << 2}, {offsetLH3, 1 << 1}, {offsetHH3, 1 << 3}, {offsetLL3, 1},
+	} {
+		if buf[c.off] != c.want {
+			t.Errorf("band at %d: %d, want %d", c.off, buf[c.off], c.want)
+		}
+	}
+	q[0] = 0
+	if err := dequantize(buf, &q); err == nil {
+		t.Error("quant value 0 accepted")
+	}
+}
+
+func BenchmarkFrame510Tiles(b *testing.B) {
+	ctx := NewContext()
+	if _, err := ParseRFXMessage(sampleHeader, ctx); err != nil {
+		b.Fatal(err)
+	}
+	data := tilesetStream(510)
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseRFXMessage(data, ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
