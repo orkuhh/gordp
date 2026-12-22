@@ -5,7 +5,14 @@ import (
 	"fmt"
 )
 
-// ParseRFXMessage decodes a RemoteFX message stream (MS-RDPRFX 2.2.2): a
+// ParseRFXMessage decodes a RemoteFX message stream (MS-RDPRFX 2.2.2) into
+// ctx. It delegates to ctx.ParseMessage and returns ErrNilContext when ctx is
+// nil.
+func ParseRFXMessage(data []byte, ctx *Context) (*Frame, error) {
+	return ctx.ParseMessage(data)
+}
+
+// ParseMessage decodes a RemoteFX message stream (MS-RDPRFX 2.2.2): a
 // sequence of blocks, each a TS_RFX_BLOCKT header (blockType, blockLen)
 // and its body. Header messages (sync, codec versions, channels,
 // context) update ctx and may come before the frame in the same stream,
@@ -13,9 +20,9 @@ import (
 // region, tileset, frame end) make up the returned Frame. Unknown blocks
 // are skipped by their blockLen. Any malformed block is an error. The
 // tiles' pixels are ctx's until its next message, which reuses them.
-func ParseRFXMessage(data []byte, ctx *Context) (*Frame, error) {
+func (ctx *Context) ParseMessage(data []byte) (*Frame, error) {
 	if ctx == nil {
-		return nil, fmt.Errorf("rfx: nil context")
+		return nil, ErrNilContext
 	}
 	frame := &ctx.frame
 	frame.FrameIdx = 0
@@ -32,15 +39,15 @@ func ParseRFXMessage(data []byte, ctx *Context) (*Frame, error) {
 		body := data[off+6 : off+int(blockLen)]
 		off += int(blockLen)
 
-		// Blocks from WBT_CONTEXT to WBT_EXTENSION carry a
+		// Blocks from BlockContext to BlockExtension carry a
 		// TS_RFX_CODEC_CHANNELT: codecId 1, channelId 0xFF for the
 		// context and 0 for the others.
-		if blockType >= WBT_CONTEXT && blockType <= WBT_EXTENSION {
+		if blockType >= BlockContext && blockType <= BlockExtension {
 			if len(body) < 2 {
 				return nil, fmt.Errorf("%w: block 0x%04X has no codec channel", ErrInvalidBlockLength, blockType)
 			}
 			wantChannel := byte(0)
-			if blockType == WBT_CONTEXT {
+			if blockType == BlockContext {
 				wantChannel = 0xFF
 			}
 			if body[0] != 1 || body[1] != wantChannel {
@@ -51,25 +58,25 @@ func ParseRFXMessage(data []byte, ctx *Context) (*Frame, error) {
 
 		var err error
 		switch blockType {
-		case WBT_SYNC:
+		case BlockSync:
 			err = parseSync(body)
-		case WBT_CODEC_VERSIONS:
+		case BlockCodecVersions:
 			err = parseCodecVersions(body)
-		case WBT_CHANNELS:
+		case BlockChannels:
 			err = parseChannels(body, ctx)
-		case WBT_CONTEXT:
+		case BlockContext:
 			err = parseContext(body, ctx)
-		case WBT_FRAME_BEGIN:
+		case BlockFrameBegin:
 			// frameIdx (4), numRegions (2)
 			if len(body) < 6 {
 				return nil, fmt.Errorf("%w: frame begin", ErrInvalidBlockLength)
 			}
 			frame.FrameIdx = binary.LittleEndian.Uint32(body)
-		case WBT_REGION:
+		case BlockRegion:
 			err = parseRegion(body, ctx, frame)
-		case WBT_EXTENSION:
+		case BlockExtension:
 			tiles, err = parseTileset(body, ctx, tiles)
-		case WBT_FRAME_END:
+		case BlockFrameEnd:
 		default:
 			// Unknown block: skipped.
 		}
@@ -97,10 +104,10 @@ func parseSync(b []byte) error {
 	if len(b) < 6 {
 		return fmt.Errorf("%w: sync", ErrInvalidBlockLength)
 	}
-	if m := binary.LittleEndian.Uint32(b); m != WF_MAGIC {
+	if m := binary.LittleEndian.Uint32(b); m != SyncMagic {
 		return fmt.Errorf("%w: sync magic 0x%08X", ErrInvalidHeader, m)
 	}
-	if v := binary.LittleEndian.Uint16(b[4:]); v != WF_VERSION_1_0 {
+	if v := binary.LittleEndian.Uint16(b[4:]); v != Version10 {
 		return fmt.Errorf("%w: sync version 0x%04X", ErrInvalidHeader, v)
 	}
 	return nil
@@ -112,7 +119,7 @@ func parseCodecVersions(b []byte) error {
 	if len(b) < 4 {
 		return fmt.Errorf("%w: codec versions", ErrInvalidBlockLength)
 	}
-	if b[0] != 1 || b[1] != 1 || binary.LittleEndian.Uint16(b[2:]) != WF_VERSION_1_0 {
+	if b[0] != 1 || b[1] != 1 || binary.LittleEndian.Uint16(b[2:]) != Version10 {
 		return fmt.Errorf("%w: codec versions %d, id %d, version 0x%04X", ErrInvalidHeader, b[0], b[1], binary.LittleEndian.Uint16(b[2:]))
 	}
 	return nil
@@ -144,9 +151,9 @@ func parseContext(b []byte, ctx *Context) error {
 	}
 	props := binary.LittleEndian.Uint16(b[3:])
 	switch (props >> 9) & 0xF {
-	case CLW_ENTROPY_RLGR1:
+	case EntropyRLGR1:
 		ctx.EntropyMode = RLGR1
-	case CLW_ENTROPY_RLGR3:
+	case EntropyRLGR3:
 		ctx.EntropyMode = RLGR3
 	default:
 		return fmt.Errorf("%w: context entropy %d", ErrInvalidHeader, (props>>9)&0xF)
@@ -183,7 +190,7 @@ func parseRegion(b []byte, ctx *Context, frame *Frame) error {
 	}
 	b = b[8*n:]
 	// FreeRDP ignores a wrong regionType but rejects numTilesets != 1.
-	if binary.LittleEndian.Uint16(b) == CBT_REGION && binary.LittleEndian.Uint16(b[2:]) != 1 {
+	if binary.LittleEndian.Uint16(b) == BlockRegionType && binary.LittleEndian.Uint16(b[2:]) != 1 {
 		return fmt.Errorf("%w: region with %d tilesets", ErrInvalidHeader, binary.LittleEndian.Uint16(b[2:]))
 	}
 	return nil
@@ -208,7 +215,7 @@ func parseTileset(b []byte, ctx *Context, jobs []tileJob) ([]tileJob, error) {
 	if len(b) < 2 {
 		return jobs, fmt.Errorf("%w: tileset", ErrInvalidBlockLength)
 	}
-	if st := binary.LittleEndian.Uint16(b); st != CBT_TILESET {
+	if st := binary.LittleEndian.Uint16(b); st != BlockTileset {
 		// Some other extension: skipped.
 		return jobs, nil
 	}
@@ -236,9 +243,9 @@ func parseTileset(b []byte, ctx *Context, jobs []tileJob) ([]tileJob, error) {
 	mode := ctx.EntropyMode
 	if mode == 0 {
 		switch (props >> 10) & 0xF {
-		case CLW_ENTROPY_RLGR1:
+		case EntropyRLGR1:
 			mode = RLGR1
-		case CLW_ENTROPY_RLGR3:
+		case EntropyRLGR3:
 			mode = RLGR3
 		default:
 			return jobs, ErrNoEntropyMode
@@ -279,7 +286,7 @@ func parseTileset(b []byte, ctx *Context, jobs []tileJob) ([]tileJob, error) {
 		if len(b) < 19 {
 			return jobs, fmt.Errorf("%w: tile %d of %d", ErrInvalidBlockLength, i, numTiles)
 		}
-		if bt := binary.LittleEndian.Uint16(b); bt != CBT_TILE {
+		if bt := binary.LittleEndian.Uint16(b); bt != BlockTile {
 			return jobs, fmt.Errorf("%w: 0x%04X for tile %d", ErrInvalidBlockType, bt, i)
 		}
 		tl := binary.LittleEndian.Uint32(b[2:])

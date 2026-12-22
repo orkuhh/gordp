@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/audio"
 	"github.com/orkuhh/gordp/protocol/mcs"
 	"github.com/orkuhh/gordp/protocol/pdu"
@@ -233,8 +232,8 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 			return true, fmt.Errorf("channel %s: truncated PDU (got %d, want %d)", ch.name, len(chunk), total)
 		}
 		pdu := chunk[:total]
-		if logging.DebugEnabled() {
-			logging.Debug("channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
+		if c.debugEnabled() {
+			c.logDebug("channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
 		}
 		if ch.handle != nil {
 			ch.handle(pdu)
@@ -251,7 +250,7 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 			ch.buf = ch.buf[:0]
 		}
 	} else if !ch.active {
-		logging.Debug("Virtual channel %s: ignoring orphan chunk (flags=%#x)", ch.name, flags)
+		c.logDebug("Virtual channel %s: ignoring orphan chunk (flags=%#x)", ch.name, flags)
 		return true, nil
 	}
 	const maxChannelChunkPadding = 4096
@@ -277,8 +276,8 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 			return true, fmt.Errorf("channel %s: truncated reassembled PDU (got %d, want %d)", ch.name, got, want)
 		}
 		pdu := ch.buf[:ch.total]
-		if logging.DebugEnabled() {
-			logging.Debug("channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
+		if c.debugEnabled() {
+			c.logDebug("channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
 		}
 		if ch.handle != nil {
 			ch.handle(pdu)
@@ -417,11 +416,11 @@ func (c *Client) reactivate() error {
 	if err := c.connectionFinalization(); err != nil {
 		return err
 	}
-	if logging.DebugEnabled() {
+	if c.debugEnabled() {
 		c.mu.RLock()
 		w, h, shareID := c.desktopWidth, c.desktopHeight, c.shareID
 		c.mu.RUnlock()
-		logging.Debug("reactivated at %dx%d, share %#x", w, h, shareID)
+		c.logDebug("reactivated at %dx%d, share %#x", w, h, shareID)
 	}
 	return c.sendRefreshRect()
 }

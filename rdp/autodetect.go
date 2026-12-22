@@ -10,9 +10,28 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/mcs"
 )
+
+// NetMetrics holds the latest network characteristics reported by the server
+// via MS-RDPBCGR 2.2.14.1.4 auto-detect messages.
+type NetMetrics struct {
+	BaseRTT       time.Duration
+	RTT           time.Duration
+	BandwidthKbps uint32
+	HasBaseRTT    bool
+	HasRTT        bool
+	HasBandwidth  bool
+}
+
+// NetMetrics returns the latest auto-detected RTT and bandwidth metrics
+// reported by the server.
+func (c *Client) NetMetrics() NetMetrics {
+	c.mu.RLock()
+	m := c.netMetrics
+	c.mu.RUnlock()
+	return m
+}
 
 // Network auto-detection (MS-RDPBCGR 2.2.14): the client says it can, and
 // the server measures the round trip and the bandwidth, at connect time and
@@ -196,9 +215,60 @@ func (c *Client) handleAutodetect(req []byte) error {
 		}
 		return c.sendAutodetect(seq, kind, resp[:])
 	case netCharResult, netCharResultBW, netCharResultAll:
-		if len(req) >= 18 {
-			logging.Info("Auto-detect: network characteristics, base RTT %d ms, bandwidth %d kbit/s, RTT %d ms",
-				le.Uint32(req[6:]), le.Uint32(req[10:]), le.Uint32(req[14:]))
+		var (
+			updated bool
+			next    NetMetrics
+		)
+		switch typ {
+		case netCharResult:
+			if len(req) >= 14 {
+				next.BaseRTT = time.Duration(le.Uint32(req[6:10])) * time.Millisecond
+				next.RTT = time.Duration(le.Uint32(req[10:14])) * time.Millisecond
+				next.HasBaseRTT = true
+				next.HasRTT = true
+				updated = true
+			}
+		case netCharResultBW:
+			if len(req) >= 14 {
+				next.BandwidthKbps = le.Uint32(req[6:10])
+				next.RTT = time.Duration(le.Uint32(req[10:14])) * time.Millisecond
+				next.HasBandwidth = true
+				next.HasRTT = true
+				updated = true
+			}
+		case netCharResultAll:
+			if len(req) >= 18 {
+				next.BaseRTT = time.Duration(le.Uint32(req[6:10])) * time.Millisecond
+				next.BandwidthKbps = le.Uint32(req[10:14])
+				next.RTT = time.Duration(le.Uint32(req[14:18])) * time.Millisecond
+				next.HasBaseRTT = true
+				next.HasBandwidth = true
+				next.HasRTT = true
+				updated = true
+			}
+		}
+		if updated {
+			c.mu.Lock()
+			if next.HasBaseRTT {
+				c.netMetrics.BaseRTT = next.BaseRTT
+				c.netMetrics.HasBaseRTT = true
+			}
+			if next.HasBandwidth {
+				c.netMetrics.BandwidthKbps = next.BandwidthKbps
+				c.netMetrics.HasBandwidth = true
+			}
+			if next.HasRTT {
+				c.netMetrics.RTT = next.RTT
+				c.netMetrics.HasRTT = true
+			}
+			snapshot := c.netMetrics
+			cb := c.onNetMetrics
+			c.mu.Unlock()
+			c.logInfo("Auto-detect: network characteristics, base RTT %v, bandwidth %d kbit/s, RTT %v",
+				snapshot.BaseRTT, snapshot.BandwidthKbps, snapshot.RTT)
+			if cb != nil {
+				cb(snapshot)
+			}
 		}
 	}
 	return nil

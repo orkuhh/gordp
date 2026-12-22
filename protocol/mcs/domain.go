@@ -8,6 +8,7 @@ import (
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// DomainPDUApplication identifies an MCS Domain PDU choice tag (T.125).
 type DomainPDUApplication uint8
 
 const (
@@ -56,6 +57,7 @@ const (
 	tokenTestConfirm
 )
 
+// DomainPDU wraps a T.125 MCS Domain PDU.
 type DomainPDU struct {
 	Application DomainPDUApplication
 
@@ -69,6 +71,7 @@ type DomainPDU struct {
 	ServerSendDataIndication *ServerSendDataIndication
 }
 
+// Serialize encodes the domain PDU to wire format.
 func (pdu *DomainPDU) Serialize() []byte {
 	buf := new(bytes.Buffer)
 
@@ -92,6 +95,7 @@ func (pdu *DomainPDU) Serialize() []byte {
 	return buf.Bytes()
 }
 
+// Deserialize decodes a domain PDU from wire format.
 func (pdu *DomainPDU) Deserialize(wire io.Reader) error {
 	var (
 		application uint8

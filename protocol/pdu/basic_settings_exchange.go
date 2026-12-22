@@ -144,16 +144,24 @@ func newClientCoreData(selectedProtocol uint32, desktopWidth, desktopHeight uint
 }
 
 const (
-	// EncryptionFlag40Bit ENCRYPTION_FLAG_40BIT
+	// EncryptionFlag40Bit corresponds to ENCRYPTION_FLAG_40BIT.
+	//
+	// Deprecated: Use EncryptionMethodFlag40Bit instead.
 	EncryptionFlag40Bit uint32 = 0x00000001
 
-	// EncryptionFlag128Bit ENCRYPTION_FLAG_128BIT
+	// EncryptionFlag128Bit corresponds to ENCRYPTION_FLAG_128BIT.
+	//
+	// Deprecated: Use EncryptionMethodFlag128Bit instead.
 	EncryptionFlag128Bit uint32 = 0x00000002
 
-	// EncryptionFlag56Bit ENCRYPTION_FLAG_56BIT
+	// EncryptionFlag56Bit corresponds to ENCRYPTION_FLAG_56BIT.
+	//
+	// Deprecated: Use EncryptionMethodFlag56Bit instead.
 	EncryptionFlag56Bit uint32 = 0x00000008
 
-	// FIPSEncryptionFlag FIPS_ENCRYPTION_FLAG
+	// FIPSEncryptionFlag corresponds to FIPS_ENCRYPTION_FLAG.
+	//
+	// Deprecated: Use EncryptionMethodFlagFIPS instead.
 	FIPSEncryptionFlag uint32 = 0x00000010
 )
 
@@ -194,12 +202,52 @@ type ClientClusterData struct {
 	RedirectedSessionID uint32
 }
 
+// MonitorDefPrimary marks the primary monitor in MonitorDef.Flags (MS-RDPBCGR 2.2.1.3.6.1).
+const MonitorDefPrimary uint32 = 0x00000001
+
+// MonitorDef represents a MONITOR_DEF structure (MS-RDPBCGR 2.2.1.3.6.1).
+type MonitorDef struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+	Flags  uint32
+}
+
+// ClientMonitorData contains client monitor layout data (TS_UD_CS_MONITOR, CS_MONITOR 0xC005)
+// as specified in MS-RDPBCGR section 2.2.1.3.6.
+type ClientMonitorData struct {
+	Flags    uint32
+	Monitors []MonitorDef
+}
+
+// Serialize encodes the ClientMonitorData into its wire format with a CS_MONITOR header.
+func (d ClientMonitorData) Serialize() []byte {
+	const headerLen = 12 // type (2) + length (2) + flags (4) + monitorCount (4)
+	totalLen := headerLen + len(d.Monitors)*20
+	le := binary.LittleEndian
+	out := make([]byte, 0, totalLen)
+	out = le.AppendUint16(out, 0xC005)                  // header type CS_MONITOR
+	out = le.AppendUint16(out, uint16(totalLen))        // #nosec G115
+	out = le.AppendUint32(out, d.Flags)                 // flags (must be 0 per spec)
+	out = le.AppendUint32(out, uint32(len(d.Monitors))) // #nosec G115
+	for _, m := range d.Monitors {
+		out = le.AppendUint32(out, uint32(m.Left))   // #nosec G115
+		out = le.AppendUint32(out, uint32(m.Top))    // #nosec G115
+		out = le.AppendUint32(out, uint32(m.Right))  // #nosec G115
+		out = le.AppendUint32(out, uint32(m.Bottom)) // #nosec G115
+		out = le.AppendUint32(out, m.Flags)
+	}
+	return out
+}
+
 // ClientUserDataSet aggregates all client GCC user data blocks sent to the server.
 type ClientUserDataSet struct {
 	ClientCoreData     *ClientCoreData
 	ClientSecurityData *ClientSecurityData
 	ClientNetworkData  *ClientNetworkData
 	ClientClusterData  *ClientClusterData
+	ClientMonitorData  *ClientMonitorData
 }
 
 // NewClientUserDataSet creates a new ClientUserDataSet with the specified connection parameters.
@@ -216,86 +264,79 @@ func NewClientUserDataSet(selectedProtocol uint32,
 
 // Serialize encodes the ClientCoreData into its wire format with a CS_CORE header.
 func (data ClientCoreData) Serialize() []byte {
-	// Updated dataLen to include optional extended fields:
 	// Base: 216 bytes (header + fields up to ServerSelectedProtocol)
 	// + DesktopPhysicalWidth (4) + DesktopPhysicalHeight (4) + DesktopOrientation (2)
-	// + DesktopScaleFactor (4) + DeviceScaleFactor (4) = 234 bytes
+	// + DesktopScaleFactor (4) + DeviceScaleFactor (4) = 234 bytes.
 	const dataLen uint16 = 234
 
-	buf := new(bytes.Buffer)
+	le := binary.LittleEndian
+	out := make([]byte, 0, dataLen)
 
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0xC001)) // header type CS_CORE
-	_ = binary.Write(buf, binary.LittleEndian, dataLen)        // packet size
-
-	_ = binary.Write(buf, binary.LittleEndian, data.Version)
-	_ = binary.Write(buf, binary.LittleEndian, data.DesktopWidth)
-	_ = binary.Write(buf, binary.LittleEndian, data.DesktopHeight)
-	_ = binary.Write(buf, binary.LittleEndian, data.ColorDepth)
-	_ = binary.Write(buf, binary.LittleEndian, data.SASSequence)
-	_ = binary.Write(buf, binary.LittleEndian, data.KeyboardLayout)
-	_ = binary.Write(buf, binary.LittleEndian, data.ClientBuild)
-	_ = binary.Write(buf, binary.LittleEndian, data.ClientName)
-	_ = binary.Write(buf, binary.LittleEndian, data.KeyboardType)
-	_ = binary.Write(buf, binary.LittleEndian, data.KeyboardSubType)
-	_ = binary.Write(buf, binary.LittleEndian, data.KeyboardFunctionKey)
-	_ = binary.Write(buf, binary.LittleEndian, data.ImeFileName)
-	_ = binary.Write(buf, binary.LittleEndian, data.PostBeta2ColorDepth)
-	_ = binary.Write(buf, binary.LittleEndian, data.ClientProductId)
-	_ = binary.Write(buf, binary.LittleEndian, data.SerialNumber)
-	_ = binary.Write(buf, binary.LittleEndian, data.HighColorDepth)
-	_ = binary.Write(buf, binary.LittleEndian, data.SupportedColorDepths)
-	_ = binary.Write(buf, binary.LittleEndian, data.EarlyCapabilityFlags)
-	_ = binary.Write(buf, binary.LittleEndian, data.ClientDigProductId)
-	_ = binary.Write(buf, binary.LittleEndian, data.ConnectionType)
-	_ = binary.Write(buf, binary.LittleEndian, data.Pad1octet)
-	_ = binary.Write(buf, binary.LittleEndian, data.ServerSelectedProtocol)
+	out = le.AppendUint16(out, 0xC001) // header type CS_CORE
+	out = le.AppendUint16(out, dataLen)
+	out = le.AppendUint32(out, data.Version)
+	out = le.AppendUint16(out, data.DesktopWidth)
+	out = le.AppendUint16(out, data.DesktopHeight)
+	out = le.AppendUint16(out, data.ColorDepth)
+	out = le.AppendUint16(out, data.SASSequence)
+	out = le.AppendUint32(out, data.KeyboardLayout)
+	out = le.AppendUint32(out, data.ClientBuild)
+	out = append(out, data.ClientName[:]...)
+	out = le.AppendUint32(out, data.KeyboardType)
+	out = le.AppendUint32(out, data.KeyboardSubType)
+	out = le.AppendUint32(out, data.KeyboardFunctionKey)
+	out = append(out, data.ImeFileName[:]...)
+	out = le.AppendUint16(out, data.PostBeta2ColorDepth)
+	out = le.AppendUint16(out, data.ClientProductId)
+	out = le.AppendUint32(out, data.SerialNumber)
+	out = le.AppendUint16(out, data.HighColorDepth)
+	out = le.AppendUint16(out, data.SupportedColorDepths)
+	out = le.AppendUint16(out, data.EarlyCapabilityFlags)
+	out = append(out, data.ClientDigProductId[:]...)
+	out = append(out, data.ConnectionType, data.Pad1octet)
+	out = le.AppendUint32(out, data.ServerSelectedProtocol)
 	// Optional extended fields (MS-RDPBCGR 2.2.1.3.2)
-	_ = binary.Write(buf, binary.LittleEndian, data.DesktopPhysicalWidth)
-	_ = binary.Write(buf, binary.LittleEndian, data.DesktopPhysicalHeight)
-	_ = binary.Write(buf, binary.LittleEndian, data.DesktopOrientation)
-	_ = binary.Write(buf, binary.LittleEndian, data.DesktopScaleFactor)
-	_ = binary.Write(buf, binary.LittleEndian, data.DeviceScaleFactor)
+	out = le.AppendUint32(out, data.DesktopPhysicalWidth)
+	out = le.AppendUint32(out, data.DesktopPhysicalHeight)
+	out = le.AppendUint16(out, data.DesktopOrientation)
+	out = le.AppendUint32(out, data.DesktopScaleFactor)
+	out = le.AppendUint32(out, data.DeviceScaleFactor)
 
-	return buf.Bytes()
+	return out
 }
 
 const (
-	// EncryptionMethodFlag40Bit 40BIT_ENCRYPTION_FLAG
+	// EncryptionMethodFlag40Bit corresponds to 40BIT_ENCRYPTION_FLAG.
 	EncryptionMethodFlag40Bit uint32 = 0x00000001
 
-	// EncryptionMethodFlag56Bit 56BIT_ENCRYPTION_FLAG
+	// EncryptionMethodFlag56Bit corresponds to 56BIT_ENCRYPTION_FLAG.
 	EncryptionMethodFlag56Bit uint32 = 0x00000008
 
-	// EncryptionMethodFlag128Bit 128BIT_ENCRYPTION_FLAG
+	// EncryptionMethodFlag128Bit corresponds to 128BIT_ENCRYPTION_FLAG.
 	EncryptionMethodFlag128Bit uint32 = 0x00000002
 
-	// EncryptionMethodFlagFIPS FIPS_ENCRYPTION_FLAG
+	// EncryptionMethodFlagFIPS corresponds to FIPS_ENCRYPTION_FLAG.
 	EncryptionMethodFlagFIPS uint32 = 0x00000010
 )
 
 // Serialize encodes the ClientSecurityData into its wire format with a CS_SECURITY header.
 func (data ClientSecurityData) Serialize() []byte {
 	const dataLen uint16 = 12
-
-	buf := bytes.NewBuffer(make([]byte, 0, 12))
-
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0xC002)) // header type CS_SECURITY
-	_ = binary.Write(buf, binary.LittleEndian, dataLen)        // packet size
-
-	_ = binary.Write(buf, binary.LittleEndian, data.EncryptionMethods)
-	_ = binary.Write(buf, binary.LittleEndian, data.ExtEncryptionMethods)
-
-	return buf.Bytes()
+	var out [dataLen]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], 0xC002) // header type CS_SECURITY
+	le.PutUint16(out[2:4], dataLen)
+	le.PutUint32(out[4:8], data.EncryptionMethods)
+	le.PutUint32(out[8:12], data.ExtEncryptionMethods)
+	return out[:]
 }
 
 // Serialize encodes the ChannelDefinitionStructure into its wire format.
 func (s ChannelDefinitionStructure) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.Name)
-	_ = binary.Write(buf, binary.LittleEndian, s.Options)
-
-	return buf.Bytes()
+	var out [12]byte
+	copy(out[0:8], s.Name[:])
+	binary.LittleEndian.PutUint32(out[8:12], s.Options)
+	return out[:]
 }
 
 // Static virtual channel options (MS-RDPBCGR 2.2.1.3.4.1).
@@ -346,39 +387,29 @@ func newClientNetworkData(channelNames []string) *ClientNetworkData {
 // Serialize encodes the ClientNetworkData into its wire format with a CS_NET header.
 func (data ClientNetworkData) Serialize() []byte {
 	const headerLen = 8
-
-	chBuf := new(bytes.Buffer)
-
+	pktSize := headerLen + len(data.ChannelDefArray)*12
+	le := binary.LittleEndian
+	out := make([]byte, 0, pktSize)
+	out = le.AppendUint16(out, 0xC003)                            // header type CS_NET
+	out = le.AppendUint16(out, uint16(pktSize))                   // #nosec G115
+	out = le.AppendUint32(out, uint32(len(data.ChannelDefArray))) // #nosec G115
 	for _, channelDef := range data.ChannelDefArray {
-		chBuf.Write(channelDef.Serialize())
+		out = append(out, channelDef.Name[:]...)
+		out = le.AppendUint32(out, channelDef.Options)
 	}
-
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0xC003)) // header type CS_NET
-	pktSize := uint16(headerLen + chBuf.Len())                 // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, pktSize)
-
-	_ = binary.Write(buf, binary.LittleEndian, uint32(len(data.ChannelDefArray))) // #nosec G115
-
-	buf.Write(chBuf.Bytes())
-
-	return buf.Bytes()
+	return out
 }
 
 // Serialize encodes the ClientClusterData into its wire format with a CS_CLUSTER header.
 func (d ClientClusterData) Serialize() []byte {
 	const dataLen uint16 = 12
-
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0xC004)) // header type CS_CLUSTER
-	_ = binary.Write(buf, binary.LittleEndian, dataLen)        // packet size
-
-	_ = binary.Write(buf, binary.LittleEndian, d.Flags)
-	_ = binary.Write(buf, binary.LittleEndian, d.RedirectedSessionID)
-
-	return buf.Bytes()
+	var out [dataLen]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], 0xC004) // header type CS_CLUSTER
+	le.PutUint16(out[2:4], dataLen)
+	le.PutUint32(out[4:8], d.Flags)
+	le.PutUint32(out[8:12], d.RedirectedSessionID)
+	return out[:]
 }
 
 // Serialize encodes all client user data blocks into their combined wire format.
@@ -399,6 +430,10 @@ func (ud ClientUserDataSet) Serialize() []byte {
 
 	if ud.ClientNetworkData != nil {
 		buf.Write(ud.ClientNetworkData.Serialize())
+	}
+
+	if ud.ClientMonitorData != nil {
+		buf.Write(ud.ClientMonitorData.Serialize())
 	}
 
 	return buf.Bytes()

@@ -4,10 +4,12 @@ package mcs
 
 import "github.com/orkuhh/gordp/protocol/x224"
 
+// Protocol implements the T.125 MCS layer over an X.224 connection.
 type Protocol struct {
 	x224Conn x224Conn
 }
 
+// New creates a new MCS Protocol layered over x224Conn.
 func New(x224Conn *x224.Protocol) *Protocol {
 	return &Protocol{
 		x224Conn: x224Conn,

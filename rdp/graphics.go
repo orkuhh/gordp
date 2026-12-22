@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/orkuhh/gordp/codec/zgfx"
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/drdynvc"
 	"github.com/orkuhh/gordp/protocol/mcs"
 	"github.com/orkuhh/gordp/protocol/pdu"
@@ -75,12 +74,13 @@ func (c *Client) getGraphics() *graphics {
 
 // EnableGraphics has the client ask for the graphics pipeline, which a
 // server that has it uses in place of bitmap updates. h's functions are
-// called on the goroutine reading the server's updates. It needs display
-// control's dynamic channels (EnableDisplayControl).
+// called on the goroutine reading the server's updates. DRDYNVC is enabled
+// automatically when not already configured.
 func (c *Client) EnableGraphics(h GraphicsHandler) {
 	c.mu.Lock()
-	c.graphics = &graphics{h: h, zgfx: zgfx.NewDecompressor()}
+	c.graphics = &graphics{client: c, h: h, zgfx: zgfx.NewDecompressor()}
 	c.mu.Unlock()
+	c.ensureDisplayControl()
 }
 
 // SendGraphics sends RDPGFX PDUs to the server, uncompressed, as clients
@@ -102,6 +102,7 @@ const maxDynamicMessage = 64 << 20
 
 // graphics is the graphics pipeline's state: its decompression history.
 type graphics struct {
+	client *Client
 	h      GraphicsHandler
 	zgfx   *zgfx.Decompressor
 	outBuf []byte // reused when h.Data is used synchronously
@@ -130,7 +131,7 @@ func (g *graphics) receive(data []byte) error {
 			PutGraphicsBufPtr(bp)
 			// What follows refers to a history this message didn't fill: the
 			// pictures go wrong from here, which is for the log to say.
-			logging.Warn("Graphics pipeline: %d bytes: %v", len(data), err)
+			g.client.logWarn("Graphics pipeline: %d bytes: %v", len(data), err)
 			return err
 		}
 		if len(pdus) == 0 {
@@ -153,7 +154,7 @@ func (g *graphics) receive(data []byte) error {
 	if err != nil {
 		// What follows refers to a history this message didn't fill: the
 		// pictures go wrong from here, which is for the log to say.
-		logging.Warn("Graphics pipeline: %d bytes: %v", len(data), err)
+		g.client.logWarn("Graphics pipeline: %d bytes: %v", len(data), err)
 		return err
 	}
 	if cap(pdus) <= 4<<20 {

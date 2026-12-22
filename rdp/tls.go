@@ -10,8 +10,6 @@ import (
 	"net/netip"
 	"strings"
 	"time"
-
-	"github.com/orkuhh/gordp/logging"
 )
 
 func isTLSCertError(err error) bool {
@@ -67,7 +65,7 @@ func (c *Client) StartTLS() error {
 	// Enforce TLS >= 1.2 strictly even when custom TOFU verification or
 	// skipTLSValidation is active (never fall back to TLS 1.0/1.1).
 	if insecureSkipVerify {
-		logging.Warn("TLS certificate validation disabled - connection vulnerable to MITM attacks")
+		c.logWarn("TLS certificate validation disabled - connection vulnerable to MITM attacks")
 	}
 
 	rawConn, closed := c.currentConn()
@@ -106,8 +104,8 @@ func (c *Client) StartTLS() error {
 	tlsConn := tls.Client(wrapReadBuffer(rawConn), tlsConfig)
 
 	// Set handshake timeout to prevent hanging on any net.Conn (including tunneled connections).
-	_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
-	defer func() { _ = rawConn.SetDeadline(time.Time{}) }()
+	restoreDeadline := c.applyPhaseDeadline(rawConn, 30*time.Second)
+	defer restoreDeadline()
 
 	if err := tlsConn.Handshake(); err != nil {
 		if insecureSkipVerify {
@@ -134,7 +132,7 @@ func (c *Client) StartTLS() error {
 	case insecureSkipVerify:
 		verifyMode = "skipped"
 	}
-	logging.Info("TLS: version=%s cipher=%s serverName=%s verify=%s",
+	c.logInfo("TLS: version=%s cipher=%s serverName=%s verify=%s",
 		tlsVersionString(state.Version),
 		tls.CipherSuiteName(state.CipherSuite),
 		state.ServerName,

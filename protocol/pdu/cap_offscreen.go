@@ -1,12 +1,11 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
 // OffscreenBitmapCacheCapabilitySet represents the TS_OFFSCREEN_CAPABILITYSET
-// structure (MS-RDPBCGR 2.2.7.2.6).
+// structure (MS-RDPBCGR 2.2.7.1.9).
 type OffscreenBitmapCacheCapabilitySet struct {
 	OffscreenSupportLevel uint32
 	OffscreenCacheSize    uint16
@@ -23,11 +22,10 @@ func NewOffscreenBitmapCacheCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *OffscreenBitmapCacheCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.OffscreenSupportLevel)
-	_ = binary.Write(buf, binary.LittleEndian, s.OffscreenCacheSize)
-	_ = binary.Write(buf, binary.LittleEndian, s.OffscreenCacheEntries)
-
-	return buf.Bytes()
+	var out [8]byte
+	le := binary.LittleEndian
+	le.PutUint32(out[0:4], s.OffscreenSupportLevel)
+	le.PutUint16(out[4:6], s.OffscreenCacheSize)
+	le.PutUint16(out[6:8], s.OffscreenCacheEntries)
+	return out[:]
 }

@@ -5,7 +5,9 @@ package rdp
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"strings"
@@ -13,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/fastpath"
 	"github.com/orkuhh/gordp/protocol/mcs"
 	"github.com/orkuhh/gordp/protocol/mppc"
@@ -24,11 +25,15 @@ import (
 
 // Client represents an RDP client connection to a remote desktop server.
 type Client struct {
-	mu          sync.RWMutex
-	connMu      sync.RWMutex
-	writeMu     sync.Mutex
-	chanWriteMu sync.Mutex
-	closed      bool
+	mu                sync.RWMutex
+	connMu            sync.RWMutex
+	writeMu           sync.Mutex
+	chanWriteMu       sync.Mutex
+	closed            bool
+	connectStarted    bool
+	handshakeActive   bool
+	handshakeCanceled bool
+	readCtxActive     bool
 
 	conn       net.Conn
 	buffReader *bufio.Reader
@@ -37,9 +42,15 @@ type Client struct {
 	mcsLayer   mcs.MCSLayer
 	fastPath   *fastpath.Protocol
 
-	domain   string
-	username string
-	password string
+	domain      string
+	workstation string
+	username    string
+	password    string
+
+	dialContext DialContextFunc
+	dialAddr    string
+	initErr     error
+	logger      atomic.Pointer[slog.Logger]
 
 	desktopWidth, desktopHeight uint16
 	colorDepth                  int
@@ -62,15 +73,18 @@ type Client struct {
 	lastErrorInfo     atomic.Uint32
 	// bytesIn counts what the client read, and ad is the bandwidth
 	// measurement under way (auto-detection).
-	bytesIn atomic.Int64
-	ad      autodetect
-	rtt     time.Duration // the connection request's round trip
+	bytesIn      atomic.Int64
+	ad           autodetect
+	netMetrics   NetMetrics
+	onNetMetrics func(NetMetrics)
+	rtt          time.Duration // the connection request's round trip
 	// bulk decompresses the updates, fast-path and slow-path, which share
 	// a history; channelBulk the virtual channels', which have their own.
 	bulk, channelBulk mppc.Decompressor
 
 	// NLA configuration
-	useNLA bool
+	useNLA            bool
+	useChannelBinding bool
 
 	// Audio handler
 	audioHandler *AudioHandler
@@ -79,6 +93,8 @@ type Client struct {
 	displayControl *DisplayControlHandler
 	// graphics is the graphics pipeline, when the client takes it.
 	graphics *graphics
+	// dynChannels maps custom DRDYNVC dynamic channel names to handlers.
+	dynChannels map[string]DynamicChannelHandler
 
 	// RemoteFX-Image support
 	enableRFX bool
@@ -147,6 +163,38 @@ func normalizeRDPAddr(hostname string) (addr, host string) {
 	return net.JoinHostPort(host, "3389"), host
 }
 
+// New creates an RDP client configured with opts without dialing yet.
+// Call ConnectContext (or Connect) to dial and perform the RDP handshake.
+// Validation errors from addr, desktop dimensions, or options are surfaced by
+// ConnectContext.
+func New(addr, user, password string, width, height, colorDepth int, opts ...Option) *Client {
+	c := &Client{
+		username:         user,
+		password:         password,
+		colorDepth:       colorDepth,
+		selectedProtocol: pdu.NegotiationProtocolSSL,
+	}
+	if strings.TrimSpace(addr) == "" {
+		c.initErr = errors.New("rdp: empty server address")
+	} else {
+		c.dialAddr, c.dialHost = normalizeRDPAddr(addr)
+	}
+	if _, err := ValidateFramebufferDimensions(width, height); err != nil {
+		if c.initErr == nil {
+			c.initErr = err
+		}
+	} else {
+		c.desktopWidth = uint16(width)   // #nosec G115 -- validated 1..=8192
+		c.desktopHeight = uint16(height) // #nosec G115 -- validated 1..=8192
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
 // NewClientWithDialContext creates a new RDP client using a caller-supplied TCP dialer.
 func NewClientWithDialContext(
 	ctx context.Context,
@@ -170,7 +218,9 @@ func NewClientWithDialContext(
 		desktopHeight:     uint16(desktopHeight), // #nosec G115 -- validated 1..=8192
 		colorDepth:        colorDepth,
 		selectedProtocol:  pdu.NegotiationProtocolSSL,
+		dialAddr:          addr,
 		dialHost:          host,
+		dialContext:       dialContext,
 		skipTLSValidation: false,
 		tlsServerName:     "",
 	}
@@ -182,12 +232,73 @@ func NewClientWithDialContext(
 	if tc, ok := c.conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	c.buffReader = c.newReader()
+	c.initProtocolLayers()
+	return c, nil
+}
+
+func (c *Client) initProtocolLayers() {
+	c.buffReader = c.newReaderFor(c.conn)
 	c.tpktLayer = tpkt.New(c)
 	c.x224Layer = x224.New(c.tpktLayer)
 	c.mcsLayer = mcs.New(c.x224Layer)
 	c.fastPath = fastpath.New(c)
-	return c, nil
+}
+
+func (c *Client) applyPhaseDeadline(conn net.Conn, timeout time.Duration) func() {
+	c.connMu.Lock()
+	if c.closed || conn == nil {
+		c.connMu.Unlock()
+		return func() {}
+	}
+	if c.handshakeCanceled {
+		_ = conn.SetDeadline(time.Unix(1, 0))
+		c.connMu.Unlock()
+		return func() {
+			c.connMu.Lock()
+			if !c.closed && c.handshakeCanceled {
+				_ = conn.SetDeadline(time.Unix(1, 0))
+			}
+			c.connMu.Unlock()
+		}
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	c.connMu.Unlock()
+	return func() {
+		c.connMu.Lock()
+		if !c.closed {
+			if c.handshakeCanceled {
+				_ = conn.SetDeadline(time.Unix(1, 0))
+			} else {
+				_ = conn.SetDeadline(time.Time{})
+			}
+		}
+		c.connMu.Unlock()
+	}
+}
+
+func (c *Client) applyFinalizationDeadline(conn net.Conn, timeout time.Duration) func() {
+	c.connMu.Lock()
+	if c.closed || conn == nil {
+		c.connMu.Unlock()
+		return func() {}
+	}
+	if c.handshakeActive {
+		c.connMu.Unlock()
+		return c.applyPhaseDeadline(conn, timeout)
+	}
+	if c.readCtxActive {
+		c.connMu.Unlock()
+		return func() {}
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	c.connMu.Unlock()
+	return func() {
+		c.connMu.Lock()
+		if !c.closed && !c.readCtxActive {
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+		c.connMu.Unlock()
+	}
 }
 
 // SetTLSConfig allows setting TLS configuration for the RDP client
@@ -231,20 +342,30 @@ func (c *Client) DesktopSize() (int, int) {
 // EnableDisplayControl enables dynamic display resize support.
 // This adds the DRDYNVC channel which is required for display control.
 func (c *Client) EnableDisplayControl() {
+	c.ensureDisplayControl()
+}
+
+func (c *Client) ensureDisplayControl() *DisplayControlHandler {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, ch := range c.channels {
-		if ch == "drdynvc" {
-			return
-		}
+	if c.displayControl != nil {
+		return c.displayControl
 	}
 	dc := NewDisplayControlHandler(c)
 	c.displayControl = dc
 	c.addChannelLocked("drdynvc", func(data []byte) {
 		if err := dc.HandleDRDYNVC(data); err != nil {
-			logging.Debug("DRDYNVC: %v", err)
+			c.logDebug("DRDYNVC: %v", err)
 		}
 	})
+	return dc
+}
+
+func (c *Client) getDynamicChannel(name string) (DynamicChannelHandler, bool) {
+	c.mu.RLock()
+	h, ok := c.dynChannels[name]
+	c.mu.RUnlock()
+	return h, ok
 }
 
 // RequestResize requests a display resize via the display control channel.

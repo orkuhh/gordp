@@ -41,6 +41,8 @@ func (p *Protocol) ReceiveBytes() ([]byte, error) {
 	return io.ReadAll(wire)
 }
 
+// Receive reads one X.224 Data TPDU, consumes its 3-byte header, and returns
+// a reader positioned at the payload.
 func (p *Protocol) Receive() (io.Reader, error) {
 	wire, err := p.tpktConn.Receive()
 	if err != nil {

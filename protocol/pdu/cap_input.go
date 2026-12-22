@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -30,15 +29,14 @@ func NewInputCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *InputCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.InputFlags)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // padding
-	_ = binary.Write(buf, binary.LittleEndian, s.KeyboardLayout)
-	_ = binary.Write(buf, binary.LittleEndian, s.KeyboardType)
-	_ = binary.Write(buf, binary.LittleEndian, s.KeyboardSubType)
-	_ = binary.Write(buf, binary.LittleEndian, s.KeyboardFunctionKey)
-	_ = binary.Write(buf, binary.LittleEndian, s.ImeFileName)
-
-	return buf.Bytes()
+	var out [84]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], s.InputFlags)
+	// out[2:4] padding (zeroed)
+	le.PutUint32(out[4:8], s.KeyboardLayout)
+	le.PutUint32(out[8:12], s.KeyboardType)
+	le.PutUint32(out[12:16], s.KeyboardSubType)
+	le.PutUint32(out[16:20], s.KeyboardFunctionKey)
+	copy(out[20:84], s.ImeFileName[:])
+	return out[:]
 }

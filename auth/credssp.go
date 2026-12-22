@@ -8,17 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 )
 
-// TSRequest represents a decoded CredSSP request
+// TSRequest represents a decoded CredSSP TSRequest message.
 type TSRequest struct {
 	Version     int
 	NegoTokens  []NegoToken
 	AuthInfo    []byte
 	PubKeyAuth  []byte
-	ClientNonce []byte // For version 5+ (reserved for callers that keep a direction-specific copy)
-	ErrorCode   uint32 // For version 3+
-	ServerNonce []byte // Context tag [5]; serverNonce in a challenge, clientNonce in a client request
+	ClientNonce []byte // Optional client nonce (version 5+); reserved for callers tracking direction separately.
+	ErrorCode   uint32 // Error code returned by the server (version 3+).
+	ServerNonce []byte // Context tag [5]; carries serverNonce in server challenges and clientNonce in client requests.
 }
 
 const (
@@ -35,8 +36,8 @@ var (
 )
 
 // ComputeClientPubKeyAuth computes the client-to-server CredSSP pubKeyAuth value.
-// For version 2-4: just encrypt the public key.
-// For version 5+: compute SHA256(magic || nonce || pubKey) and encrypt.
+// For versions 2-4, it returns a clone of pubKey so callers cannot alias the input slice.
+// For version 5+, it returns SHA256(magic || nonce || pubKey).
 // The nonce is the binding nonce selected for this handshake; for modern servers
 // that send a serverNonce in the challenge, use that server nonce rather than
 // the client's initial nonce.
@@ -50,8 +51,8 @@ func ComputeClientPubKeyAuth(version int, pubKey, nonce []byte) []byte {
 		h.Write(pubKey)
 		return h.Sum(nil)
 	}
-	// Version 2-4: Direct public key (will be encrypted by caller)
-	return pubKey
+	// Version 2-4: Direct public key (cloned to avoid aliasing caller's slice).
+	return slices.Clone(pubKey)
 }
 
 // ValidateCredSSPVersion enforces INV-RDP-1 for CredSSP version negotiation:
@@ -107,7 +108,7 @@ func CredSSPBindingNonce(req *TSRequest, clientNonce []byte) []byte {
 	return append([]byte(nil), clientNonce...)
 }
 
-// NegoToken wraps an NTLM message
+// NegoToken wraps an NTLM message inside a CredSSP TSRequest.
 type NegoToken struct {
 	Data []byte
 }
@@ -134,54 +135,45 @@ func EncodeTSRequestWithNonce(ntlmMessages [][]byte, authInfo []byte, pubKeyAuth
 	return EncodeTSRequestWithVersion(6, ntlmMessages, authInfo, pubKeyAuth, clientNonce)
 }
 
-// EncodeTSRequestWithVersion encodes a TSRequest with explicit version control
+// EncodeTSRequestWithVersion encodes a TSRequest with explicit version control.
 func EncodeTSRequestWithVersion(version int, ntlmMessages [][]byte, authInfo []byte, pubKeyAuth []byte, clientNonce []byte) []byte {
-	buf := &bytes.Buffer{}
-
-	// Build the inner content first
-	inner := &bytes.Buffer{}
+	var inner bytes.Buffer
 
 	// [0] version INTEGER
-	versionBytes := encodeContextTag(0, encodeInteger(version))
-	inner.Write(versionBytes)
+	inner.Write(encodeContextTag(0, encodeInteger(version)))
 
 	// [1] negoTokens NegoData OPTIONAL
 	if len(ntlmMessages) > 0 {
-		negoData := &bytes.Buffer{}
+		var negoData bytes.Buffer
 		for _, msg := range ntlmMessages {
 			// NegoDataItem ::= SEQUENCE { negoToken [0] OCTET STRING }
-			item := encodeSequence(encodeContextTag(0, encodeOctetString(msg)))
-			negoData.Write(item)
+			negoData.Write(encodeSequence(encodeContextTag(0, encodeOctetString(msg))))
 		}
 		// NegoData ::= SEQUENCE OF NegoDataItem
-		negoTokens := encodeContextTag(1, encodeSequence(negoData.Bytes()))
-		inner.Write(negoTokens)
+		inner.Write(encodeContextTag(1, encodeSequence(negoData.Bytes())))
 	}
 
 	// [2] authInfo OCTET STRING OPTIONAL
 	if len(authInfo) > 0 {
-		authInfoBytes := encodeContextTag(2, encodeOctetString(authInfo))
-		inner.Write(authInfoBytes)
+		inner.Write(encodeContextTag(2, encodeOctetString(authInfo)))
 	}
 
 	// [3] pubKeyAuth OCTET STRING OPTIONAL
 	if len(pubKeyAuth) > 0 {
-		pubKeyAuthBytes := encodeContextTag(3, encodeOctetString(pubKeyAuth))
-		inner.Write(pubKeyAuthBytes)
+		inner.Write(encodeContextTag(3, encodeOctetString(pubKeyAuth)))
 	}
 
 	// [5] clientNonce OCTET STRING OPTIONAL (version 5+)
 	if len(clientNonce) > 0 {
-		clientNonceBytes := encodeContextTag(5, encodeOctetString(clientNonce))
-		inner.Write(clientNonceBytes)
+		inner.Write(encodeContextTag(5, encodeOctetString(clientNonce)))
 	}
 
-	// Wrap in SEQUENCE
-	buf.Write(encodeSequence(inner.Bytes()))
-	return buf.Bytes()
+	return encodeSequence(inner.Bytes())
 }
 
 // DecodeTSRequest decodes a TSRequest from DER bytes, failing closed on malformed DER.
+// Any context tag [5] nonce is populated in ServerNonce; callers tracking client and
+// server nonces separately may copy it into ClientNonce when decoding a client request.
 func DecodeTSRequest(data []byte) (*TSRequest, error) {
 	req := &TSRequest{}
 
@@ -264,7 +256,7 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 	return req, nil
 }
 
-// EncodeCredentials encodes TSCredentials with password authentication
+// EncodeCredentials encodes TSCredentials with password authentication.
 //
 //	TSCredentials ::= SEQUENCE {
 //	   credType    [0] INTEGER,
@@ -276,22 +268,22 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 //	   password   [2] OCTET STRING
 //	}
 func EncodeCredentials(domain, username, password []byte) []byte {
-	// Encode TSPasswordCreds
-	passCreds := &bytes.Buffer{}
+	// Encode TSPasswordCreds.
+	var passCreds bytes.Buffer
 	passCreds.Write(encodeContextTag(0, encodeOctetString(domain)))
 	passCreds.Write(encodeContextTag(1, encodeOctetString(username)))
 	passCreds.Write(encodeContextTag(2, encodeOctetString(password)))
 	passCredsSeq := encodeSequence(passCreds.Bytes())
 
-	// Encode TSCredentials
-	creds := &bytes.Buffer{}
+	// Encode TSCredentials.
+	var creds bytes.Buffer
 	creds.Write(encodeContextTag(0, encodeInteger(1))) // credType = 1 (password)
 	creds.Write(encodeContextTag(1, encodeOctetString(passCredsSeq)))
 
 	return encodeSequence(creds.Bytes())
 }
 
-// ASN.1 DER encoding helpers
+// ASN.1 DER encoding helpers.
 
 func encodeLength(length int) []byte {
 	if length < 128 {
@@ -310,7 +302,7 @@ func encodeLength(length int) []byte {
 }
 
 func encodeSequence(data []byte) []byte {
-	buf := &bytes.Buffer{}
+	var buf bytes.Buffer
 	buf.WriteByte(0x30) // SEQUENCE tag
 	buf.Write(encodeLength(len(data)))
 	buf.Write(data)
@@ -318,7 +310,7 @@ func encodeSequence(data []byte) []byte {
 }
 
 func encodeContextTag(tag int, data []byte) []byte {
-	buf := &bytes.Buffer{}
+	var buf bytes.Buffer
 	buf.WriteByte(0xA0 | byte(tag)) // Context-specific constructed tag
 	buf.Write(encodeLength(len(data)))
 	buf.Write(data)
@@ -326,7 +318,7 @@ func encodeContextTag(tag int, data []byte) []byte {
 }
 
 func encodeOctetString(data []byte) []byte {
-	buf := &bytes.Buffer{}
+	var buf bytes.Buffer
 	buf.WriteByte(0x04) // OCTET STRING tag
 	buf.Write(encodeLength(len(data)))
 	buf.Write(data)
@@ -399,19 +391,6 @@ func parseTagExact(data []byte) (byte, []byte, int, error) {
 	}
 	end := offset + int(length)
 	return tag, data[offset:end], end, nil
-}
-
-func parseTag(data []byte) (byte, []byte, error) {
-	tag, val, _, err := parseTagExact(data)
-	return tag, val, err
-}
-
-func tagLen(data []byte) int {
-	_, _, step, err := parseTagExact(data)
-	if err != nil {
-		return len(data)
-	}
-	return step
 }
 
 func validateCanonicalDERInteger(value []byte) error {
@@ -546,20 +525,4 @@ func parseNegoTokensStrict(data []byte) ([]NegoToken, error) {
 		offset += itemStep
 	}
 	return tokens, nil
-}
-
-func parseInteger(data []byte) int {
-	v, err := parseIntegerStrict(data)
-	if err != nil {
-		return 0
-	}
-	return v
-}
-
-func parseNegoTokens(data []byte) []NegoToken {
-	tokens, err := parseNegoTokensStrict(data)
-	if err != nil {
-		return nil
-	}
-	return tokens
 }

@@ -2,14 +2,15 @@ package rdp
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
+	"time"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/audio"
 	"github.com/orkuhh/gordp/protocol/mcs"
 	"github.com/orkuhh/gordp/protocol/pdu"
@@ -17,6 +18,61 @@ import (
 
 // updateCounter tracks total updates processed (for debugging/metrics)
 var updateCounter atomic.Int64
+
+// ReadUpdate reads the next screen update from the RDP server, honoring ctx
+// cancellation and deadline via SetReadDeadline without affecting concurrent
+// writers. If ctx is canceled or expires after partial bytes of a PDU have been
+// read, the stream framing is desynchronized and the caller should close the
+// client. The returned *Update (and, for fast-path updates, its Data slice)
+// may be reused by the next call; callers retaining it must copy it.
+func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ctx.Done() == nil {
+		return c.GetUpdate()
+	}
+
+	c.connMu.Lock()
+	c.readCtxActive = true
+	c.connMu.Unlock()
+
+	// Rely solely on context.AfterFunc (never conn.SetReadDeadline(ctxDeadline))
+	// so ctx.Err() is guaranteed non-nil before blocked reads unblock.
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		c.connMu.Lock()
+		conn := c.conn
+		closed := c.closed
+		if !closed && conn != nil {
+			_ = conn.SetReadDeadline(time.Unix(1, 0))
+		}
+		c.connMu.Unlock()
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+		c.connMu.Lock()
+		c.readCtxActive = false
+		conn := c.conn
+		closed := c.closed
+		if !closed && conn != nil {
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+		c.connMu.Unlock()
+	}()
+
+	u, err := c.GetUpdate()
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return u, err
+}
 
 // GetUpdate reads the next screen update from the RDP server.
 // The returned *Update and its Data slice may be reused by the next call to
@@ -176,11 +232,11 @@ func (c *Client) getX224Update() (*Update, error) {
 			return nil, err
 		}
 	}
-	if logging.DebugEnabled() {
-		logging.Debug("x224 on channel %d", channelID)
+	if c.debugEnabled() {
+		c.logDebug("x224 on channel %d", channelID)
 	}
 
-	audioHandler := c.GetAudioHandler()
+	audioHandler := c.AudioHandler()
 	rdpsndCh := uint16(c.rdpsndCh.Load()) // #nosec G115 -- MCS channel IDs are uint16
 	if rdpsndCh == 0 && audioHandler != nil {
 		c.mu.RLock()
@@ -202,13 +258,13 @@ func (c *Client) getX224Update() (*Update, error) {
 				} else {
 					data, err = io.ReadAll(wire)
 					if err != nil {
-						logging.Debug("Audio: Error reading channel data: %v", err)
+						c.logDebug("Audio: Error reading channel data: %v", err)
 						return nil, nil
 					}
 				}
 			}
 			if err := audioHandler.HandleChannelData(data); err != nil {
-				logging.Debug("Audio: Error handling channel data: %v", err)
+				c.logDebug("Audio: Error handling channel data: %v", err)
 			}
 		}
 		return nil, nil
@@ -223,7 +279,7 @@ func (c *Client) getX224Update() (*Update, error) {
 	}
 	if handled {
 		if err != nil {
-			logging.Debug("Virtual channel %d: %v", channelID, err)
+			c.logDebug("Virtual channel %d: %v", channelID, err)
 		}
 		return nil, nil
 	}
@@ -253,8 +309,8 @@ func (c *Client) getX224Update() (*Update, error) {
 		return nil, err
 	}
 
-	if logging.DebugEnabled() {
-		logging.Debug("x224 channel=%d pduType=%v", channelID, shareControlHeader.PDUType)
+	if c.debugEnabled() {
+		c.logDebug("x224 channel=%d pduType=%v", channelID, shareControlHeader.PDUType)
 	}
 	if shareControlHeader.PDUType.IsDeactivateAll() {
 		return nil, pdu.ErrDeactivateAll
@@ -269,8 +325,8 @@ func (c *Client) getX224Update() (*Update, error) {
 	pduType2 := pdu.Type2(hdr[8])
 	compressedType := hdr[9]
 
-	if logging.DebugEnabled() {
-		logging.Debug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
+	if c.debugEnabled() {
+		c.logDebug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
 	}
 	// Handle bitmap updates (PDUTYPE2_UPDATE = 0x02)
 	if pduType2.IsUpdate() {
@@ -281,9 +337,9 @@ func (c *Client) getX224Update() (*Update, error) {
 	if pduType2.IsErrorInfo() {
 		var errorInfo pdu.ErrorInfoPDUData
 		if err := errorInfo.Deserialize(wire); err != nil {
-			logging.Warn("Error deserializing error info PDU: %v", err)
+			c.logWarn("Error deserializing error info PDU: %v", err)
 		} else {
-			logging.Warn("Received error info: %s", errorInfo.String())
+			c.logWarn("Received error info: %s", errorInfo.String())
 			c.lastErrorInfo.Store(errorInfo.ErrorInfo)
 		}
 	}
@@ -296,8 +352,8 @@ func (c *Client) handleSlowPathDataBytes(channelID uint16, data []byte) (*Update
 		return nil, io.ErrUnexpectedEOF
 	}
 	pduType := pdu.Type(binary.LittleEndian.Uint16(data[2:4]))
-	if logging.DebugEnabled() {
-		logging.Debug("x224 channel=%d pduType=%v", channelID, pduType)
+	if c.debugEnabled() {
+		c.logDebug("x224 channel=%d pduType=%v", channelID, pduType)
 	}
 	if pduType.IsDeactivateAll() {
 		return nil, pdu.ErrDeactivateAll
@@ -308,8 +364,8 @@ func (c *Client) handleSlowPathDataBytes(channelID uint16, data []byte) (*Update
 	uncompressedLength := binary.LittleEndian.Uint16(data[12:14])
 	pduType2 := pdu.Type2(data[14])
 	compressedType := data[15]
-	if logging.DebugEnabled() {
-		logging.Debug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
+	if c.debugEnabled() {
+		c.logDebug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
 	}
 	body := data[shareDataHeaderLen:]
 	if pduType2.IsUpdate() {
@@ -322,9 +378,9 @@ func (c *Client) handleSlowPathDataBytes(channelID uint16, data []byte) (*Update
 	if pduType2.IsErrorInfo() {
 		var errorInfo pdu.ErrorInfoPDUData
 		if err := errorInfo.Deserialize(bytes.NewReader(body)); err != nil {
-			logging.Warn("Error deserializing error info PDU: %v", err)
+			c.logWarn("Error deserializing error info PDU: %v", err)
 		} else {
-			logging.Warn("Received error info: %s", errorInfo.String())
+			c.logWarn("Received error info: %s", errorInfo.String())
 			c.lastErrorInfo.Store(errorInfo.ErrorInfo)
 		}
 	}
@@ -357,8 +413,8 @@ func (c *Client) handleSlowPathGraphicsUpdate(wire io.Reader) (*Update, error) {
 }
 
 func (c *Client) buildSlowPathUpdate(updateType uint16, updateData []byte) (*Update, error) {
-	if logging.DebugEnabled() {
-		logging.Debug("slow-path update type=%d len=%d", updateType, len(updateData))
+	if c.debugEnabled() {
+		c.logDebug("slow-path update type=%d len=%d", updateType, len(updateData))
 	}
 
 	var fastpathCode uint8

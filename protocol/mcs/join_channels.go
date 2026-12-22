@@ -2,19 +2,22 @@ package mcs
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// ClientChannelJoinRequest represents an MCS Channel Join Request PDU (T.125).
 type ClientChannelJoinRequest struct {
 	Initiator uint16
 	ChannelId uint16
 }
 
+// Serialize encodes the channel join request to wire format.
 func (pdu *ClientChannelJoinRequest) Serialize() []byte {
 	buf := new(bytes.Buffer)
 
@@ -24,6 +27,7 @@ func (pdu *ClientChannelJoinRequest) Serialize() []byte {
 	return buf.Bytes()
 }
 
+// ServerChannelJoinConfirm represents an MCS Channel Join Confirm PDU (T.125).
 type ServerChannelJoinConfirm struct {
 	Result    uint8
 	Initiator uint16
@@ -31,6 +35,7 @@ type ServerChannelJoinConfirm struct {
 	ChannelId uint16
 }
 
+// Deserialize decodes the channel join confirm from wire format.
 func (pdu *ServerChannelJoinConfirm) Deserialize(wire io.Reader) error {
 	var err error
 
@@ -61,6 +66,8 @@ func (pdu *ServerChannelJoinConfirm) Deserialize(wire io.Reader) error {
 	return nil
 }
 
+// JoinChannels pipelines MCS Channel Join Requests for every entry in
+// channelIDMap and validates each corresponding confirm.
 func (p *Protocol) JoinChannels(userID uint16, channelIDMap map[string]uint16) error {
 	if len(channelIDMap) == 0 {
 		return nil
@@ -76,11 +83,11 @@ func (p *Protocol) JoinChannels(userID uint16, channelIDMap map[string]uint16) e
 		entries = append(entries, channelEntry{name: channelName, id: channelID})
 		idToName[channelID] = channelName
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].id != entries[j].id {
-			return entries[i].id < entries[j].id
+	slices.SortFunc(entries, func(a, b channelEntry) int {
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
 		}
-		return entries[i].name < entries[j].name
+		return cmp.Compare(a.name, b.name)
 	})
 
 	// Pipeline all ChannelJoinRequests before awaiting confirms to eliminate per-channel RTT stalls.

@@ -10,6 +10,7 @@ import (
 	"github.com/orkuhh/gordp/protocol/gcc"
 )
 
+// ConnectPDUApplication identifies an MCS Connect PDU application tag (T.125).
 type ConnectPDUApplication uint8
 
 const (
@@ -19,12 +20,14 @@ const (
 	connectResult
 )
 
+// ConnectPDU wraps an MCS Connect Initial or Connect Response PDU.
 type ConnectPDU struct {
 	Application           ConnectPDUApplication
 	ClientConnectInitial  *ClientConnectInitial
 	ServerConnectResponse *ServerConnectResponse
 }
 
+// Serialize encodes the connect PDU to wire format.
 func (pdu *ConnectPDU) Serialize() []byte {
 	var data []byte
 
@@ -41,6 +44,7 @@ func (pdu *ConnectPDU) Serialize() []byte {
 	return buf.Bytes()
 }
 
+// Deserialize decodes an MCS Connect PDU from wire format.
 func (pdu *ConnectPDU) Deserialize(wire io.Reader) error {
 	var (
 		application uint8
@@ -68,6 +72,7 @@ func (pdu *ConnectPDU) Deserialize(wire io.Reader) error {
 	return fmt.Errorf("%w: application=%v", ErrUnknownConnectApplication, pdu.Application)
 }
 
+// ClientConnectInitial represents an MCS Connect Initial PDU (T.125).
 type ClientConnectInitial struct {
 	calledDomainSelector  []byte
 	callingDomainSelector []byte
@@ -78,6 +83,7 @@ type ClientConnectInitial struct {
 	userData              *gcc.ConferenceCreateRequest
 }
 
+// NewClientMCSConnectInitial constructs a ClientConnectInitial wrapping userData.
 func NewClientMCSConnectInitial(userData []byte) *ClientConnectInitial {
 	pdu := ClientConnectInitial{
 		calledDomainSelector:  []byte{0x01},
@@ -119,6 +125,7 @@ func NewClientMCSConnectInitial(userData []byte) *ClientConnectInitial {
 	return &pdu
 }
 
+// Serialize encodes the Connect Initial PDU payload to wire format.
 func (pdu *ClientConnectInitial) Serialize() []byte {
 	buf := new(bytes.Buffer)
 
@@ -133,6 +140,7 @@ func (pdu *ClientConnectInitial) Serialize() []byte {
 	return buf.Bytes()
 }
 
+// ServerConnectResponse represents an MCS Connect Response PDU (T.125).
 type ServerConnectResponse struct {
 	Result           uint8
 	calledConnectId  int
@@ -140,6 +148,7 @@ type ServerConnectResponse struct {
 	UserData         gcc.ConferenceCreateResponse
 }
 
+// Deserialize decodes the Connect Response PDU payload from wire format.
 func (pdu *ServerConnectResponse) Deserialize(wire io.Reader) error {
 	var err error
 
@@ -189,6 +198,7 @@ func (pdu *ServerConnectResponse) Deserialize(wire io.Reader) error {
 	return pdu.UserData.Deserialize(wire)
 }
 
+// Connect sends MCS Connect Initial and receives MCS Connect Response.
 func (p *Protocol) Connect(userData []byte) (io.Reader, error) {
 	if err := p.SendConnectInitial(userData); err != nil {
 		return nil, err

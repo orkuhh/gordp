@@ -92,6 +92,16 @@ func TestPlanarFreeRDPVectorsRGBX32(t *testing.T) {
 	}
 }
 
+func clampByte(v int) byte {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return byte(v)
+}
+
 func TestPlanarFreeRDPVector16bpp(t *testing.T) {
 	const w, h = 32, 32
 	src := planarVector(t, "bmp-TEST_RLE_UNCOMPRESSED_BITMAP_16BPP") // PIXEL_FORMAT_RGB16, little endian

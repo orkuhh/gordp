@@ -3,12 +3,12 @@
 package rdpedisp
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 )
 
 // Dynamic channel name for display control
@@ -94,87 +94,83 @@ type MonitorDef struct {
 	DeviceScaleFactor  uint32 // Device scale factor (100, 140, or 180)
 }
 
-// Serialize encodes MonitorDef to wire format
+// Serialize encodes MonitorDef to wire format.
 func (m *MonitorDef) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, m.Flags)
-	_ = binary.Write(buf, binary.LittleEndian, m.Left)
-	_ = binary.Write(buf, binary.LittleEndian, m.Top)
-	_ = binary.Write(buf, binary.LittleEndian, m.Width)
-	_ = binary.Write(buf, binary.LittleEndian, m.Height)
-	_ = binary.Write(buf, binary.LittleEndian, m.PhysicalWidth)
-	_ = binary.Write(buf, binary.LittleEndian, m.PhysicalHeight)
-	_ = binary.Write(buf, binary.LittleEndian, m.Orientation)
-	_ = binary.Write(buf, binary.LittleEndian, m.DesktopScaleFactor)
-	_ = binary.Write(buf, binary.LittleEndian, m.DeviceScaleFactor)
-
-	return buf.Bytes()
+	var out [MonitorLayoutSize]byte
+	m.put(out[:])
+	return out[:]
 }
 
-// MonitorLayoutPDU represents DISPLAYCONTROL_MONITOR_LAYOUT_PDU (MS-RDPEDISP 2.2.2.2)
-// Sent by client to server to request display reconfiguration
+func (m *MonitorDef) put(dst []byte) {
+	le := binary.LittleEndian
+	le.PutUint32(dst[0:4], m.Flags)
+	le.PutUint32(dst[4:8], uint32(m.Left)) // #nosec G115
+	le.PutUint32(dst[8:12], uint32(m.Top)) // #nosec G115
+	le.PutUint32(dst[12:16], m.Width)
+	le.PutUint32(dst[16:20], m.Height)
+	le.PutUint32(dst[20:24], m.PhysicalWidth)
+	le.PutUint32(dst[24:28], m.PhysicalHeight)
+	le.PutUint32(dst[28:32], m.Orientation)
+	le.PutUint32(dst[32:36], m.DesktopScaleFactor)
+	le.PutUint32(dst[36:40], m.DeviceScaleFactor)
+}
+
+// MonitorLayoutPDU represents DISPLAYCONTROL_MONITOR_LAYOUT_PDU (MS-RDPEDISP 2.2.2.2).
+// Sent by client to server to request display reconfiguration.
 type MonitorLayoutPDU struct {
 	Monitors []MonitorDef
 }
 
-// MonitorLayoutSize is the fixed size of DISPLAYCONTROL_MONITOR_LAYOUT structure (40 bytes)
+// MonitorLayoutSize is the fixed size of DISPLAYCONTROL_MONITOR_LAYOUT structure (40 bytes).
 const MonitorLayoutSize = 40
 
-// Serialize encodes MonitorLayoutPDU to wire format
-// Per MS-RDPEDISP 2.2.2.2 and FreeRDP disp_main.c:disp_send_display_control_monitor_layout_pdu
+// Serialize encodes MonitorLayoutPDU to wire format.
+// Per MS-RDPEDISP 2.2.2.2 and FreeRDP disp_main.c:disp_send_display_control_monitor_layout_pdu.
 func (m *MonitorLayoutPDU) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
 	monitorCount := uint32(len(m.Monitors)) // #nosec G115
-	// Header is 8 bytes (Type + Length), then 8 bytes (MonitorLayoutSize + NumMonitors), then monitors
-	length := uint32(8 + 8 + monitorCount*MonitorLayoutSize)
-
-	_ = binary.Write(buf, binary.LittleEndian, PDUTypeMonitorLayout)
-	_ = binary.Write(buf, binary.LittleEndian, length)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(MonitorLayoutSize)) // MonitorLayoutSize field
-	_ = binary.Write(buf, binary.LittleEndian, monitorCount)
+	// Header is 8 bytes (Type + Length), then 8 bytes (MonitorLayoutSize + NumMonitors), then monitors.
+	length := uint32(16 + monitorCount*MonitorLayoutSize)
+	out := make([]byte, length)
+	le := binary.LittleEndian
+	le.PutUint32(out[0:4], PDUTypeMonitorLayout)
+	le.PutUint32(out[4:8], length)
+	le.PutUint32(out[8:12], uint32(MonitorLayoutSize))
+	le.PutUint32(out[12:16], monitorCount)
 
 	for i := range m.Monitors {
-		// FreeRDP enforces constraints: Width must be even, min 200, max 8192
+		// FreeRDP enforces constraints: Width must be even, min 200, max 8192.
 		mon := m.Monitors[i]
-		mon.Width -= mon.Width % 2 // Make even
-		if mon.Width < 200 {
-			mon.Width = 200
-		}
-		if mon.Width > 8192 {
-			mon.Width = 8192
-		}
-		if mon.Height < 200 {
-			mon.Height = 200
-		}
-		if mon.Height > 8192 {
-			mon.Height = 8192
-		}
-		buf.Write(mon.Serialize())
+		mon.Width -= mon.Width % 2
+		mon.Width = min(max(mon.Width, 200), 8192)
+		mon.Height = min(max(mon.Height, 200), 8192)
+		off := 16 + i*MonitorLayoutSize
+		mon.put(out[off : off+MonitorLayoutSize])
 	}
 
-	return buf.Bytes()
+	return out
 }
 
-// NewSingleMonitorLayout creates a MonitorLayoutPDU for a single primary monitor
-func NewSingleMonitorLayout(width, height uint32) *MonitorLayoutPDU {
+// NewMonitorLayout creates a MonitorLayoutPDU containing a copy of monitors.
+func NewMonitorLayout(monitors ...MonitorDef) *MonitorLayoutPDU {
 	return &MonitorLayoutPDU{
-		Monitors: []MonitorDef{
-			{
-				Flags:              MonitorFlagPrimary,
-				Left:               0,
-				Top:                0,
-				Width:              width,
-				Height:             height,
-				PhysicalWidth:      0, // Let server calculate
-				PhysicalHeight:     0, // Let server calculate
-				Orientation:        OrientationLandscape,
-				DesktopScaleFactor: 100,
-				DeviceScaleFactor:  100,
-			},
-		},
+		Monitors: slices.Clone(monitors),
 	}
+}
+
+// NewSingleMonitorLayout creates a MonitorLayoutPDU for a single primary monitor.
+func NewSingleMonitorLayout(width, height uint32) *MonitorLayoutPDU {
+	return NewMonitorLayout(MonitorDef{
+		Flags:              MonitorFlagPrimary,
+		Left:               0,
+		Top:                0,
+		Width:              width,
+		Height:             height,
+		PhysicalWidth:      0, // Let server calculate
+		PhysicalHeight:     0, // Let server calculate
+		Orientation:        OrientationLandscape,
+		DesktopScaleFactor: 100,
+		DeviceScaleFactor:  100,
+	})
 }
 
 // ParsePDUType determines the PDU type from the first 4 bytes

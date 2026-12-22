@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 	"io"
 )
@@ -31,21 +30,15 @@ func NewGeneralCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *GeneralCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.OSMajorType)
-	_ = binary.Write(buf, binary.LittleEndian, s.OSMinorType)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0200)) // protocolVersion
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0000)) // padding
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0000)) // compressionTypes
-	_ = binary.Write(buf, binary.LittleEndian, s.ExtraFlags)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0000)) // updateCapabilityFlag
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0000)) // remoteUnshareFlag
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0000)) // compressionLevel
-	_ = binary.Write(buf, binary.LittleEndian, s.RefreshRectSupport)
-	_ = binary.Write(buf, binary.LittleEndian, s.SuppressOutputSupport)
-
-	return buf.Bytes()
+	var out [20]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], s.OSMajorType)
+	le.PutUint16(out[2:4], s.OSMinorType)
+	le.PutUint16(out[4:6], 0x0200) // protocolVersion
+	le.PutUint16(out[10:12], s.ExtraFlags)
+	out[18] = s.RefreshRectSupport
+	out[19] = s.SuppressOutputSupport
+	return out[:]
 }
 
 // Deserialize decodes the GeneralCapabilitySet from wire format (20-byte body).

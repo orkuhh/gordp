@@ -13,11 +13,13 @@ type bytesReceiver interface {
 	ReceiveBytes() ([]byte, error)
 }
 
+// ServerSendDataIndication represents an MCS Send Data Indication header (T.125).
 type ServerSendDataIndication struct {
 	Initiator uint16
 	ChannelId uint16
 }
 
+// Deserialize decodes the Send Data Indication header from wire format.
 func (d *ServerSendDataIndication) Deserialize(wire io.Reader) error {
 	var err error
 

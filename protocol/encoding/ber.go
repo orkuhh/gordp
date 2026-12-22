@@ -10,6 +10,7 @@ import (
 
 // BER reading functions
 
+// BerReadApplicationTag reads a constructed application-class BER tag byte pair.
 func BerReadApplicationTag(r io.Reader) (uint8, error) {
 	var (
 		identifier uint8
@@ -34,6 +35,7 @@ func BerReadApplicationTag(r io.Reader) (uint8, error) {
 	return tag, nil
 }
 
+// BerReadLength reads a BER definite length (short form or 1/2-byte long form).
 func BerReadLength(r io.Reader) (uint16, error) {
 	var (
 		ret  uint16
@@ -78,6 +80,8 @@ func berPC(pc bool) uint8 {
 	return PCPrimitive
 }
 
+// BerReadUniversalTag reads one byte and reports whether it matches the given
+// universal BER tag and primitive/constructed flag.
 func BerReadUniversalTag(tag uint8, pc bool, r io.Reader) (bool, error) {
 	var bb uint8
 
@@ -89,6 +93,7 @@ func BerReadUniversalTag(tag uint8, pc bool, r io.Reader) (bool, error) {
 	return bb == (ClassUniversal|berPC(pc))|(TagMask&tag), nil
 }
 
+// BerReadEnumerated reads a single-byte BER enumerated value.
 func BerReadEnumerated(r io.Reader) (uint8, error) {
 	universalTag, err := BerReadUniversalTag(TagEnumerated, false, r)
 	if err != nil {
@@ -115,6 +120,7 @@ func BerReadEnumerated(r io.Reader) (uint8, error) {
 	return enumerated, nil
 }
 
+// BerReadInteger reads a signed two's-complement BER integer.
 func BerReadInteger(r io.Reader) (int, error) {
 	universalTag, err := BerReadUniversalTag(TagInteger, false, r)
 	if err != nil {
@@ -180,6 +186,7 @@ func BerReadInteger16(r io.Reader) (uint16, error) {
 //
 //nolint:errcheck
 
+// BerWriteBoolean writes a BER-encoded boolean value to w.
 func BerWriteBoolean(b bool, w io.Writer) {
 	bb := uint8(0)
 	if b {
@@ -190,6 +197,7 @@ func BerWriteBoolean(b bool, w io.Writer) {
 	_, _ = w.Write([]byte{bb})
 }
 
+// BerWriteInteger writes a minimal signed two's-complement BER integer to w.
 func BerWriteInteger(n int, w io.Writer) {
 	_, _ = w.Write([]byte{0x02}) // tag integer
 	var buf [8]byte
@@ -215,18 +223,21 @@ func BerWriteInteger16(n uint16, w io.Writer) {
 	_ = binary.Write(w, binary.BigEndian, n)
 }
 
+// BerWriteOctetString writes a BER-encoded octet string to w.
 func BerWriteOctetString(str []byte, w io.Writer) {
 	_, _ = w.Write([]byte{0x04}) // tag octet string
 	BerWriteLength(len(str), w)
 	_, _ = w.Write(str)
 }
 
+// BerWriteSequence writes a BER-encoded sequence wrapping data to w.
 func BerWriteSequence(data []byte, w io.Writer) {
 	_, _ = w.Write([]byte{0x30}) // tag sequence
 	BerWriteLength(len(data), w)
 	_, _ = w.Write(data)
 }
 
+// BerWriteApplicationTag writes a BER application tag and content length to w.
 func BerWriteApplicationTag(tag uint8, size int, w io.Writer) {
 	if tag > 30 {
 		_, _ = w.Write([]byte{
@@ -240,6 +251,7 @@ func BerWriteApplicationTag(tag uint8, size int, w io.Writer) {
 	}
 }
 
+// BerWriteLength writes a BER definite length value to w.
 func BerWriteLength(size int, w io.Writer) {
 	if size > 0xff {
 		// Long form: 0x82 means 2 bytes follow

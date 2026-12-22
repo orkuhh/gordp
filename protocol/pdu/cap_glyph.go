@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -9,16 +8,16 @@ import (
 type GlyphSupportLevel uint16
 
 const (
-	// GlyphSupportLevelNone GLYPH_SUPPORT_NONE
+	// GlyphSupportLevelNone represents GLYPH_SUPPORT_NONE.
 	GlyphSupportLevelNone GlyphSupportLevel = 0
 
-	// GlyphSupportLevelPartial GLYPH_SUPPORT_PARTIAL
+	// GlyphSupportLevelPartial represents GLYPH_SUPPORT_PARTIAL.
 	GlyphSupportLevelPartial GlyphSupportLevel = 1
 
-	// GlyphSupportLevelFull GLYPH_SUPPORT_FULL
+	// GlyphSupportLevelFull represents GLYPH_SUPPORT_FULL.
 	GlyphSupportLevelFull GlyphSupportLevel = 2
 
-	// GlyphSupportLevelEncode GLYPH_SUPPORT_ENCODE
+	// GlyphSupportLevelEncode represents GLYPH_SUPPORT_ENCODE.
 	GlyphSupportLevelEncode GlyphSupportLevel = 3
 )
 
@@ -39,15 +38,14 @@ func NewGlyphCacheCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *GlyphCacheCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
+	var out [48]byte
+	le := binary.LittleEndian
 	for i := range s.GlyphCache {
-		buf.Write(s.GlyphCache[i].Serialize())
+		le.PutUint16(out[i*4:i*4+2], s.GlyphCache[i].CacheEntries)
+		le.PutUint16(out[i*4+2:i*4+4], s.GlyphCache[i].CacheMaximumCellSize)
 	}
-
-	_ = binary.Write(buf, binary.LittleEndian, s.FragCache)
-	_ = binary.Write(buf, binary.LittleEndian, s.GlyphSupportLevel)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // padding
-
-	return buf.Bytes()
+	le.PutUint32(out[40:44], s.FragCache)
+	le.PutUint16(out[44:46], uint16(s.GlyphSupportLevel))
+	// out[46:48] padding (zeroed)
+	return out[:]
 }

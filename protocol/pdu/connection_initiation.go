@@ -66,75 +66,74 @@ func (f NegotiationRequestFlag) IsCorrelationInfoPresent() bool {
 	return f&NegReqFlagCorrelationInfoPresent == NegReqFlagCorrelationInfoPresent
 }
 
-// NegotiationProtocol Supported security protocol.
+// NegotiationProtocol identifies security protocol values in RDP negotiation PDUs
+// (MS-RDPBCGR 2.2.1.1.1 and 2.2.1.2.1). In NegotiationRequest.RequestedProtocols
+// these constants are combined as a bitmask; in ServerConnectionConfirm.SelectedProtocol
+// exactly one value is returned.
 type NegotiationProtocol uint32
 
 const (
-	// NegotiationProtocolRDP PROTOCOL_RDP
+	// NegotiationProtocolRDP represents PROTOCOL_RDP (standard RDP security).
 	NegotiationProtocolRDP NegotiationProtocol = 0x00000000
 
-	// NegotiationProtocolSSL PROTOCOL_SSL
+	// NegotiationProtocolSSL represents PROTOCOL_SSL (TLS security).
 	NegotiationProtocolSSL NegotiationProtocol = 0x00000001
 
-	// NegotiationProtocolHybrid PROTOCOL_HYBRID
+	// NegotiationProtocolHybrid represents PROTOCOL_HYBRID (CredSSP / TLS + NLA).
 	NegotiationProtocolHybrid NegotiationProtocol = 0x00000002
 
-	// NegotiationProtocolRDSTLS PROTOCOL_RDSTLS
+	// NegotiationProtocolRDSTLS represents PROTOCOL_RDSTLS.
 	NegotiationProtocolRDSTLS NegotiationProtocol = 0x00000004
 
-	// NegotiationProtocolHybridEx PROTOCOL_HYBRID_EX
+	// NegotiationProtocolHybridEx represents PROTOCOL_HYBRID_EX (CredSSP with Early User Auth).
 	NegotiationProtocolHybridEx NegotiationProtocol = 0x00000008
 )
 
-// IsRDP returns true if the protocol is standard RDP security.
+// IsRDP reports whether the selected protocol equals standard RDP security.
+// Use bitwise masking when inspecting NegotiationRequest.RequestedProtocols.
 func (p NegotiationProtocol) IsRDP() bool {
 	return p == NegotiationProtocolRDP
 }
 
-// IsSSL returns true if the protocol is TLS security.
+// IsSSL reports whether the selected protocol equals TLS security.
+// Use bitwise masking when inspecting NegotiationRequest.RequestedProtocols.
 func (p NegotiationProtocol) IsSSL() bool {
 	return p == NegotiationProtocolSSL
 }
 
-// IsHybrid returns true if the protocol is CredSSP (TLS + NLA).
+// IsHybrid reports whether the selected protocol equals CredSSP (TLS + NLA).
+// Use bitwise masking when inspecting NegotiationRequest.RequestedProtocols.
 func (p NegotiationProtocol) IsHybrid() bool {
 	return p == NegotiationProtocolHybrid
 }
 
-// IsRDSTLS returns true if the protocol is RDSTLS.
+// IsRDSTLS reports whether the selected protocol equals RDSTLS.
+// Use bitwise masking when inspecting NegotiationRequest.RequestedProtocols.
 func (p NegotiationProtocol) IsRDSTLS() bool {
 	return p == NegotiationProtocolRDSTLS
 }
 
-// IsHybridEx returns true if the protocol is CredSSP with Early User Auth.
+// IsHybridEx reports whether the selected protocol equals CredSSP with Early User Auth.
+// Use bitwise masking when inspecting NegotiationRequest.RequestedProtocols.
 func (p NegotiationProtocol) IsHybridEx() bool {
 	return p == NegotiationProtocolHybridEx
 }
 
-// NegotiationRequest RDP Negotiation Request (RDP_NEG_REQ).
+// NegotiationRequest represents the RDP Negotiation Request (RDP_NEG_REQ).
 type NegotiationRequest struct {
 	Flags              NegotiationRequestFlag // Protocol flags
-	RequestedProtocols NegotiationProtocol    // supported security protocols
+	RequestedProtocols NegotiationProtocol    // Bitmask of supported security protocols
 }
 
 // Serialize encodes the negotiation request to wire format.
 func (r NegotiationRequest) Serialize() []byte {
 	const negReqLen = uint16(8)
-
-	buf := bytes.NewBuffer(make([]byte, 0, negReqLen))
-
-	buf.Write([]byte{
-		byte(NegotiationTypeRequest), // type TYPE_RDP_NEG_REQ
-		byte(r.Flags),                // flags
-	})
-
-	// length (always 8 bytes)
-	_ = binary.Write(buf, binary.LittleEndian, negReqLen)
-
-	// requestedProtocols
-	_ = binary.Write(buf, binary.LittleEndian, r.RequestedProtocols)
-
-	return buf.Bytes()
+	var out [negReqLen]byte
+	out[0] = byte(NegotiationTypeRequest)
+	out[1] = byte(r.Flags)
+	binary.LittleEndian.PutUint16(out[2:4], negReqLen)
+	binary.LittleEndian.PutUint32(out[4:8], uint32(r.RequestedProtocols))
+	return out[:]
 }
 
 // CorrelationInfo RDP Correlation Info (RDP_NEG_CORRELATION_INFO).
@@ -167,28 +166,13 @@ func (i *CorrelationInfo) SetCorrelationID(correlationID []byte) error {
 // Serialize encodes the correlation info to wire format.
 func (i CorrelationInfo) Serialize() []byte {
 	const corrInfoLen = uint16(36)
-
-	buf := bytes.NewBuffer(make([]byte, 0, corrInfoLen))
-
-	buf.Write([]byte{
-		0x06, // type TYPE_RDP_CORRELATION_INFO
-		0x00, // flags
-	})
-
-	// length (always 36 bytes)
-	_ = binary.Write(buf, binary.LittleEndian, corrInfoLen)
-
-	// correlationId
-	if i.correlationID == nil {
-		buf.Write(make([]byte, 16))
-	} else {
-		buf.Write(i.correlationID)
-	}
-
-	// reserved
-	buf.Write(make([]byte, 16))
-
-	return buf.Bytes()
+	var out [corrInfoLen]byte
+	out[0] = 0x06 // type TYPE_RDP_CORRELATION_INFO
+	out[1] = 0x00 // flags
+	binary.LittleEndian.PutUint16(out[2:4], corrInfoLen)
+	copy(out[4:20], i.correlationID)
+	// out[20:36] reserved (zeroed)
+	return out[:]
 }
 
 // NegotiationResponseFlag RDP Negotiation Response flags
@@ -272,6 +256,9 @@ const (
 )
 
 // NegotiationFailureCodeMap maps failure codes to their string representations.
+//
+// Deprecated: Treat as read-only; NegotiationFailureCode.String no longer
+// reads this mutable map.
 var NegotiationFailureCodeMap = map[NegotiationFailureCode]string{
 	NegotiationFailureCodeSSLRequired:             "SSL_REQUIRED_BY_SERVER",
 	NegotiationFailureCodeSSLNotAllowed:           "SSL_NOT_ALLOWED_BY_SERVER",
@@ -283,7 +270,22 @@ var NegotiationFailureCodeMap = map[NegotiationFailureCode]string{
 
 // String returns the string representation of the failure code.
 func (c NegotiationFailureCode) String() string {
-	return NegotiationFailureCodeMap[c]
+	switch c {
+	case NegotiationFailureCodeSSLRequired:
+		return "SSL_REQUIRED_BY_SERVER"
+	case NegotiationFailureCodeSSLNotAllowed:
+		return "SSL_NOT_ALLOWED_BY_SERVER"
+	case NegotiationFailureCodeSSLCertNotOnServer:
+		return "SSL_CERT_NOT_ON_SERVER"
+	case NegotiationFailureCodeInconsistentFlags:
+		return "INCONSISTENT_FLAGS"
+	case NegotiationFailureCodeHybridRequired:
+		return "HYBRID_REQUIRED_BY_SERVER"
+	case NegotiationFailureCodeSSLWithUserAuthRequired:
+		return "SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER"
+	default:
+		return ""
+	}
 }
 
 // ClientConnectionRequest Client X.224 Connection Request PDU

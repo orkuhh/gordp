@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 	"io"
 )
@@ -44,97 +43,35 @@ func NewBitmapCapabilitySet(desktopWidth, desktopHeight uint16) CapabilitySet {
 
 // Serialize encodes the BitmapCapabilitySet to wire format.
 func (s *BitmapCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.PreferredBitsPerPixel)
-	_ = binary.Write(buf, binary.LittleEndian, s.Receive1BitPerPixel)
-	_ = binary.Write(buf, binary.LittleEndian, s.Receive4BitsPerPixel)
-	_ = binary.Write(buf, binary.LittleEndian, s.Receive8BitsPerPixel)
-	_ = binary.Write(buf, binary.LittleEndian, s.DesktopWidth)
-	_ = binary.Write(buf, binary.LittleEndian, s.DesktopHeight)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // padding
-	_ = binary.Write(buf, binary.LittleEndian, s.DesktopResizeFlag)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0001)) // bitmapCompressionFlag
-	_ = binary.Write(buf, binary.LittleEndian, uint8(0))       // highColorFlags
-	_ = binary.Write(buf, binary.LittleEndian, s.DrawingFlags)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0x0001)) // multipleRectangleSupport
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0))      // padding
-
-	return buf.Bytes()
+	var out [24]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], s.PreferredBitsPerPixel)
+	le.PutUint16(out[2:4], s.Receive1BitPerPixel)
+	le.PutUint16(out[4:6], s.Receive4BitsPerPixel)
+	le.PutUint16(out[6:8], s.Receive8BitsPerPixel)
+	le.PutUint16(out[8:10], s.DesktopWidth)
+	le.PutUint16(out[10:12], s.DesktopHeight)
+	le.PutUint16(out[14:16], s.DesktopResizeFlag)
+	le.PutUint16(out[16:18], 0x0001) // bitmapCompressionFlag
+	out[19] = s.DrawingFlags
+	le.PutUint16(out[20:22], 0x0001) // multipleRectangleSupport
+	return out[:]
 }
 
 // Deserialize decodes the BitmapCapabilitySet from wire format.
 func (s *BitmapCapabilitySet) Deserialize(wire io.Reader) error {
-	var err error
-
-	err = binary.Read(wire, binary.LittleEndian, &s.PreferredBitsPerPixel)
-	if err != nil {
+	var b [24]byte
+	if _, err := io.ReadFull(wire, b[:]); err != nil {
 		return err
 	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.Receive1BitPerPixel)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.Receive4BitsPerPixel)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.Receive8BitsPerPixel)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.DesktopWidth)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.DesktopHeight)
-	if err != nil {
-		return err
-	}
-
-	var padding uint16
-	err = binary.Read(wire, binary.LittleEndian, &padding)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.DesktopResizeFlag)
-	if err != nil {
-		return err
-	}
-
-	var bitmapCompressionFlag uint16
-	err = binary.Read(wire, binary.LittleEndian, &bitmapCompressionFlag)
-	if err != nil {
-		return err
-	}
-
-	var highColorFlags uint8
-	err = binary.Read(wire, binary.LittleEndian, &highColorFlags)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &s.DrawingFlags)
-	if err != nil {
-		return err
-	}
-
-	var multipleRectangleSupport uint16
-	err = binary.Read(wire, binary.LittleEndian, &multipleRectangleSupport)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Read(wire, binary.LittleEndian, &padding)
-	if err != nil {
-		return err
-	}
-
+	le := binary.LittleEndian
+	s.PreferredBitsPerPixel = le.Uint16(b[0:2])
+	s.Receive1BitPerPixel = le.Uint16(b[2:4])
+	s.Receive4BitsPerPixel = le.Uint16(b[4:6])
+	s.Receive8BitsPerPixel = le.Uint16(b[6:8])
+	s.DesktopWidth = le.Uint16(b[8:10])
+	s.DesktopHeight = le.Uint16(b[10:12])
+	s.DesktopResizeFlag = le.Uint16(b[14:16])
+	s.DrawingFlags = b[19]
 	return nil
 }

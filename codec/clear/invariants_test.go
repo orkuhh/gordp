@@ -1,6 +1,17 @@
 package clear
 
-import "testing"
+import (
+	"math/bits"
+	"testing"
+)
+
+// log2Floor returns floor(log2(n)) for 0 < n < 256, and 0 for n = 0.
+func log2Floor(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return bits.Len(uint(n)) - 1
+}
 
 // Verifies INV-CODEC-3: exhaustive check over all 32,512 (paletteCount 1..127, packed 0..255)
 // index pairs confirms bounded start/stop computation, and a short RLEX dataLen never
@@ -44,7 +55,7 @@ func TestInvariantClearRLEXLayerConfinement(t *testing.T) {
 	}
 
 	// Layer confinement: RLEX subcodec declares dataLen=1 byte while holding a paletteCount=4
-	// header inside the buffer shared with a second subcodec; rlex must fail with errTruncated
+	// header inside the buffer shared with a second subcodec; rlex must fail with ErrTruncated
 	// without consuming bytes from the second subcodec.
 	d = NewDecoder()
 	pkt := []byte{

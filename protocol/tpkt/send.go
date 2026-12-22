@@ -5,6 +5,7 @@ import (
 	"fmt"
 )
 
+// Send writes pduData wrapped in a 4-byte TPKT header.
 func (p *Protocol) Send(pduData []byte) error {
 	return p.SendChunks(nil, pduData)
 }

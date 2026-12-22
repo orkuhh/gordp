@@ -60,3 +60,41 @@ func TestMonitorLayoutAndParsePDUType(t *testing.T) {
 		t.Fatal("ParsePDUType accepted 3-byte input")
 	}
 }
+
+func TestNewMonitorLayoutMultiMonitor(t *testing.T) {
+	m1 := MonitorDef{Flags: MonitorFlagPrimary, Left: 0, Top: 0, Width: 1921, Height: 1080, DesktopScaleFactor: 100, DeviceScaleFactor: 100}
+	m2 := MonitorDef{Flags: 0, Left: -1920, Top: 0, Width: 1920, Height: 1080, Orientation: OrientationPortrait, DesktopScaleFactor: 150, DeviceScaleFactor: 140}
+	in := []MonitorDef{m1, m2}
+	pdu := NewMonitorLayout(in...)
+	in[0].Width = 999 // mutating caller slice must not affect PDU
+
+	raw := pdu.Serialize()
+	wantLen := 16 + 2*MonitorLayoutSize
+	if len(raw) != wantLen {
+		t.Fatalf("len = %d, want %d", len(raw), wantLen)
+	}
+	le := binary.LittleEndian
+	if got := le.Uint32(raw[4:8]); got != uint32(wantLen) {
+		t.Fatalf("header length = %d, want %d", got, wantLen)
+	}
+	if got := le.Uint32(raw[8:12]); got != MonitorLayoutSize {
+		t.Fatalf("MonitorLayoutSize = %d, want %d", got, MonitorLayoutSize)
+	}
+	if got := le.Uint32(raw[12:16]); got != 2 {
+		t.Fatalf("monitorCount = %d, want 2", got)
+	}
+	// Monitor 0: width 1921 rounded down to even 1920.
+	if got := le.Uint32(raw[16+12 : 16+16]); got != 1920 {
+		t.Fatalf("m0.Width = %d, want 1920", got)
+	}
+	// Monitor 1: negative Left (-1920) preserved in two's complement.
+	if got := int32(le.Uint32(raw[16+40+4 : 16+40+8])); got != -1920 {
+		t.Fatalf("m1.Left = %d, want -1920", got)
+	}
+	if got := le.Uint32(raw[16+40+28 : 16+40+32]); got != OrientationPortrait {
+		t.Fatalf("m1.Orientation = %d, want %d", got, OrientationPortrait)
+	}
+	if got := (&m2).Serialize(); len(got) != MonitorLayoutSize || !bytes.Equal(got, raw[16+40:]) {
+		t.Fatalf("MonitorDef.Serialize mismatch against MonitorLayoutPDU slice")
+	}
+}

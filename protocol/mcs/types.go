@@ -7,6 +7,7 @@ import (
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// MCS result codes (T.125 section 10.1).
 const (
 	RTSuccessful uint8 = iota
 	RTDomainMerging
@@ -26,6 +27,7 @@ const (
 	RTUserRejected
 )
 
+// MCS reason codes (T.125 section 10.1).
 const (
 	RNDomainDisconnected uint8 = iota
 	RNProviderInitiated

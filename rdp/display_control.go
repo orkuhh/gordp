@@ -3,6 +3,7 @@ package rdp
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -11,6 +12,55 @@ import (
 	"github.com/orkuhh/gordp/protocol/pdu"
 	"github.com/orkuhh/gordp/protocol/rdpedisp"
 )
+
+// DynamicChannelHandler handles lifecycle and message callbacks for a custom
+// MS-RDPEDYC dynamic virtual channel registered via AddDynamicChannel or
+// WithDynamicChannel. Callbacks run on the goroutine calling GetUpdate /
+// ReadUpdate.
+type DynamicChannelHandler struct {
+	Opened func(channelID uint32)
+	Data   func(data []byte)
+	Closed func()
+}
+
+// AddDynamicChannel registers a custom DRDYNVC dynamic virtual channel and
+// automatically ensures DRDYNVC is initialized. Must be called before
+// Connect / ConnectContext.
+func (c *Client) AddDynamicChannel(name string, handler DynamicChannelHandler) error {
+	if name == "" {
+		return errors.New("dynamic channel name must not be empty")
+	}
+	if name == rdpedisp.ChannelName || name == GraphicsChannelName {
+		return fmt.Errorf("dynamic channel %q is reserved", name)
+	}
+	c.mu.Lock()
+	if c.dynChannels == nil {
+		c.dynChannels = make(map[string]DynamicChannelHandler)
+	}
+	c.dynChannels[name] = handler
+	c.mu.Unlock()
+	c.ensureDisplayControl()
+	return nil
+}
+
+// SendDynamicChannel sends a message on an open custom DRDYNVC dynamic virtual
+// channel, fragmenting into DYNVC_DATA_FIRST / DYNVC_DATA PDUs when larger
+// than the negotiated static virtual channel chunk size.
+func (c *Client) SendDynamicChannel(name string, data []byte) error {
+	c.mu.RLock()
+	dc := c.displayControl
+	c.mu.RUnlock()
+	if dc == nil {
+		return fmt.Errorf("dynamic channel %q is not enabled", name)
+	}
+	dc.mu.Lock()
+	chID := dc.customByName[name]
+	dc.mu.Unlock()
+	if chID == 0 {
+		return fmt.Errorf("dynamic channel %q is not open", name)
+	}
+	return dc.sendDynamic(chID, data)
+}
 
 // DisplayControlHandler manages the display control dynamic channel
 type DisplayControlHandler struct {
@@ -36,6 +86,9 @@ type DisplayControlHandler struct {
 	gfxReasm  []byte
 	gfxTotal  int
 	gfxActive bool
+	// customByID and customByName map open custom dynamic virtual channels.
+	customByID   map[uint32]string
+	customByName map[string]uint32
 	// partial holds the messages arriving in pieces for non-gfx channels.
 	partial map[uint32]*partialMessage
 }
@@ -115,9 +168,35 @@ func (h *DisplayControlHandler) handleCaps(data []byte) error {
 	return h.sendDRDYNVC(response.Serialize())
 }
 
+// evictChannelIDLocked clears any prior owner of channelID across display
+// control, graphics pipeline, and custom dynamic channel slots.
+// Caller must hold h.mu.
+func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
+	if h.dispChannelID == channelID {
+		h.dispChannelID = 0
+		h.ready = false
+		h.caps = nil
+		h.hasPending = false
+	}
+	if h.gfxChannelID == channelID {
+		h.gfxChannelID = 0
+		h.gfxActive = false
+		h.gfxTotal = 0
+		h.gfxReasm = h.gfxReasm[:0]
+	}
+	if prevName, ok := h.customByID[channelID]; ok {
+		delete(h.customByID, channelID)
+		if h.customByName[prevName] == channelID {
+			delete(h.customByName, prevName)
+		}
+	}
+	delete(h.partial, channelID)
+}
+
 // handleCreateRequest answers the server opening a dynamic channel
 // (DYNVC_CREATE_REQ, MS-RDPEDYC 2.2.2.1): the client takes the display
-// control channel and refuses the others.
+// control channel, graphics pipeline channel, and registered custom channels,
+// refusing channel ID 0 and unregistered channels.
 func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) error {
 	h.dataMu.Lock()
 	defer h.dataMu.Unlock()
@@ -132,35 +211,65 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 	}
 	status := drdynvc.CreateResultNoListener
 	gfx := h.client.getGraphics()
-	var needReset bool
-	switch {
-	case name == rdpedisp.ChannelName:
-		status = drdynvc.CreateResultOK
-		h.mu.Lock()
-		h.dispChannelID = channelID
-		delete(h.partial, channelID)
-		h.mu.Unlock()
-	case name == GraphicsChannelName && gfx != nil:
-		status = drdynvc.CreateResultOK
-		h.mu.Lock()
-		h.gfxChannelID = channelID
-		delete(h.partial, channelID)
-		needReset = h.gfxOpenedOnce
-		h.gfxOpenedOnce = true
-		h.gfxActive = false
-		h.gfxTotal = 0
-		h.gfxReasm = h.gfxReasm[:0]
-		h.mu.Unlock()
-		if needReset {
-			gfx.reset()
+	var (
+		needReset    bool
+		gfxOpened    func()
+		customOpened func(uint32)
+	)
+	if channelID != 0 {
+		switch {
+		case name == rdpedisp.ChannelName:
+			status = drdynvc.CreateResultOK
+			h.mu.Lock()
+			h.evictChannelIDLocked(channelID)
+			h.dispChannelID = channelID
+			h.mu.Unlock()
+		case name == GraphicsChannelName && gfx != nil:
+			status = drdynvc.CreateResultOK
+			gfxOpened = gfx.h.Opened
+			h.mu.Lock()
+			h.evictChannelIDLocked(channelID)
+			h.gfxChannelID = channelID
+			needReset = h.gfxOpenedOnce
+			h.gfxOpenedOnce = true
+			h.gfxActive = false
+			h.gfxTotal = 0
+			h.gfxReasm = h.gfxReasm[:0]
+			h.mu.Unlock()
+			if needReset {
+				gfx.reset()
+			}
+		default:
+			if custom, ok := h.client.getDynamicChannel(name); ok {
+				status = drdynvc.CreateResultOK
+				customOpened = custom.Opened
+				h.mu.Lock()
+				h.evictChannelIDLocked(channelID)
+				if h.customByID == nil {
+					h.customByID = make(map[uint32]string)
+				}
+				if h.customByName == nil {
+					h.customByName = make(map[string]uint32)
+				}
+				if oldID, exists := h.customByName[name]; exists && oldID != channelID {
+					delete(h.customByID, oldID)
+					delete(h.partial, oldID)
+				}
+				h.customByID[channelID] = name
+				h.customByName[name] = channelID
+				h.mu.Unlock()
+			}
 		}
 	}
 	resp := &drdynvc.CreateResponsePDU{ChannelID: channelID, CreationCode: status}
 	if err := h.sendDRDYNVC(resp.Serialize(cbChID)); err != nil {
 		return err
 	}
-	if name == GraphicsChannelName && gfx != nil && gfx.h.Opened != nil {
-		gfx.h.Opened()
+	if gfxOpened != nil {
+		gfxOpened()
+	}
+	if customOpened != nil {
+		customOpened(channelID)
 	}
 	return nil
 }
@@ -181,6 +290,7 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 	h.mu.Lock()
 	gfxCh := h.gfxChannelID
 	dispCh := h.dispChannelID
+	customName := h.customByID[channelID]
 	h.mu.Unlock()
 
 	if channelID != 0 && channelID == gfxCh && gfx != nil {
@@ -256,60 +366,20 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 		return gfx.receive(remaining)
 	}
 
-	if channelID == 0 || channelID != dispCh {
+	if channelID == 0 || (channelID != dispCh && customName == "") {
 		return nil // Not an open channel we handle
 	}
-	if first {
-		n := 1 << lenSize // 1, 2 or 4 bytes
-		if lenSize > 2 || len(remaining) < n {
-			return fmt.Errorf("short DYNVC_DATA_FIRST")
+
+	remaining, complete, err := h.reassemblePartial(channelID, remaining, first, lenSize)
+	if err != nil || !complete {
+		return err
+	}
+
+	if customName != "" {
+		if custom, ok := h.client.getDynamicChannel(customName); ok && custom.Data != nil {
+			custom.Data(remaining)
 		}
-		var total uint64
-		for i := n - 1; i >= 0; i-- {
-			total = total<<8 | uint64(remaining[i])
-		}
-		remaining = remaining[n:]
-		if total > uint64(len(remaining)) {
-			if total > maxDynamicMessage {
-				h.mu.Lock()
-				delete(h.partial, channelID)
-				h.mu.Unlock()
-				return fmt.Errorf("dynamic channel message of %d bytes", total)
-			}
-			h.mu.Lock()
-			if h.partial == nil {
-				h.partial = map[uint32]*partialMessage{}
-			}
-			initCap := min(int(total), 64<<10)
-			if initCap < len(remaining) {
-				initCap = len(remaining)
-			}
-			h.partial[channelID] = &partialMessage{data: append(make([]byte, 0, initCap), remaining...), total: int(total)}
-			h.mu.Unlock()
-			return nil
-		}
-		h.mu.Lock()
-		delete(h.partial, channelID)
-		h.mu.Unlock()
-		remaining = remaining[:int(total)]
-	} else {
-		h.mu.Lock()
-		p := h.partial[channelID]
-		if p != nil {
-			if len(p.data)+len(remaining) > maxDynamicMessage {
-				delete(h.partial, channelID)
-				h.mu.Unlock()
-				return fmt.Errorf("dynamic channel message exceeds %d bytes", maxDynamicMessage)
-			}
-			p.data = append(p.data, remaining...)
-			if len(p.data) < p.total {
-				h.mu.Unlock()
-				return nil
-			}
-			delete(h.partial, channelID)
-			remaining = p.data[:p.total]
-		}
-		h.mu.Unlock()
+		return nil
 	}
 
 	// Parse display control PDU
@@ -346,6 +416,64 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 	return nil
 }
 
+// reassemblePartial reassembles DYNVC_DATA_FIRST / DYNVC_DATA chunks for
+// non-graphics dynamic channels with maxDynamicMessage enforcement.
+func (h *DisplayControlHandler) reassemblePartial(channelID uint32, remaining []byte, first bool, lenSize uint8) ([]byte, bool, error) {
+	if first {
+		n := 1 << lenSize // 1, 2 or 4 bytes
+		if lenSize > 2 || len(remaining) < n {
+			return nil, false, fmt.Errorf("short DYNVC_DATA_FIRST")
+		}
+		var total uint64
+		for i := n - 1; i >= 0; i-- {
+			total = total<<8 | uint64(remaining[i])
+		}
+		remaining = remaining[n:]
+		if total > uint64(len(remaining)) {
+			if total > maxDynamicMessage {
+				h.mu.Lock()
+				delete(h.partial, channelID)
+				h.mu.Unlock()
+				return nil, false, fmt.Errorf("dynamic channel message of %d bytes", total)
+			}
+			h.mu.Lock()
+			if h.partial == nil {
+				h.partial = map[uint32]*partialMessage{}
+			}
+			initCap := min(int(total), 64<<10)
+			if initCap < len(remaining) {
+				initCap = len(remaining)
+			}
+			h.partial[channelID] = &partialMessage{data: append(make([]byte, 0, initCap), remaining...), total: int(total)}
+			h.mu.Unlock()
+			return nil, false, nil
+		}
+		h.mu.Lock()
+		delete(h.partial, channelID)
+		h.mu.Unlock()
+		return remaining[:int(total)], true, nil
+	}
+
+	h.mu.Lock()
+	p := h.partial[channelID]
+	if p != nil {
+		if len(p.data)+len(remaining) > maxDynamicMessage {
+			delete(h.partial, channelID)
+			h.mu.Unlock()
+			return nil, false, fmt.Errorf("dynamic channel message exceeds %d bytes", maxDynamicMessage)
+		}
+		p.data = append(p.data, remaining...)
+		if len(p.data) < p.total {
+			h.mu.Unlock()
+			return nil, false, nil
+		}
+		delete(h.partial, channelID)
+		remaining = p.data[:p.total]
+	}
+	h.mu.Unlock()
+	return remaining, true, nil
+}
+
 // handleClose processes channel close
 func (h *DisplayControlHandler) handleClose(cbChID uint8, data []byte) error {
 	h.dataMu.Lock()
@@ -357,8 +485,6 @@ func (h *DisplayControlHandler) handleClose(cbChID uint8, data []byte) error {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	if channelID == h.dispChannelID {
 		h.ready = false
 		h.dispChannelID = 0
@@ -371,7 +497,21 @@ func (h *DisplayControlHandler) handleClose(cbChID uint8, data []byte) error {
 		h.gfxTotal = 0
 		h.gfxReasm = nil
 	}
+	customName := h.customByID[channelID]
+	if customName != "" {
+		delete(h.customByID, channelID)
+		if h.customByName[customName] == channelID {
+			delete(h.customByName, customName)
+		}
+	}
 	delete(h.partial, channelID)
+	h.mu.Unlock()
+
+	if customName != "" {
+		if custom, ok := h.client.getDynamicChannel(customName); ok && custom.Closed != nil {
+			custom.Closed()
+		}
+	}
 
 	return nil
 }

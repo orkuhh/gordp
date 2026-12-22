@@ -15,16 +15,19 @@ const (
 	h221SCKey = "McDn"
 )
 
+// ConferenceCreateRequest represents a T.124 GCC Conference Create Request PDU.
 type ConferenceCreateRequest struct {
 	UserData []byte
 }
 
+// NewConferenceCreateRequest creates a ConferenceCreateRequest wrapping userData.
 func NewConferenceCreateRequest(userData []byte) *ConferenceCreateRequest {
 	return &ConferenceCreateRequest{
 		UserData: userData,
 	}
 }
 
+// Serialize encodes the Conference Create Request to PER wire format.
 func (r *ConferenceCreateRequest) Serialize() []byte {
 	if 14+len(r.UserData) > 0x3fff {
 		return nil

@@ -1,6 +1,6 @@
 package codec
 
-// RLE compression order codes
+// RLE compression order codes.
 const (
 	RegularBgRun         = 0x0
 	RegularFgRun         = 0x1
@@ -31,7 +31,7 @@ const (
 	maskSpecialFgBg2     = 0x05
 )
 
-// ExtractCodeID extracts the order code from a header byte
+// ExtractCodeID extracts the order code from a header byte.
 func ExtractCodeID(bOrderHdr byte) uint {
 	if (bOrderHdr & 0xC0) != 0xC0 {
 		return uint(bOrderHdr >> 5)
@@ -42,7 +42,7 @@ func ExtractCodeID(bOrderHdr byte) uint {
 	return uint(bOrderHdr >> 4)
 }
 
-// IsRegularCode returns true if the code is a regular order code
+// IsRegularCode returns true if the code is a regular order code.
 func IsRegularCode(code uint) bool {
 	switch code {
 	case RegularBgRun, RegularFgRun, RegularColorRun, RegularColorImage, RegularFgBgImage:
@@ -51,7 +51,7 @@ func IsRegularCode(code uint) bool {
 	return false
 }
 
-// IsLiteCode returns true if the code is a lite order code
+// IsLiteCode returns true if the code is a lite order code.
 func IsLiteCode(code uint) bool {
 	switch code {
 	case LiteSetFgFgRun, LiteDitheredRun, LiteSetFgFgBgImage:
@@ -60,7 +60,7 @@ func IsLiteCode(code uint) bool {
 	return false
 }
 
-// IsMegaMegaCode returns true if the code is a mega-mega order code
+// IsMegaMegaCode returns true if the code is a mega-mega order code.
 func IsMegaMegaCode(code uint) bool {
 	switch code {
 	case MegaMegaBgRun, MegaMegaFgRun, MegaMegaSetFgRun, MegaMegaDitheredRun,
@@ -70,7 +70,7 @@ func IsMegaMegaCode(code uint) bool {
 	return false
 }
 
-// ExtractRunLength extracts the run length from the source buffer at the given index
+// ExtractRunLength extracts the run length from the source buffer at the given index.
 func ExtractRunLength(code uint, src []byte, idx int) (length int, nextIdx int) {
 	// Bounds check helper
 	safeGet := func(i int) byte {
@@ -121,4 +121,9 @@ func ExtractRunLength(code uint, src []byte, idx int) (length int, nextIdx int) 
 }
 
 // FgBgBitmasks contains bit masks used for foreground/background image orders.
+// Callers must treat this slice as read-only; internal decoding uses an
+// immutable fixed-size copy.
 var FgBgBitmasks = []byte{0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
+
+// fgBgBitmasks is the immutable internal copy used by RLE decoding.
+var fgBgBitmasks = [8]byte{0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}

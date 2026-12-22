@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -26,15 +25,14 @@ func NewBitmapCacheCapabilitySetRev1() CapabilitySet {
 
 // Serialize encodes the BitmapCacheCapabilitySetRev1 to wire format.
 func (s *BitmapCacheCapabilitySetRev1) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	buf.Write(make([]byte, 24)) // padding
-	_ = binary.Write(buf, binary.LittleEndian, &s.Cache0Entries)
-	_ = binary.Write(buf, binary.LittleEndian, &s.Cache0MaximumCellSize)
-	_ = binary.Write(buf, binary.LittleEndian, &s.Cache1Entries)
-	_ = binary.Write(buf, binary.LittleEndian, &s.Cache1MaximumCellSize)
-	_ = binary.Write(buf, binary.LittleEndian, &s.Cache2Entries)
-	_ = binary.Write(buf, binary.LittleEndian, &s.Cache2MaximumCellSize)
-
-	return buf.Bytes()
+	var out [36]byte
+	le := binary.LittleEndian
+	// out[0:24] padding (zeroed)
+	le.PutUint16(out[24:26], s.Cache0Entries)
+	le.PutUint16(out[26:28], s.Cache0MaximumCellSize)
+	le.PutUint16(out[28:30], s.Cache1Entries)
+	le.PutUint16(out[30:32], s.Cache1MaximumCellSize)
+	le.PutUint16(out[32:34], s.Cache2Entries)
+	le.PutUint16(out[34:36], s.Cache2MaximumCellSize)
+	return out[:]
 }

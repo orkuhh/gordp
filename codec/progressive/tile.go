@@ -13,7 +13,6 @@ import (
 const (
 	tileDifference       = 0x01 // RFX_TILE_DIFFERENCE, on a tile
 	dwtReduceExtrapolate = 0x01 // RFX_DWT_REDUCE_EXTRAPOLATE, on a region
-	subbandDiffing       = 0x01 // RFX_SUBBAND_DIFFING, on the context
 )
 
 // quant is an RFX_COMPONENT_CODEC_QUANT unpacked, in its wire nibble
@@ -114,11 +113,21 @@ type tileBlock struct {
 
 // Tile errors.
 var (
-	ErrQuantIndex  = errors.New("progressive: tile quant index out of range")
-	ErrQuality     = errors.New("progressive: tile quality index out of range")
-	ErrUpgrade     = errors.New("progressive: tile upgrade does not refine the tile")
-	ErrShift       = errors.New("progressive: quantization shift too large")
-	ErrDifferental = errors.New("progressive: LL3 differential overflow")
+	// ErrQuantIndex indicates a tile referenced a quantization index out of range.
+	ErrQuantIndex = errors.New("progressive: tile quant index out of range")
+	// ErrQuality indicates a tile referenced a progressive quality index out of range.
+	ErrQuality = errors.New("progressive: tile quality index out of range")
+	// ErrUpgrade indicates a tile upgrade does not refine the tile's bit positions.
+	ErrUpgrade = errors.New("progressive: tile upgrade does not refine the tile")
+	// ErrShift indicates a tile quantization shift is zero or exceeds 16.
+	ErrShift = errors.New("progressive: quantization shift too large")
+	// ErrDifferential indicates an int16 overflow during LL3 differential decoding.
+	ErrDifferential = errors.New("progressive: LL3 differential overflow")
+	// ErrDifferental is a misspelled alias for ErrDifferential.
+	//
+	// Deprecated: Use ErrDifferential.
+	ErrDifferental = ErrDifferential
+	// ErrCoefficient indicates an upgraded coefficient overflowed int16.
 	ErrCoefficient = errors.New("progressive: upgraded coefficient out of range")
 )
 
@@ -374,7 +383,7 @@ func differentialDecode(ll3 []int16) error {
 	for i := 1; i < len(ll3); i++ {
 		v := int(ll3[i-1]) + int(ll3[i])
 		if v < -32768 || v > 32767 {
-			return ErrDifferental
+			return ErrDifferential
 		}
 		ll3[i] = int16(v) // #nosec G115 -- checked
 	}
@@ -434,7 +443,7 @@ func (st *upgradeState) upgradeBand(cur []int16, sign []byte, shift, numBits uin
 					rBuf, rAvail, rByteI = refillBitReaderTail(rawData, rByteI, rBuf, rAvail)
 				}
 			}
-			in := int32(int16(uint16(rBuf >> (64 - numBits)))) // #nosec G115
+			in := int32(rBuf >> (64 - numBits)) // #nosec G115 -- numBits is in [1, 15]
 			rBuf <<= numBits
 			rAvail -= numBits
 			rPos += numBits
@@ -546,7 +555,7 @@ func (st *upgradeState) upgradeBand(cur []int16, sign []byte, shift, numBits uin
 					rBuf, rAvail, rByteI = refillBitReaderTail(rawData, rByteI, rBuf, rAvail)
 				}
 			}
-			in := int32(int16(uint16(rBuf >> (64 - numBits)))) // #nosec G115
+			in := int32(rBuf >> (64 - numBits)) // #nosec G115 -- numBits is in [1, 15]
 			rBuf <<= numBits
 			rAvail -= numBits
 			rPos += numBits

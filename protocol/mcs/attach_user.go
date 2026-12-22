@@ -8,18 +8,22 @@ import (
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// ClientAttachUserRequest represents an MCS Attach User Request PDU (T.125).
 type ClientAttachUserRequest struct{}
 
+// Serialize encodes the attach user request (empty in T.125).
 func (pdu *ClientAttachUserRequest) Serialize() []byte {
 	// empty structure in T.125, section 7, page 18
 	return nil
 }
 
+// ServerAttachUserConfirm represents an MCS Attach User Confirm PDU (T.125).
 type ServerAttachUserConfirm struct {
 	Result    uint8
 	Initiator uint16
 }
 
+// Deserialize decodes the attach user confirm from wire format.
 func (pdu *ServerAttachUserConfirm) Deserialize(wire io.Reader) error {
 	var err error
 
@@ -39,6 +43,7 @@ func (pdu *ServerAttachUserConfirm) Deserialize(wire io.Reader) error {
 	return nil
 }
 
+// AttachUser sends an MCS Attach User Request and returns the assigned user channel ID.
 func (p *Protocol) AttachUser() (uint16, error) {
 	req := DomainPDU{
 		Application:             attachUserRequest,

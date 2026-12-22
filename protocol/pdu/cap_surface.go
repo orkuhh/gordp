@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -20,11 +19,9 @@ func NewMultifragmentUpdateCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *MultifragmentUpdateCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, &s.MaxRequestSize)
-
-	return buf.Bytes()
+	var out [4]byte
+	binary.LittleEndian.PutUint32(out[:], s.MaxRequestSize)
+	return out[:]
 }
 
 // SurfaceCommandsCapabilitySet represents the Surface Commands Capability Set (MS-RDPBCGR 2.2.7.2.9).
@@ -54,10 +51,10 @@ func NewSurfaceCommandsCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *SurfaceCommandsCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-	_ = binary.Write(buf, binary.LittleEndian, s.CmdFlags)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(0)) // reserved
-	return buf.Bytes()
+	var out [8]byte
+	binary.LittleEndian.PutUint32(out[0:4], s.CmdFlags)
+	// out[4:8] reserved (zeroed)
+	return out[:]
 }
 
 // BitmapCodec represents a bitmap codec entry (MS-RDPBCGR 2.2.7.2.10.1).
@@ -72,12 +69,14 @@ type BitmapCodecsCapabilitySet struct {
 	BitmapCodecArray []BitmapCodec
 }
 
-// NSCodecGUID is the GUID for NSCodec (CA8D1BB9-000F-154F-589F-AE2D1A87E2D6).
-// Stored in little-endian format as per MS-RDPBCGR.
-var NSCodecGUID = [16]byte{
+var nsCodecGUID = [16]byte{
 	0xB9, 0x1B, 0x8D, 0xCA, 0x0F, 0x00, 0x4F, 0x15,
 	0x58, 0x9F, 0xAE, 0x2D, 0x1A, 0x87, 0xE2, 0xD6,
 }
+
+// NSCodecGUID is the GUID for NSCodec (CA8D1BB9-000F-154F-589F-AE2D1A87E2D6).
+// Stored in little-endian format as per MS-RDPBCGR. Treat as read-only.
+var NSCodecGUID = nsCodecGUID
 
 // NSCodecCapabilitySet represents the NSCodec-specific properties
 type NSCodecCapabilitySet struct {
@@ -97,43 +96,49 @@ func (c *NSCodecCapabilitySet) Serialize() []byte {
 
 // Serialize encodes the bitmap codec to wire format.
 func (c *BitmapCodec) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, c.CodecGUID)
-	_ = binary.Write(buf, binary.LittleEndian, c.CodecID)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(c.CodecProperties))) // #nosec G115
-	buf.Write(c.CodecProperties)
-
-	return buf.Bytes()
+	out := make([]byte, 19+len(c.CodecProperties))
+	copy(out[0:16], c.CodecGUID[:])
+	out[16] = c.CodecID
+	binary.LittleEndian.PutUint16(out[17:19], uint16(len(c.CodecProperties))) // #nosec G115
+	copy(out[19:], c.CodecProperties)
+	return out
 }
 
 // Serialize encodes the capability set to wire format.
 func (s *BitmapCodecsCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, uint8(len(s.BitmapCodecArray))) // #nosec G115
-
-	for _, codec := range s.BitmapCodecArray {
-		buf.Write(codec.Serialize())
+	size := 1
+	for _, bc := range s.BitmapCodecArray {
+		size += 19 + len(bc.CodecProperties)
 	}
-
-	return buf.Bytes()
+	out := make([]byte, 0, size)
+	out = append(out, uint8(len(s.BitmapCodecArray))) // #nosec G115
+	for _, bc := range s.BitmapCodecArray {
+		out = append(out, bc.CodecGUID[:]...)
+		out = append(out, bc.CodecID)
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(bc.CodecProperties))) // #nosec G115
+		out = append(out, bc.CodecProperties...)
+	}
+	return out
 }
 
-// RemoteFXGUID is the GUID for RemoteFX (76772F12-BD72-4463-AFB3-B73C9C6F7886),
-// CODEC_GUID_REMOTEFX per MS-RDPBCGR 2.2.7.2.10.1 / MS-RDPRFX 2.2.1.1.
-// Stored in little-endian wire format.
-var RemoteFXGUID = [16]byte{
+var remoteFXGUID = [16]byte{
 	0x12, 0x2F, 0x77, 0x76, 0x72, 0xBD, 0x63, 0x44,
 	0xAF, 0xB3, 0xB7, 0x3C, 0x9C, 0x6F, 0x78, 0x86,
 }
 
-// RemoteFXImageGUID is the GUID for RemoteFX-Image (2744CCD4-9D8A-4E74-803C-0ECBEEA19C54),
-// CODEC_GUID_IMAGE_REMOTEFX. Stored in little-endian wire format.
-var RemoteFXImageGUID = [16]byte{
+var remoteFXImageGUID = [16]byte{
 	0xD4, 0xCC, 0x44, 0x27, 0x8A, 0x9D, 0x74, 0x4E,
 	0x80, 0x3C, 0x0E, 0xCB, 0xEE, 0xA1, 0x9C, 0x54,
 }
+
+// RemoteFXGUID is the GUID for RemoteFX (76772F12-BD72-4463-AFB3-B73C9C6F7886),
+// CODEC_GUID_REMOTEFX per MS-RDPBCGR 2.2.7.2.10.1 / MS-RDPRFX 2.2.1.1.
+// Stored in little-endian wire format. Treat as read-only.
+var RemoteFXGUID = remoteFXGUID
+
+// RemoteFXImageGUID is the GUID for RemoteFX-Image (2744CCD4-9D8A-4E74-803C-0ECBEEA19C54),
+// CODEC_GUID_IMAGE_REMOTEFX. Stored in little-endian wire format. Treat as read-only.
+var RemoteFXImageGUID = remoteFXImageGUID
 
 // MS-RDPRFX 2.2.1.1 client capability constants.
 const (
@@ -201,12 +206,12 @@ func NewBitmapCodecsWithRFXCapabilitySet() CapabilitySet {
 		BitmapCodecsCapabilitySet: &BitmapCodecsCapabilitySet{
 			BitmapCodecArray: []BitmapCodec{
 				{
-					CodecGUID:       NSCodecGUID,
+					CodecGUID:       nsCodecGUID,
 					CodecID:         1,
 					CodecProperties: nscodecProps.Serialize(),
 				},
 				{
-					CodecGUID:       RemoteFXGUID,
+					CodecGUID:       remoteFXGUID,
 					CodecID:         2,
 					CodecProperties: RFXClientCapsContainer(),
 				},

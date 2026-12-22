@@ -15,6 +15,7 @@
 package progressive
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -187,9 +188,11 @@ func (d *Decoder) Reset() {
 // inside the union of its region's rects (and, here, inside the
 // surface). Each region is drawn as soon as its tiles are decoded, so a
 // malformed block after it returns an error but leaves what came
-// before drawn. A tile whose own data fails to decode is not drawn, the
-// rest of its region is, and Decode returns ErrTile (FreeRDP skips such
-// tiles silently).
+// before drawn. A tile whose first block fails to decode is not drawn;
+// if an earlier block for the same tile in the region succeeded before a
+// later block failed, the last successfully decoded block is drawn and
+// reported to updated. The rest of the region is still decoded, and
+// Decode returns ErrTile (FreeRDP skips such tiles silently).
 func (d *Decoder) Decode(id uint16, data []byte, dst []byte, dstStride int, updated func(x, y, w, h int)) error {
 	s := d.surfaces[id]
 	if s == nil {
@@ -656,7 +659,7 @@ func (cs *clipScratch) clip(c box, rects []box) []box {
 				spans = append(spans, r)
 			}
 		}
-		slices.SortFunc(spans, func(a, b box) int { return a.x0 - b.x0 })
+		slices.SortFunc(spans, func(a, b box) int { return cmp.Compare(a.x0, b.x0) })
 		cs.spans = spans
 		for i := 0; i < len(spans); {
 			x0, x1 := spans[i].x0, spans[i].x1

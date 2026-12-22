@@ -17,32 +17,80 @@ const (
 	ChannelAUDIN  = "audin"  // Audio input (client -> server) - dynamic virtual channel
 )
 
-// RDPSND message types (MS-RDPEA 2.2.2)
+// RDPSND message types (MS-RDPEA 2.2.2).
 const (
-	SND_CLOSE         = 0x01
-	SND_WAVE          = 0x02
-	SND_SET_VOLUME    = 0x03
-	SND_SET_PITCH     = 0x04
-	SND_WAVE_CONFIRM  = 0x05
-	SND_TRAINING      = 0x06
-	SND_FORMATS       = 0x07
-	SND_CRYPT_KEY     = 0x08
-	SND_WAVE_ENCRYPT  = 0x09
-	SND_UDP_WAVE      = 0x0A
-	SND_UDP_WAVE_LAST = 0x0B
-	SND_QUALITYMODE   = 0x0C
-	SND_WAVE2         = 0x0D
+	MsgClose       uint8 = 0x01
+	MsgWave        uint8 = 0x02
+	MsgSetVolume   uint8 = 0x03
+	MsgSetPitch    uint8 = 0x04
+	MsgWaveConfirm uint8 = 0x05
+	MsgTraining    uint8 = 0x06
+	MsgFormats     uint8 = 0x07
+	MsgCryptKey    uint8 = 0x08
+	MsgWaveEncrypt uint8 = 0x09
+	MsgUDPWave     uint8 = 0x0A
+	MsgUDPWaveLast uint8 = 0x0B
+	MsgQualityMode uint8 = 0x0C
+	MsgWave2       uint8 = 0x0D
 )
 
-// Audio format tags (WAVE format identifiers)
+// Deprecated RDPSND message type aliases. Use Msg* constants instead.
 const (
-	WAVE_FORMAT_PCM        = 0x0001
-	WAVE_FORMAT_ADPCM      = 0x0002
-	WAVE_FORMAT_ALAW       = 0x0006
-	WAVE_FORMAT_MULAW      = 0x0007
-	WAVE_FORMAT_GSM610     = 0x0031
-	WAVE_FORMAT_AAC        = 0x00FF
-	WAVE_FORMAT_MPEGLAYER3 = 0x0055
+	// Deprecated: Use MsgClose instead.
+	SND_CLOSE = MsgClose
+	// Deprecated: Use MsgWave instead.
+	SND_WAVE = MsgWave
+	// Deprecated: Use MsgSetVolume instead.
+	SND_SET_VOLUME = MsgSetVolume
+	// Deprecated: Use MsgSetPitch instead.
+	SND_SET_PITCH = MsgSetPitch
+	// Deprecated: Use MsgWaveConfirm instead.
+	SND_WAVE_CONFIRM = MsgWaveConfirm
+	// Deprecated: Use MsgTraining instead.
+	SND_TRAINING = MsgTraining
+	// Deprecated: Use MsgFormats instead.
+	SND_FORMATS = MsgFormats
+	// Deprecated: Use MsgCryptKey instead.
+	SND_CRYPT_KEY = MsgCryptKey
+	// Deprecated: Use MsgWaveEncrypt instead.
+	SND_WAVE_ENCRYPT = MsgWaveEncrypt
+	// Deprecated: Use MsgUDPWave instead.
+	SND_UDP_WAVE = MsgUDPWave
+	// Deprecated: Use MsgUDPWaveLast instead.
+	SND_UDP_WAVE_LAST = MsgUDPWaveLast
+	// Deprecated: Use MsgQualityMode instead.
+	SND_QUALITYMODE = MsgQualityMode
+	// Deprecated: Use MsgWave2 instead.
+	SND_WAVE2 = MsgWave2
+)
+
+// Audio format tags (WAVE format identifiers).
+const (
+	FormatPCM    uint16 = 0x0001
+	FormatADPCM  uint16 = 0x0002
+	FormatALaw   uint16 = 0x0006
+	FormatMuLaw  uint16 = 0x0007
+	FormatGSM610 uint16 = 0x0031
+	FormatMP3    uint16 = 0x0055
+	FormatAAC    uint16 = 0x00FF
+)
+
+// Deprecated WAVE format tag aliases. Use Format* constants instead.
+const (
+	// Deprecated: Use FormatPCM instead.
+	WAVE_FORMAT_PCM = FormatPCM
+	// Deprecated: Use FormatADPCM instead.
+	WAVE_FORMAT_ADPCM = FormatADPCM
+	// Deprecated: Use FormatALaw instead.
+	WAVE_FORMAT_ALAW = FormatALaw
+	// Deprecated: Use FormatMuLaw instead.
+	WAVE_FORMAT_MULAW = FormatMuLaw
+	// Deprecated: Use FormatGSM610 instead.
+	WAVE_FORMAT_GSM610 = FormatGSM610
+	// Deprecated: Use FormatAAC instead.
+	WAVE_FORMAT_AAC = FormatAAC
+	// Deprecated: Use FormatMP3 instead.
+	WAVE_FORMAT_MPEGLAYER3 = FormatMP3
 )
 
 // Client capability flags (MS-RDPEA)
@@ -59,6 +107,7 @@ type PDUHeader struct {
 	BodySize uint16
 }
 
+// Serialize encodes the PDU header to wire format.
 func (h *PDUHeader) Serialize() []byte {
 	buf := make([]byte, 4)
 	buf[0] = h.MsgType
@@ -67,6 +116,7 @@ func (h *PDUHeader) Serialize() []byte {
 	return buf
 }
 
+// Deserialize decodes the PDU header from wire format.
 func (h *PDUHeader) Deserialize(r io.Reader) error {
 	return binary.Read(r, binary.LittleEndian, h)
 }
@@ -83,6 +133,7 @@ type AudioFormat struct {
 	ExtraData      []byte
 }
 
+// Serialize encodes the audio format descriptor to wire format.
 func (f *AudioFormat) Serialize() []byte {
 	extraLen := min(len(f.ExtraData), math.MaxUint16)
 	size := 18 + extraLen
@@ -100,6 +151,7 @@ func (f *AudioFormat) Serialize() []byte {
 	return buf
 }
 
+// Deserialize decodes an audio format descriptor from wire format.
 func (f *AudioFormat) Deserialize(r io.Reader) error {
 	if err := binary.Read(r, binary.LittleEndian, &f.FormatTag); err != nil {
 		return err
@@ -134,23 +186,23 @@ func (f *AudioFormat) Deserialize(r io.Reader) error {
 	return nil
 }
 
-// String returns a human-readable format description
+// String returns a human-readable format description.
 func (f *AudioFormat) String() string {
 	var formatName string
 	switch f.FormatTag {
-	case WAVE_FORMAT_PCM:
+	case FormatPCM:
 		formatName = "PCM"
-	case WAVE_FORMAT_ADPCM:
+	case FormatADPCM:
 		formatName = "ADPCM"
-	case WAVE_FORMAT_ALAW:
+	case FormatALaw:
 		formatName = "A-Law"
-	case WAVE_FORMAT_MULAW:
+	case FormatMuLaw:
 		formatName = "µ-Law"
-	case WAVE_FORMAT_GSM610:
+	case FormatGSM610:
 		formatName = "GSM 6.10"
-	case WAVE_FORMAT_AAC:
+	case FormatAAC:
 		formatName = "AAC"
-	case WAVE_FORMAT_MPEGLAYER3:
+	case FormatMP3:
 		formatName = "MP3"
 	default:
 		formatName = fmt.Sprintf("0x%04X", f.FormatTag)
@@ -171,6 +223,7 @@ type ServerAudioFormats struct {
 	Formats            []AudioFormat
 }
 
+// Deserialize decodes the server audio format list from wire format.
 func (s *ServerAudioFormats) Deserialize(data []byte) error {
 	if len(data) < 20 {
 		return fmt.Errorf("server audio formats too short: %d", len(data))
@@ -229,6 +282,7 @@ type ClientAudioFormats struct {
 	Formats            []AudioFormat
 }
 
+// Serialize encodes the client audio format list to wire format.
 func (c *ClientAudioFormats) Serialize() []byte {
 	numFormats := min(len(c.Formats), math.MaxUint16)
 	var buf bytes.Buffer
@@ -255,6 +309,7 @@ type TrainingPDU struct {
 	Data      []byte
 }
 
+// Deserialize decodes a training PDU from wire format.
 func (t *TrainingPDU) Deserialize(data []byte) error {
 	if len(data) < 4 {
 		return fmt.Errorf("training PDU too short")
@@ -279,6 +334,7 @@ type TrainingConfirmPDU struct {
 	PackSize  uint16
 }
 
+// Serialize encodes the training confirmation PDU to wire format.
 func (t *TrainingConfirmPDU) Serialize() []byte {
 	buf := make([]byte, 4)
 	binary.LittleEndian.PutUint16(buf[0:2], t.Timestamp)
@@ -295,6 +351,7 @@ type WaveInfoPDU struct {
 	InitialData []byte // First 4 bytes of audio data
 }
 
+// Deserialize decodes a wave info PDU from wire format.
 func (w *WaveInfoPDU) Deserialize(data []byte) error {
 	if len(data) < 12 {
 		return fmt.Errorf("wave info too short")
@@ -326,6 +383,7 @@ type Wave2PDU struct {
 	Data      []byte
 }
 
+// Deserialize decodes a wave2 PDU from wire format.
 func (w *Wave2PDU) Deserialize(data []byte) error {
 	if len(data) < 12 {
 		return fmt.Errorf("wave2 PDU too short")
@@ -354,6 +412,7 @@ type WaveConfirmPDU struct {
 	Padding        uint8
 }
 
+// Serialize encodes the wave confirmation PDU to wire format.
 func (w *WaveConfirmPDU) Serialize() []byte {
 	buf := make([]byte, 4)
 	binary.LittleEndian.PutUint16(buf[0:2], w.Timestamp)
@@ -372,6 +431,7 @@ type VolumePDU struct {
 	VolumeRight uint16
 }
 
+// Deserialize decodes a volume PDU from wire format.
 func (v *VolumePDU) Deserialize(data []byte) error {
 	if len(data) < 4 {
 		return fmt.Errorf("volume PDU too short: %d", len(data))
@@ -386,6 +446,7 @@ type QualityModePDU struct {
 	QualityMode uint16
 }
 
+// Serialize encodes the quality mode PDU to wire format.
 func (q *QualityModePDU) Serialize() []byte {
 	buf := make([]byte, 2)
 	binary.LittleEndian.PutUint16(buf[0:2], q.QualityMode)

@@ -1,13 +1,12 @@
 package rdp
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"slices"
-	"sort"
 	"sync"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/audio"
 	"github.com/orkuhh/gordp/protocol/mcs"
 )
@@ -103,9 +102,9 @@ func (h *AudioHandler) IsEnabled() bool {
 	return enabled
 }
 
-// GetSelectedFormat returns a copy of the currently negotiated audio format,
+// SelectedFormat returns a copy of the currently negotiated audio format,
 // or nil if no format is selected.
-func (h *AudioHandler) GetSelectedFormat() *audio.AudioFormat {
+func (h *AudioHandler) SelectedFormat() *audio.AudioFormat {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	// Prefer clientFormats (correct for FormatNo lookup after format exchange)
@@ -121,6 +120,14 @@ func (h *AudioHandler) GetSelectedFormat() *audio.AudioFormat {
 		return &f
 	}
 	return nil
+}
+
+// GetSelectedFormat returns a copy of the currently negotiated audio format,
+// or nil if no format is selected.
+//
+// Deprecated: Use SelectedFormat instead.
+func (h *AudioHandler) GetSelectedFormat() *audio.AudioFormat {
+	return h.SelectedFormat()
 }
 
 // HandleChannelData processes RDPSND channel data
@@ -190,8 +197,8 @@ func (h *AudioHandler) HandleChannelData(data []byte) error {
 	}
 	msgType := completeData[0]
 	body := completeData[4:]
-	if logging.DebugEnabled() {
-		logging.Debug("Audio debug: server sent message 0x%02x, %d bytes: % x", msgType, len(body), body[:min(len(body), 24)])
+	if h.client.debugEnabled() {
+		h.client.logDebug("Audio debug: server sent message 0x%02x, %d bytes: % x", msgType, len(body), body[:min(len(body), 24)])
 	}
 
 	switch msgType {
@@ -206,10 +213,10 @@ func (h *AudioHandler) HandleChannelData(data []byte) error {
 	case audio.SND_WAVE2:
 		return h.handleWave2(body)
 	case audio.SND_CLOSE:
-		logging.Info("Audio: Server closed audio channel")
+		h.client.logInfo("Audio: Server closed audio channel")
 		return nil
 	default:
-		logging.Debug("Audio: Unknown RDPSND message type: 0x%02X", msgType)
+		h.client.logDebug("Audio: Unknown RDPSND message type: 0x%02X", msgType)
 	}
 
 	return nil
@@ -222,7 +229,7 @@ func (h *AudioHandler) handleServerFormats(body []byte) error {
 		return err
 	}
 
-	logging.Info("Audio: Server offers %d formats (version %d)", serverFormats.NumFormats, serverFormats.Version)
+	h.client.logInfo("Audio: Server offers %d formats (version %d)", serverFormats.NumFormats, serverFormats.Version)
 
 	h.mu.Lock()
 	h.serverFormats = serverFormats.Formats
@@ -236,7 +243,7 @@ func (h *AudioHandler) handleServerFormats(body []byte) error {
 	mp3Index := -1
 
 	for i, format := range serverFormats.Formats {
-		logging.Debug("Audio:   Format %d: %s", i, format.String())
+		h.client.logDebug("Audio:   Format %d: %s", i, format.String())
 		if format.FormatTag == audio.WAVE_FORMAT_PCM &&
 			ValidRDPAudioFormat(int(format.SamplesPerSec), int(format.Channels), int(format.BitsPerSample)) {
 			if pcmIndex == -1 {
@@ -281,7 +288,7 @@ func (h *AudioHandler) handleServerFormats(body []byte) error {
 	}
 
 	if selectedIndex == -1 {
-		logging.Warn("Audio: No supported formats offered by server (need PCM/AAC/MP3); audio disabled")
+		h.client.logWarn("Audio: No supported formats offered by server (need PCM/AAC/MP3); audio disabled")
 		h.mu.Lock()
 		h.selectedFormat = -1
 		h.serverFormats = nil
@@ -291,12 +298,12 @@ func (h *AudioHandler) handleServerFormats(body []byte) error {
 	}
 
 	// Log negotiated format for debugging
-	logging.Info("Audio: Negotiated format: %s", serverFormats.Formats[selectedIndex].String())
+	h.client.logInfo("Audio: Negotiated format: %s", serverFormats.Formats[selectedIndex].String())
 
 	h.mu.Lock()
 	h.selectedFormat = selectedIndex
 	h.mu.Unlock()
-	logging.Info("Audio: Selected format %d: %s", selectedIndex, serverFormats.Formats[selectedIndex].String())
+	h.client.logInfo("Audio: Selected format %d: %s", selectedIndex, serverFormats.Formats[selectedIndex].String())
 
 	// Send client response with supported formats
 	return h.sendClientFormats(serverFormats.Formats, serverFormats.Version, preferPCM)
@@ -318,17 +325,20 @@ func (h *AudioHandler) sendClientFormats(formats []audio.AudioFormat, version ui
 		}
 	}
 	if preferPCM {
-		sort.SliceStable(supportedFormats, func(i, j int) bool {
-			cd := func(f audio.AudioFormat) bool {
-				return f.BitsPerSample == 16 && f.Channels == 2 && f.SamplesPerSec == 44100
+		rank := func(f audio.AudioFormat) int {
+			if f.BitsPerSample == 16 && f.Channels == 2 && f.SamplesPerSec == 44100 {
+				return 0
 			}
-			return cd(supportedFormats[i]) && !cd(supportedFormats[j])
+			return 1
+		}
+		slices.SortStableFunc(supportedFormats, func(a, b audio.AudioFormat) int {
+			return cmp.Compare(rank(a), rank(b))
 		})
 	}
 
 	// If no supported formats, disable audio
 	if len(supportedFormats) == 0 {
-		logging.Warn("Audio: No supported formats to send (need PCM/AAC/MP3); audio disabled")
+		h.client.logWarn("Audio: No supported formats to send (need PCM/AAC/MP3); audio disabled")
 		h.Disable()
 		return nil
 	}
@@ -370,7 +380,7 @@ func (h *AudioHandler) sendClientFormats(formats []audio.AudioFormat, version ui
 	// Send on rdpsnd channel
 	channelID, ok := h.rdpsndChannelID()
 	if !ok {
-		logging.Warn("Audio: rdpsnd channel not found")
+		h.client.logWarn("Audio: rdpsnd channel not found")
 		return nil
 	}
 
@@ -394,7 +404,7 @@ func (h *AudioHandler) handleTraining(body []byte) error {
 		return err
 	}
 
-	logging.Debug("Audio: Training packet timestamp=%d size=%d", training.Timestamp, training.PackSize)
+	h.client.logDebug("Audio: Training packet timestamp=%d size=%d", training.Timestamp, training.PackSize)
 
 	// Send confirmation
 	confirm := audio.TrainingConfirmPDU{
@@ -647,7 +657,7 @@ func (h *AudioHandler) sendWaveConfirm(timestamp uint16, blockNo uint8) error {
 	if !ok {
 		return nil
 	}
-	if mp, ok := h.client.mcsLayer.(*mcs.Protocol); ok && !logging.DebugEnabled() {
+	if mp, ok := h.client.mcsLayer.(*mcs.Protocol); ok && !h.client.debugEnabled() {
 		// RDPSND header (4) + WaveConfirm body (4) = 8 bytes
 		var prefix [10]byte
 		prefix[0] = audio.SND_WAVE_CONFIRM
@@ -700,18 +710,25 @@ func (c *Client) EnableAudio() {
 	c.audioHandler.Enable()
 }
 
-// GetAudioHandler returns the audio handler
-func (c *Client) GetAudioHandler() *AudioHandler {
+// AudioHandler returns the audio handler, or nil if audio is not enabled.
+func (c *Client) AudioHandler() *AudioHandler {
 	c.mu.RLock()
 	h := c.audioHandler
 	c.mu.RUnlock()
 	return h
 }
 
+// GetAudioHandler returns the audio handler.
+//
+// Deprecated: Use AudioHandler instead.
+func (c *Client) GetAudioHandler() *AudioHandler {
+	return c.AudioHandler()
+}
+
 // sendOn sends an rdpsnd PDU, wrapped for the channel, on its channel.
 func (h *AudioHandler) sendOn(channelID uint16, pdu []byte) error {
-	if logging.DebugEnabled() && len(pdu) >= 12 {
-		logging.Debug("Audio debug: client sends message 0x%02x: % x", pdu[8], pdu[8:min(len(pdu), 40)])
+	if h.client.debugEnabled() && len(pdu) >= 12 {
+		h.client.logDebug("Audio debug: client sends message 0x%02x: % x", pdu[8], pdu[8:min(len(pdu), 40)])
 	}
 	return h.client.sendChannelData(channelID, pdu)
 }

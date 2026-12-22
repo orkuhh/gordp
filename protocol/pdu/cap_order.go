@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -20,7 +19,7 @@ func NewOrderCapabilitySet() CapabilitySet {
 	return CapabilitySet{
 		CapabilitySetType: CapabilitySetTypeOrder,
 		OrderCapabilitySet: &OrderCapabilitySet{
-			OrderFlags:      0x2 | 0x0008, // NEGOTIATEORDERSUPPORT, ZEROBOUNDSDELTASSUPPORT this flags must be set
+			OrderFlags:      0x2 | 0x0008, // NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT
 			DesktopSaveSize: 480 * 480,
 		},
 	}
@@ -28,24 +27,17 @@ func NewOrderCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *OrderCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	buf.Write(make([]byte, 16))                            // terminalDescriptor
-	_ = binary.Write(buf, binary.LittleEndian, uint32(0))  // padding
-	_ = binary.Write(buf, binary.LittleEndian, uint16(1))  // desktopSaveXGranularity
-	_ = binary.Write(buf, binary.LittleEndian, uint16(20)) // desktopSaveYGranularity
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0))  // padding
-	_ = binary.Write(buf, binary.LittleEndian, uint16(1))  // maximumOrderLevel = ORD_LEVEL_1_ORDERS
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0))  // numberFonts
-	_ = binary.Write(buf, binary.LittleEndian, s.OrderFlags)
-	_ = binary.Write(buf, binary.LittleEndian, s.OrderSupport)
-	_ = binary.Write(buf, binary.LittleEndian, s.textFlags) // textFlags
-	_ = binary.Write(buf, binary.LittleEndian, s.OrderSupportExFlags)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(0)) // padding
-	_ = binary.Write(buf, binary.LittleEndian, s.DesktopSaveSize)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(0))          // padding
-	_ = binary.Write(buf, binary.LittleEndian, s.textANSICodePage) // textANSICodePage
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0))          // padding
-
-	return buf.Bytes()
+	var out [84]byte
+	le := binary.LittleEndian
+	// out[0:16] terminalDescriptor, out[16:20] padding
+	le.PutUint16(out[20:22], 1)  // desktopSaveXGranularity
+	le.PutUint16(out[22:24], 20) // desktopSaveYGranularity
+	le.PutUint16(out[26:28], 1)  // maximumOrderLevel = ORD_LEVEL_1_ORDERS
+	le.PutUint16(out[30:32], s.OrderFlags)
+	copy(out[32:64], s.OrderSupport[:])
+	le.PutUint16(out[64:66], s.textFlags)
+	le.PutUint16(out[66:68], s.OrderSupportExFlags)
+	le.PutUint32(out[72:76], s.DesktopSaveSize)
+	le.PutUint16(out[80:82], s.textANSICodePage)
+	return out[:]
 }

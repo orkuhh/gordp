@@ -1,9 +1,12 @@
 package rfx
 
 // inverseDWT undoes the three-level 2D 5/3 LeGall DWT in place, as
-// FreeRDP's rfx_dwt_2d_decode: level 3 (8×8 bands at 3840) makes the
-// 16×16 LL2 at 3840... into the band area at 3072, level 2 the 32×32 LL1
-// into 0, and level 1 the 64×64 picture at 0. tmp holds 4096 values.
+// FreeRDP's rfx_dwt_2d_decode: level 3 combines the four 8×8 bands at
+// offset 3840 (HL3, LH3, HH3, LL3) into the 16×16 LL2 at 3840; level 2
+// combines the four 16×16 bands at 3072 (HL2, LH2, HH2, LL2) into the
+// 32×32 LL1 at 3072; and level 1 combines the four 32×32 bands at 0
+// (HL1, LH1, HH1, LL1) into the 64×64 image at 0. tmp must hold at
+// least TilePixels (4096) values.
 func inverseDWT(buf, tmp []int16) {
 	buf = buf[:TilePixels]
 	tmp = tmp[:TilePixels]

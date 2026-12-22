@@ -75,6 +75,16 @@ func TestDecodeNSCodecToRGBA(t *testing.T) {
 	}
 }
 
+func clampByteNS(v int) byte {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return byte(v)
+}
+
 func TestClampByteNS(t *testing.T) {
 	if clampByteNS(-5) != 0 || clampByteNS(300) != 255 || clampByteNS(77) != 77 {
 		t.Error("clamp")

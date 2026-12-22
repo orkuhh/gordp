@@ -7,8 +7,11 @@ import (
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// ConferenceCreateResponse parses a T.124 GCC Conference Create Response header.
 type ConferenceCreateResponse struct{}
 
+// Deserialize validates and consumes the Conference Create Response header,
+// leaving wire positioned at the server user data blocks.
 func (r *ConferenceCreateResponse) Deserialize(wire io.Reader) error {
 	_, err := encoding.PerReadChoice(wire)
 	if err != nil {
