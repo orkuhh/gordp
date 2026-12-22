@@ -2,6 +2,7 @@ package x224
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 )
 
@@ -28,18 +29,18 @@ func (pdu *Data) Deserialize(wire io.Reader) error {
 		}
 		h := b.Next(3)
 		pdu.LI, pdu.DTROA, pdu.NREOT = h[0], h[1], h[2]
-		if pdu.LI != dataFixedPartLen {
-			return ErrWrongDataLength
+	} else {
+		var hdr [3]byte
+		if _, err := io.ReadFull(wire, hdr[:]); err != nil {
+			return err
 		}
-		return nil
+		pdu.LI, pdu.DTROA, pdu.NREOT = hdr[0], hdr[1], hdr[2]
 	}
-	var hdr [3]byte
-	if _, err := io.ReadFull(wire, hdr[:]); err != nil {
-		return err
-	}
-	pdu.LI, pdu.DTROA, pdu.NREOT = hdr[0], hdr[1], hdr[2]
 	if pdu.LI != dataFixedPartLen {
 		return ErrWrongDataLength
+	}
+	if pdu.DTROA != 0xF0 {
+		return fmt.Errorf("x224: invalid data TPDU code 0x%02x", pdu.DTROA)
 	}
 	return nil
 }
@@ -61,6 +62,9 @@ func (p *Protocol) Send(userData []byte) error {
 // SendFixedHeaders prepends the 3-byte X.224 Data TPDU header and forwards
 // stack-value headers directly to TPKT without heap-escaping header slices.
 func (p *Protocol) SendFixedHeaders(mcsHdr [8]byte, mcsLen int, extraHdr [18]byte, extraLen int, payload []byte) error {
+	if mcsLen < 0 || mcsLen > len(mcsHdr) || extraLen < 0 || extraLen > len(extraHdr) {
+		return fmt.Errorf("x224: invalid header lengths (%d, %d)", mcsLen, extraLen)
+	}
 	xHdr := [3]byte{dataFixedPartLen, 0xF0, 0x80}
 	if fs, ok := p.tpktConn.(fixedHeaderSender); ok {
 		return fs.SendFixedHeaders(xHdr, 3, mcsHdr, mcsLen, extraHdr, extraLen, payload)

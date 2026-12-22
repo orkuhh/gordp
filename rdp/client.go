@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -54,6 +55,7 @@ type Client struct {
 	userID                 uint16
 
 	// TLS configuration
+	dialHost          string
 	skipTLSValidation bool
 	tlsServerName     string
 	opts              sessionOptions
@@ -84,21 +86,18 @@ type Client struct {
 	// Static virtual channels the client opened, by name and MCS channel ID
 	staticChannels    map[string]*staticChannel
 	staticByID        map[uint16]*staticChannel
-	rdpsndCh          uint16 // cached MCS channel ID for rdpsnd (0 when unset)
-	serverVCChunkSize int    // negotiated client->server static VC chunk size (default 1600)
+	rdpsndCh          atomic.Uint32 // cached MCS channel ID for rdpsnd (0 when unset)
+	serverVCChunkSize int           // negotiated client->server static VC chunk size (default 1600)
 
 	// Reusable write-path scratch buffers (guarded by writeMu / chanWriteMu)
 	inputTxBuf   [256]byte
 	channelTxBuf []byte
 
-	// Pending slow-path update (per-client, not global)
-	pendingSlowPathUpdate *Update
-	rxUpdate              Update
+	rxUpdate Update
 }
 
 const (
-	tcpConnectionTimeout = 5 * time.Second
-	readBufferSize       = 64 * 1024
+	readBufferSize = 64 * 1024
 
 	// MaxFramebufferWidth and MaxFramebufferHeight cap primary RDP framebuffer dimensions.
 	MaxFramebufferWidth  = 8192
@@ -121,6 +120,28 @@ func ValidateFramebufferDimensions(width, height int) (int, error) {
 	return int(n), nil
 }
 
+func (c *Client) currentConn() (net.Conn, bool) {
+	c.connMu.RLock()
+	conn := c.conn
+	closed := c.closed
+	c.connMu.RUnlock()
+	return conn, closed
+}
+
+// normalizeRDPAddr ensures hostname has a port, handling bare IPv4, hostnames,
+// bare IPv6 literals ("::1"), and bracketed host:port ("[::1]:3389").
+// It returns the dial address and the bare host without port or brackets.
+func normalizeRDPAddr(hostname string) (addr, host string) {
+	if h, p, err := net.SplitHostPort(hostname); err == nil {
+		if p == "" {
+			return net.JoinHostPort(h, "3389"), h
+		}
+		return net.JoinHostPort(h, p), h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(hostname, "]"), "[")
+	return net.JoinHostPort(host, "3389"), host
+}
+
 // NewClientWithDialContext creates a new RDP client using a caller-supplied TCP dialer.
 func NewClientWithDialContext(
 	ctx context.Context,
@@ -132,9 +153,7 @@ func NewClientWithDialContext(
 	if _, err := ValidateFramebufferDimensions(desktopWidth, desktopHeight); err != nil {
 		return nil, err
 	}
-	if !strings.Contains(hostname, ":") {
-		hostname = hostname + ":3389"
-	}
+	addr, host := normalizeRDPAddr(hostname)
 	if dialContext == nil {
 		return nil, fmt.Errorf("tcp connect: missing dialer")
 	}
@@ -146,11 +165,12 @@ func NewClientWithDialContext(
 		desktopHeight:     uint16(desktopHeight), // #nosec G115 -- validated 1..=8192
 		colorDepth:        colorDepth,
 		selectedProtocol:  pdu.NegotiationProtocolSSL,
+		dialHost:          host,
 		skipTLSValidation: false,
 		tlsServerName:     "",
 	}
 	var err error
-	c.conn, err = dialContext(ctx, "tcp", hostname)
+	c.conn, err = dialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tcp connect: %w", err)
 	}
@@ -206,25 +226,34 @@ func (c *Client) DesktopSize() (int, int) {
 // EnableDisplayControl enables dynamic display resize support.
 // This adds the DRDYNVC channel which is required for display control.
 func (c *Client) EnableDisplayControl() {
-	// Add drdynvc to channels if not already present
+	c.mu.Lock()
 	for _, ch := range c.channels {
 		if ch == "drdynvc" {
+			c.mu.Unlock()
 			return
 		}
 	}
-	c.displayControl = NewDisplayControlHandler(c)
+	dc := NewDisplayControlHandler(c)
+	c.displayControl = dc
+	c.mu.Unlock()
 	c.AddChannel("drdynvc", func(data []byte) {
-		if err := c.displayControl.HandleDRDYNVC(data); err != nil {
+		if err := dc.HandleDRDYNVC(data); err != nil {
 			logging.Debug("DRDYNVC: %v", err)
 		}
 	})
 }
 
 // RequestResize requests a display resize via the display control channel.
-// Returns an error if display control is not available.
+// Returns an error if display control is not available or dimensions are invalid.
 func (c *Client) RequestResize(width, height int) error {
-	if c.displayControl == nil {
+	if width <= 0 || height <= 0 || int64(width) > math.MaxUint32 || int64(height) > math.MaxUint32 {
+		return fmt.Errorf("invalid resize dimensions %dx%d: width and height must be positive", width, height)
+	}
+	c.mu.RLock()
+	dc := c.displayControl
+	c.mu.RUnlock()
+	if dc == nil {
 		return fmt.Errorf("display control not enabled")
 	}
-	return c.displayControl.RequestResize(uint32(width), uint32(height)) // #nosec G115
+	return dc.RequestResize(uint32(width), uint32(height)) // #nosec G115 -- validated 1..=MaxUint32
 }

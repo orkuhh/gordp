@@ -2,26 +2,25 @@ package auth
 
 import (
 	"encoding/binary"
+	"math/bits"
 )
 
+// md4 computes the MD4 digest of data without mutating the caller's slice.
+// MD4 is cryptographically broken and is required solely by NTLMv2 (MS-NLMP).
 func md4(data []byte) []byte {
 	var a, b, c, d uint32 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
 
-	// Padding
+	// Allocate a fresh padded buffer: message || 0x80 || zeros || 64-bit bit length.
 	origLen := uint64(len(data))
-	data = append(data, 0x80)
-	for (len(data)+8)%64 != 0 {
-		data = append(data, 0x00)
-	}
-	// Append original length in bits as 64-bit little-endian
-	lenBits := origLen * 8
-	lenBytes := make([]byte, 8)
-	binary.LittleEndian.PutUint64(lenBytes, lenBits)
-	data = append(data, lenBytes...)
+	paddedLen := ((len(data) + 9 + 63) / 64) * 64
+	padded := make([]byte, paddedLen)
+	copy(padded, data)
+	padded[len(data)] = 0x80
+	binary.LittleEndian.PutUint64(padded[paddedLen-8:], origLen*8)
 
 	// Process each 64-byte block
-	for i := 0; i < len(data); i += 64 {
-		block := data[i : i+64]
+	for i := 0; i < len(padded); i += 64 {
+		block := padded[i : i+64]
 		var x [16]uint32
 		for j := 0; j < 16; j++ {
 			x[j] = binary.LittleEndian.Uint32(block[j*4:])
@@ -102,16 +101,14 @@ func md4F(x, y, z uint32) uint32 { return (x & y) | (^x & z) }
 func md4G(x, y, z uint32) uint32 { return (x & y) | (x & z) | (y & z) }
 func md4H(x, y, z uint32) uint32 { return x ^ y ^ z }
 
-func rotl(x uint32, n uint) uint32 { return (x << n) | (x >> (32 - n)) }
-
-func md4Round1(a, b, c, d, x uint32, s uint) uint32 {
-	return rotl(a+md4F(b, c, d)+x, s)
+func md4Round1(a, b, c, d, x uint32, s int) uint32 {
+	return bits.RotateLeft32(a+md4F(b, c, d)+x, s)
 }
 
-func md4Round2(a, b, c, d, x uint32, s uint) uint32 {
-	return rotl(a+md4G(b, c, d)+x+0x5A827999, s)
+func md4Round2(a, b, c, d, x uint32, s int) uint32 {
+	return bits.RotateLeft32(a+md4G(b, c, d)+x+0x5A827999, s)
 }
 
-func md4Round3(a, b, c, d, x uint32, s uint) uint32 {
-	return rotl(a+md4H(b, c, d)+x+0x6ED9EBA1, s)
+func md4Round3(a, b, c, d, x uint32, s int) uint32 {
+	return bits.RotateLeft32(a+md4H(b, c, d)+x+0x6ED9EBA1, s)
 }

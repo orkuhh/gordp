@@ -50,21 +50,34 @@ func PutGraphicsBuf(b []byte) {
 	zgfxBufPool.Put(&b)
 }
 
+func (c *Client) getGraphics() *graphics {
+	c.mu.RLock()
+	g := c.graphics
+	c.mu.RUnlock()
+	return g
+}
+
 // EnableGraphics has the client ask for the graphics pipeline, which a
 // server that has it uses in place of bitmap updates. h's functions are
 // called on the goroutine reading the server's updates. It needs display
 // control's dynamic channels (EnableDisplayControl).
 func (c *Client) EnableGraphics(h GraphicsHandler) {
+	c.mu.Lock()
 	c.graphics = &graphics{h: h, zgfx: zgfx.NewDecompressor()}
+	c.mu.Unlock()
 }
 
 // SendGraphics sends RDPGFX PDUs to the server, uncompressed, as clients
 // send them.
 func (c *Client) SendGraphics(pdus []byte) error {
-	if c.displayControl == nil || c.graphics == nil {
+	c.mu.RLock()
+	dc := c.displayControl
+	g := c.graphics
+	c.mu.RUnlock()
+	if dc == nil || g == nil {
 		return errors.New("no graphics pipeline")
 	}
-	return c.displayControl.sendDynamic(c.displayControl.graphicsChannel(), pdus)
+	return dc.sendDynamic(dc.graphicsChannel(), pdus)
 }
 
 // maxDynamicMessage is the most a dynamic channel's message may be: a
@@ -91,14 +104,26 @@ func (g *graphics) receive(data []byte) error {
 		bp := zgfxBufPool.Get().(*[]byte)
 		pdus, err := g.zgfx.DecompressAppend((*bp)[:0], data)
 		if err != nil {
-			PutGraphicsBuf(*bp)
+			if cap(pdus) > 0 && cap(pdus) <= 4<<20 {
+				*bp = pdus[:0]
+				zgfxBufPool.Put(bp)
+			} else if cap(*bp) > 0 && cap(*bp) <= 4<<20 {
+				*bp = (*bp)[:0]
+				zgfxBufPool.Put(bp)
+			}
 			// What follows refers to a history this message didn't fill: the
 			// pictures go wrong from here, which is for the log to say.
 			logging.Warn("Graphics pipeline: %d bytes: %v", len(data), err)
 			return err
 		}
 		if len(pdus) == 0 {
-			PutGraphicsBuf(pdus)
+			if cap(pdus) > 0 && cap(pdus) <= 4<<20 {
+				*bp = pdus[:0]
+				zgfxBufPool.Put(bp)
+			} else if cap(*bp) > 0 && cap(*bp) <= 4<<20 {
+				*bp = (*bp)[:0]
+				zgfxBufPool.Put(bp)
+			}
 			return nil
 		}
 		g.h.PoolData(pdus)
@@ -126,7 +151,7 @@ func (g *graphics) receive(data []byte) error {
 // earlyGraphicsFlag is the client core data's flag that it takes the
 // graphics pipeline.
 func (c *Client) earlyGraphicsFlag() uint16 {
-	if c.graphics == nil {
+	if c.getGraphics() == nil {
 		return 0
 	}
 	return pdu.ECFSupportDynvcGFXProtocol

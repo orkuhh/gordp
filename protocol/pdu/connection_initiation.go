@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -142,7 +143,7 @@ type CorrelationInfo struct {
 }
 
 // SetCorrelationID sets the correlation ID and validates it per MS-RDPBCGR 2.2.1.1.2.
-func (i CorrelationInfo) SetCorrelationID(correlationID []byte) error {
+func (i *CorrelationInfo) SetCorrelationID(correlationID []byte) error {
 	if len(correlationID) != 16 {
 		return ErrInvalidCorrelationID
 	}
@@ -159,6 +160,7 @@ func (i CorrelationInfo) SetCorrelationID(correlationID []byte) error {
 		}
 	}
 
+	i.correlationID = slices.Clone(correlationID)
 	return nil
 }
 
@@ -230,14 +232,16 @@ func (f NegotiationResponseFlag) IsRedirectedAuthModeSupported() bool {
 func (f NegotiationResponseFlag) String() string {
 	var features []string
 
-	switch {
-	case f.IsExtendedClientDataSupported():
+	if f.IsExtendedClientDataSupported() {
 		features = append(features, "EXTENDED_CLIENT_DATA_SUPPORTED")
-	case f.IsGFXProtocolSupported():
+	}
+	if f.IsGFXProtocolSupported() {
 		features = append(features, "DYNVC_GFX_PROTOCOL_SUPPORTED")
-	case f.IsRestrictedAdminModeSupported():
+	}
+	if f.IsRestrictedAdminModeSupported() {
 		features = append(features, "RESTRICTED_ADMIN_MODE_SUPPORTED")
-	case f.IsRedirectedAuthModeSupported():
+	}
+	if f.IsRedirectedAuthModeSupported() {
 		features = append(features, "REDIRECTED_AUTHENTICATION_MODE_SUPPORTED")
 	}
 

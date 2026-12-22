@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -63,8 +64,11 @@ type autodetect struct {
 // excluding bytes merely pre-buffered ahead of the current PDU.
 func (c *Client) bytesConsumed() int64 {
 	n := c.bytesIn.Load()
-	if c.buffReader != nil {
-		n -= int64(c.buffReader.Buffered())
+	c.connMu.RLock()
+	br := c.buffReader
+	c.connMu.RUnlock()
+	if br != nil {
+		n -= int64(br.Buffered())
 	}
 	if n < 0 {
 		return 0
@@ -81,7 +85,9 @@ type countingReader struct {
 
 func (c countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
-	c.n.Add(int64(n))
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
 	return n, err
 }
 
@@ -201,12 +207,19 @@ func (c *Client) handleAutodetect(req []byte) error {
 func (c *Client) sendAutodetect(seq, typ uint16, body []byte) error {
 	le := binary.LittleEndian
 	var buf [32]byte
+	if len(body) > len(buf)-10 {
+		return fmt.Errorf("autodetect response body too large: %d bytes", len(body))
+	}
 	le.PutUint16(buf[0:2], secAutodetectRsp)
 	le.PutUint16(buf[2:4], 0)
-	buf[4] = byte(6 + len(body)) // #nosec G115 -- at most 14
+	buf[4] = byte(6 + len(body)) // #nosec G115 -- checked above (<= 28)
 	buf[5] = typeIDAutodetectResponse
 	le.PutUint16(buf[6:8], seq)
 	le.PutUint16(buf[8:10], typ)
 	n := 10 + copy(buf[10:], body)
-	return c.mcsLayer.Send(c.userID, c.channelIDMap["global"], buf[:n])
+	c.mu.RLock()
+	userID := c.userID
+	globalCh := c.channelIDMap["global"]
+	c.mu.RUnlock()
+	return c.mcsLayer.Send(userID, globalCh, buf[:n])
 }

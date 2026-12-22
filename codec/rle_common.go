@@ -1,5 +1,3 @@
-// Package codec implements RLE decompression for RDP bitmap data.
-// This implements the Interleaved RLE algorithm as specified in MS-RDPBCGR section 2.2.9.1.1.3.1.2.4.
 package codec
 
 // RLE compression order codes
@@ -76,7 +74,7 @@ func IsMegaMegaCode(code uint) bool {
 func ExtractRunLength(code uint, src []byte, idx int) (length int, nextIdx int) {
 	// Bounds check helper
 	safeGet := func(i int) byte {
-		if i < len(src) {
+		if i >= 0 && i < len(src) {
 			return src[i]
 		}
 		return 0

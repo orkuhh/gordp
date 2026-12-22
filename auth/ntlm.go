@@ -7,6 +7,10 @@ import (
 	"crypto/rand"
 	"crypto/rc4" // #nosec G503 -- RC4 is required by NTLMv2 authentication protocol
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -121,7 +125,13 @@ type ChallengeMessage struct {
 // ParseChallengeMessage parses an NTLM Type 2 (Challenge) message
 func ParseChallengeMessage(data []byte) (*ChallengeMessage, error) {
 	if len(data) < 56 {
-		return nil, bytes.ErrTooLarge
+		return nil, fmt.Errorf("ntlm: challenge message truncated (%d bytes): %w", len(data), io.ErrUnexpectedEOF)
+	}
+	if !bytes.Equal(data[0:8], ntlmSignature) {
+		return nil, errors.New("ntlm: invalid challenge signature")
+	}
+	if msgType := binary.LittleEndian.Uint32(data[8:12]); msgType != 2 {
+		return nil, fmt.Errorf("ntlm: unexpected message type %d, want 2", msgType)
 	}
 
 	// Store raw data for MIC computation
@@ -132,31 +142,31 @@ func ParseChallengeMessage(data []byte) (*ChallengeMessage, error) {
 	offset := 12
 
 	// TargetNameFields
-	targetNameLen := binary.LittleEndian.Uint16(data[offset:])
+	targetNameLen := binary.LittleEndian.Uint16(rawData[offset:])
 	offset += 2
 	offset += 2 // MaxLen
-	targetNameOffset := binary.LittleEndian.Uint32(data[offset:])
+	targetNameOffset := binary.LittleEndian.Uint32(rawData[offset:])
 	offset += 4
 	_ = targetNameLen
 	_ = targetNameOffset
 
 	// NegotiateFlags
-	flags := binary.LittleEndian.Uint32(data[offset:])
+	flags := binary.LittleEndian.Uint32(rawData[offset:])
 	offset += 4
 
 	// ServerChallenge
 	var challenge [8]byte
-	copy(challenge[:], data[offset:offset+8])
+	copy(challenge[:], rawData[offset:offset+8])
 	offset += 8
 
 	// Reserved (8 bytes)
 	offset += 8
 
 	// TargetInfoFields
-	targetInfoLen := binary.LittleEndian.Uint16(data[offset:])
+	targetInfoLen := binary.LittleEndian.Uint16(rawData[offset:])
 	offset += 2
 	offset += 2 // MaxLen
-	targetInfoOffset := binary.LittleEndian.Uint32(data[offset:])
+	targetInfoOffset := binary.LittleEndian.Uint32(rawData[offset:])
 
 	msg := &ChallengeMessage{
 		NegotiateFlags:  flags,
@@ -164,10 +174,13 @@ func ParseChallengeMessage(data []byte) (*ChallengeMessage, error) {
 		RawData:         rawData,
 	}
 
-	// Extract target info if present
-	if targetInfoLen > 0 && int(targetInfoOffset)+int(targetInfoLen) <= len(data) {
-		msg.TargetInfo = data[targetInfoOffset : targetInfoOffset+uint32(targetInfoLen)]
-		msg.Timestamp = extractTimestamp(msg.TargetInfo)
+	// Extract target info from rawData so caller mutations to data cannot alias it.
+	if targetInfoLen > 0 {
+		tiEnd := uint64(targetInfoOffset) + uint64(targetInfoLen)
+		if tiEnd <= uint64(len(rawData)) {
+			msg.TargetInfo = rawData[uint64(targetInfoOffset):tiEnd]
+			msg.Timestamp = extractTimestamp(msg.TargetInfo)
+		}
 	}
 
 	return msg, nil
@@ -251,6 +264,7 @@ type Security struct {
 	signingKey []byte
 	verifyKey  []byte
 	seqNum     uint32
+	recvSeqNum uint32
 }
 
 // GetAuthenticateMessage processes challenge and returns Type 3 message and security context
@@ -305,11 +319,14 @@ func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security
 	domain, user, _ := n.GetEncodedCredentials()
 	workstation := []byte{}
 
-	authMsg := n.buildAuthenticateMessage(
+	authMsg, err := n.buildAuthenticateMessage(
 		challenge.NegotiateFlags,
 		domain, user, workstation,
 		lmChallengeResponse, ntChallengeResponse,
-		encryptedRandomSessionKey, computeMIC)
+		encryptedRandomSessionKey)
+	if err != nil {
+		return nil, nil
+	}
 
 	// Compute MIC if needed
 	if computeMIC {
@@ -338,6 +355,7 @@ func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security
 		signingKey: clientSigningKey,
 		verifyKey:  serverSigningKey,
 		seqNum:     0,
+		recvSeqNum: 0,
 	}
 }
 
@@ -369,7 +387,14 @@ func (n *NTLMv2) computeResponseV2(serverChallenge, clientChallenge, timestamp, 
 	return ntChallengeResponse, lmChallengeResponse, sessionBaseKey
 }
 
-func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstation, lmResponse, ntResponse, encryptedKey []byte, includeMIC bool) []byte {
+func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstation, lmResponse, ntResponse, encryptedKey []byte) ([]byte, error) {
+	fields := [][]byte{lmResponse, ntResponse, domain, user, workstation, encryptedKey}
+	for _, f := range fields {
+		if len(f) > math.MaxUint16 {
+			return nil, fmt.Errorf("ntlm: authenticate field length %d exceeds uint16 max", len(f))
+		}
+	}
+
 	// Calculate payload offset
 	payloadOffset := uint32(88) // Fixed header size including MIC
 
@@ -378,41 +403,13 @@ func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstatio
 	_ = binary.Write(buf, binary.LittleEndian, uint32(3)) // MessageType
 
 	currentOffset := payloadOffset
-
-	// LmChallengeResponseFields
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(lmResponse))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(lmResponse))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, currentOffset)
-	currentOffset += uint32(len(lmResponse)) // #nosec G115
-
-	// NtChallengeResponseFields
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(ntResponse))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(ntResponse))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, currentOffset)
-	currentOffset += uint32(len(ntResponse)) // #nosec G115
-
-	// DomainNameFields
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(domain))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(domain))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, currentOffset)
-	currentOffset += uint32(len(domain)) // #nosec G115
-
-	// UserNameFields
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(user))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(user))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, currentOffset)
-	currentOffset += uint32(len(user)) // #nosec G115
-
-	// WorkstationFields
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(workstation))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(workstation))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, currentOffset)
-	currentOffset += uint32(len(workstation)) // #nosec G115
-
-	// EncryptedRandomSessionKeyFields
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(encryptedKey))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, uint16(len(encryptedKey))) // #nosec G115
-	_ = binary.Write(buf, binary.LittleEndian, currentOffset)
+	for _, f := range fields {
+		fieldLen := uint16(len(f)) // #nosec G115 -- checked <= math.MaxUint16 above
+		_ = binary.Write(buf, binary.LittleEndian, fieldLen)
+		_ = binary.Write(buf, binary.LittleEndian, fieldLen)
+		_ = binary.Write(buf, binary.LittleEndian, currentOffset)
+		currentOffset += uint32(fieldLen)
+	}
 
 	// NegotiateFlags
 	_ = binary.Write(buf, binary.LittleEndian, flags)
@@ -424,14 +421,11 @@ func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstatio
 	buf.Write(make([]byte, 16))
 
 	// Payload
-	buf.Write(lmResponse)
-	buf.Write(ntResponse)
-	buf.Write(domain)
-	buf.Write(user)
-	buf.Write(workstation)
-	buf.Write(encryptedKey)
+	for _, f := range fields {
+		buf.Write(f)
+	}
 
-	return buf.Bytes()
+	return buf.Bytes(), nil
 }
 
 func (n *NTLMv2) computeMIC(exportedSessionKey, authMsg []byte) []byte {
@@ -508,6 +502,9 @@ func (s *Security) GssDecrypt(data []byte) []byte {
 	}
 	receivedChecksum := data[4:12]
 	receivedSeqNum := binary.LittleEndian.Uint32(data[12:16])
+	if receivedSeqNum != s.recvSeqNum {
+		return nil // Out-of-order or replayed message
+	}
 	encrypted := data[16:]
 
 	// Decrypt the data
@@ -532,6 +529,7 @@ func (s *Security) GssDecrypt(data []byte) []byte {
 		return nil // Checksum verification failed
 	}
 
+	s.recvSeqNum++
 	return decrypted
 }
 
@@ -570,8 +568,13 @@ func md5Hash(data []byte) []byte {
 }
 
 func makeTimestamp() []byte {
-	// Windows FILETIME: 100-nanosecond intervals since January 1, 1601
-	ft := uint64(time.Now().UnixNano())/100 + 116444736000000000 // #nosec G115
+	// Windows FILETIME: 100-nanosecond intervals since January 1, 1601.
+	const windowsEpochOffsetSec = int64(11644473600)
+	now := time.Now()
+	var ft uint64
+	if sec := now.Unix() + windowsEpochOffsetSec; sec >= 0 {
+		ft = uint64(sec)*10000000 + uint64(now.Nanosecond())/100 // #nosec G115 -- sec >= 0 and Nanosecond is in [0, 999999999]
+	}
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint64(buf, ft)
 	return buf

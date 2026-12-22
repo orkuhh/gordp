@@ -397,6 +397,46 @@ func TestDequantizeBands(t *testing.T) {
 	}
 }
 
+func TestParseTilesetBoundedByTilesDataSize(t *testing.T) {
+	const tsOff = 14 + 23
+	ts := sampleData[tsOff:]
+	tsLen := binary.LittleEndian.Uint32(ts[2:])
+	head := append([]byte{}, ts[:27]...)
+	tile := ts[27:tsLen]
+	// Declare numTiles=1 but tilesDataSize smaller than the tile body.
+	binary.LittleEndian.PutUint16(head[16:], 1)
+	binary.LittleEndian.PutUint32(head[18:], uint32(len(tile)-1))
+	binary.LittleEndian.PutUint32(head[2:], uint32(len(head)+len(tile)))
+	var stream []byte
+	stream = append(stream, sampleHeader...)
+	stream = append(stream, sampleData[:tsOff]...)
+	stream = append(stream, head...)
+	stream = append(stream, tile...)
+	if _, err := ParseRFXMessage(stream, NewContext()); !errors.Is(err, ErrInvalidBlockLength) {
+		t.Fatalf("tileset escaped tilesDataSize: got %v, want ErrInvalidBlockLength", err)
+	}
+}
+
+func TestExportSliceLengthGuards(t *testing.T) {
+	expectPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("%s did not panic on short slice", name)
+			}
+		}()
+		fn()
+	}
+	ok := make([]int16, TilePixels)
+	short := make([]int16, TilePixels-1)
+	okOut := make([]byte, TileRGBASize)
+	shortOut := make([]byte, TileRGBASize-1)
+	expectPanic("InverseDWT short buf", func() { InverseDWT(short, ok) })
+	expectPanic("InverseDWT short tmp", func() { InverseDWT(ok, short) })
+	expectPanic("YCbCrToRGBA short y", func() { YCbCrToRGBA(short, ok, ok, okOut) })
+	expectPanic("YCbCrToRGBA short out", func() { YCbCrToRGBA(ok, ok, ok, shortOut) })
+}
+
 func BenchmarkFrame510Tiles(b *testing.B) {
 	ctx := NewContext()
 	if _, err := ParseRFXMessage(sampleHeader, ctx); err != nil {

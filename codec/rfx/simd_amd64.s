@@ -127,6 +127,8 @@ loop:
 TEXT ·shlInt16AVX2(SB), NOSPLIT, $0-24
 	MOVQ  buf+0(FP), DI
 	MOVQ  n+8(FP), CX
+	CMPQ  CX, $64
+	JL    shlDone
 	VMOVQ shift+16(FP), X4
 
 	SHRQ $6, CX // 64 int16s (128 bytes) per iteration
@@ -148,6 +150,7 @@ loop:
 	JNZ     loop
 
 	VZEROUPPER
+shlDone:
 	RET
 
 // func idwtVerticalAVX2(lDst, hDst, out *int16, sw int)
@@ -156,8 +159,10 @@ loop:
 TEXT ·idwtVerticalAVX2(SB), NOSPLIT, $0-32
 	MOVQ lDst+0(FP), SI
 	MOVQ hDst+8(FP), DX
-	MOVQ out+16(FP), DI
-	MOVQ sw+24(FP), CX
+	MOVQ  out+16(FP), DI
+	MOVQ  sw+24(FP), CX
+	TESTQ CX, CX
+	JLE   idwtVDone
 
 	// twBytes = 2 * sw * 2 = sw * 4
 	MOVQ CX, R8
@@ -268,6 +273,7 @@ lastColLoop:
 	JL      lastColLoop
 
 	VZEROUPPER
+idwtVDone:
 	RET
 
 // func idwtHorizRowsAVX2(low, high, dst *int16, sw int)
@@ -278,7 +284,14 @@ TEXT ·idwtHorizRowsAVX2(SB), NOSPLIT, $0-32
 	MOVQ high+8(FP), DX
 	MOVQ dst+16(FP), DI
 	MOVQ sw+24(FP), CX
+	CMPQ CX, $32
+	JE   horizValid
+	CMPQ CX, $16
+	JE   horizValid
+	CMPQ CX, $8
+	JNE  idwtHDone
 
+horizValid:
 	VPBROADCASTD ·cOne32(SB), Y15
 	VPBROADCASTD ·cMask16(SB), Y14
 	VMOVDQU      ·permHPrev(SB), Y13
@@ -476,4 +489,5 @@ horiz32Loop:
 	DECQ CX
 	JNZ  horiz32Loop
 	VZEROUPPER
+idwtHDone:
 	RET

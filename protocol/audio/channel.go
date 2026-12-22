@@ -1,5 +1,4 @@
-// Package audio implements RDP audio virtual channel protocols.
-// This file contains virtual channel PDU handling.
+// Virtual channel PDU handling for RDP audio.
 package audio
 
 import (
@@ -65,6 +64,8 @@ type ChannelChunk struct {
 	Data   []byte
 }
 
+const maxChannelMessageSize = 16 * 1024 * 1024 // 16 MiB
+
 // ChannelDefragmenter handles reassembly of fragmented channel PDUs
 type ChannelDefragmenter struct {
 	buffer    bytes.Buffer
@@ -72,14 +73,24 @@ type ChannelDefragmenter struct {
 	receiving bool
 }
 
-// Process handles a channel chunk and returns complete data when available
+// Process handles a channel chunk and returns complete data when available.
+// For single-chunk complete messages, the returned slice aliases chunk.Data.
+// For reassembled multi-chunk messages, the returned slice aliases internal
+// buffer storage and remains valid until the next Process call.
 func (d *ChannelDefragmenter) Process(chunk *ChannelChunk) ([]byte, bool) {
 	if chunk.Header.IsComplete() {
+		d.buffer.Reset()
+		d.totalLen = 0
 		d.receiving = false
 		return chunk.Data, true
 	}
 	if chunk.Header.IsFirst() {
 		d.buffer.Reset()
+		if chunk.Header.Length > maxChannelMessageSize {
+			d.totalLen = 0
+			d.receiving = false
+			return nil, false
+		}
 		d.totalLen = chunk.Header.Length
 		d.receiving = true
 	}
@@ -88,10 +99,27 @@ func (d *ChannelDefragmenter) Process(chunk *ChannelChunk) ([]byte, bool) {
 		return nil, false
 	}
 
+	limit := uint64(maxChannelMessageSize)
+	if d.totalLen > 0 && uint64(d.totalLen) < limit {
+		limit = uint64(d.totalLen)
+	}
+	if uint64(d.buffer.Len())+uint64(len(chunk.Data)) > limit {
+		d.buffer.Reset()
+		d.totalLen = 0
+		d.receiving = false
+		return nil, false
+	}
+
 	d.buffer.Write(chunk.Data)
 
 	if chunk.Header.IsLast() {
+		total := d.totalLen
+		d.totalLen = 0
 		d.receiving = false
+		if total > 0 && uint64(d.buffer.Len()) != uint64(total) {
+			d.buffer.Reset()
+			return nil, false
+		}
 		return d.buffer.Bytes(), true
 	}
 

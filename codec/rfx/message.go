@@ -266,6 +266,7 @@ func parseTileset(b []byte, ctx *Context, jobs []tileJob) ([]tileJob, error) {
 	if uint64(tilesDataSize) > uint64(len(b)) {
 		return jobs, fmt.Errorf("%w: tilesDataSize %d of %d", ErrInvalidBlockLength, tilesDataSize, len(b))
 	}
+	b = b[:tilesDataSize]
 	if cap(jobs)-len(jobs) < numTiles {
 		grown := make([]tileJob, len(jobs), len(jobs)+numTiles)
 		copy(grown, jobs)

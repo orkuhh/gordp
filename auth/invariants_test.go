@@ -50,9 +50,9 @@ func TestInvariantNTLMAVBoundsAndUnicode(t *testing.T) {
 	for _, avLen := range []byte{0, 2, 3} {
 		msg := make([]byte, 64)
 		copy(msg, ntlmSignature)
-		msg[8] = 2                              // Type 2 challenge
-		msg[40] = 8                             // TargetInfoLen = 8 (MsvAvFlags header + short payload)
-		msg[48] = 56                            // TargetInfoOffset = 56
+		msg[8] = 2   // Type 2 challenge
+		msg[40] = 8  // TargetInfoLen = 8 (MsvAvFlags header + short payload)
+		msg[48] = 56 // TargetInfoOffset = 56
 		msg[56], msg[58] = byte(MsvAvFlags), avLen
 		parsed, err := ParseChallengeMessage(msg)
 		if err != nil {

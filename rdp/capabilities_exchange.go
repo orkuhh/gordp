@@ -46,8 +46,8 @@ func (c *Client) capabilitiesExchange() error {
 
 	if c.enableRFX {
 		// Set MultifragmentUpdate MaxRequestSize large enough for RFX tiles
-		for i, cap := range req.CapabilitySets {
-			if cap.MultifragmentUpdateCapabilitySet != nil {
+		for i, cs := range req.CapabilitySets {
+			if cs.MultifragmentUpdateCapabilitySet != nil {
 				req.CapabilitySets[i].MultifragmentUpdateCapabilitySet.MaxRequestSize = 0x200000 // 2MB
 				break
 			}

@@ -3,6 +3,7 @@ package mcs
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 
 	"github.com/orkuhh/gordp/protocol/encoding"
@@ -66,14 +67,24 @@ func (p *Protocol) ReceiveBytes() (uint16, []byte, error) {
 			return 0, nil, io.ErrUnexpectedEOF
 		}
 		channelID := binary.BigEndian.Uint16(pkt[3:5])
-		off := 7
-		if pkt[6]&0x80 != 0 {
+		var off, length int
+		switch {
+		case pkt[6]&0x80 == 0:
+			off = 7
+			length = int(pkt[6])
+		case pkt[6]&0xC0 == 0x80:
 			if len(pkt) < 8 {
 				return 0, nil, io.ErrUnexpectedEOF
 			}
 			off = 8
+			length = int(pkt[6]&0x3F)<<8 | int(pkt[7])
+		default:
+			return 0, nil, errors.New("mcs: per fragmented length not supported")
 		}
-		return channelID, pkt[off:], nil
+		if off+length > len(pkt) {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		return channelID, pkt[off : off+length], nil
 	}
 	ch, wire, err := p.Receive()
 	if err != nil {
@@ -88,7 +99,7 @@ func (p *Protocol) ReceiveBytes() (uint16, []byte, error) {
 	return ch, data, err
 }
 
-// Receive returns channelName, reader or error
+// Receive returns channelID, reader or error
 func (p *Protocol) Receive() (uint16, io.Reader, error) {
 	wire, err := p.x224Conn.Receive()
 	if err != nil {

@@ -17,6 +17,7 @@ func (p *Protocol) SendChunks(header, payload []byte) error {
 		return fmt.Errorf("TPKT packet too large: %d bytes", total)
 	}
 	p.txMu.Lock()
+	defer p.txMu.Unlock()
 	if cap(p.txBuf) < total {
 		p.txBuf = make([]byte, total)
 	}
@@ -28,7 +29,6 @@ func (p *Protocol) SendChunks(header, payload []byte) error {
 	copy(buf[headerLen+len(header):], payload)
 
 	_, err := p.conn.Write(buf)
-	p.txMu.Unlock()
 	return err
 }
 
@@ -36,11 +36,15 @@ func (p *Protocol) SendChunks(header, payload []byte) error {
 // headers (passed by value so callers never heap-escape header arrays) and
 // payload in one contiguous write call.
 func (p *Protocol) SendFixedHeaders(h1 [3]byte, h1Len int, h2 [8]byte, h2Len int, h3 [18]byte, h3Len int, payload []byte) error {
+	if h1Len < 0 || h1Len > len(h1) || h2Len < 0 || h2Len > len(h2) || h3Len < 0 || h3Len > len(h3) {
+		return fmt.Errorf("tpkt: invalid header lengths (%d, %d, %d)", h1Len, h2Len, h3Len)
+	}
 	total := headerLen + h1Len + h2Len + h3Len + len(payload)
 	if total > 0xffff {
 		return fmt.Errorf("TPKT packet too large: %d bytes", total)
 	}
 	p.txMu.Lock()
+	defer p.txMu.Unlock()
 	if cap(p.txBuf) < total {
 		p.txBuf = make([]byte, total)
 	}
@@ -64,6 +68,5 @@ func (p *Protocol) SendFixedHeaders(h1 [3]byte, h1Len int, h2 [8]byte, h2Len int
 	copy(buf[pos:], payload)
 
 	_, err := p.conn.Write(buf)
-	p.txMu.Unlock()
 	return err
 }

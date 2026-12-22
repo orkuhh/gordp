@@ -10,14 +10,15 @@ import (
 // FlipVertical flips bitmap data vertically (in-place).
 // RDP sends bitmaps bottom-up, this flips them to top-down.
 func FlipVertical(data []byte, width, height, bytesPerPixel int) {
-	if height <= 1 {
+	if width <= 0 || height <= 1 || bytesPerPixel <= 0 {
 		return
 	}
 
-	rowDelta := width * bytesPerPixel
-	if rowDelta <= 0 || len(data) < height*rowDelta {
+	rowDelta64 := uint64(width) * uint64(bytesPerPixel)
+	if rowDelta64 == 0 || rowDelta64 > uint64(len(data))/uint64(height) {
 		return
 	}
+	rowDelta := int(rowDelta64)
 
 	tmp := make([]byte, rowDelta)
 	half := height / 2
@@ -71,6 +72,9 @@ func Palette8ToRGBA(src []byte, dst []byte) {
 
 // ToRGBA converts 8-bit paletted pixels to RGBA with p.
 func (p *Palette) ToRGBA(src, dst []byte) {
+	if p == nil {
+		return
+	}
 	n := min(len(src), len(dst)/4)
 	if n == 0 {
 		return
@@ -125,7 +129,7 @@ var defaultPalette = [256][3]byte{
 	{0xC0, 0xC0, 0xC0}, // 7: Light Gray
 	{0xC0, 0xDC, 0xC0}, // 8: Money Green
 	{0xA6, 0xCA, 0xF0}, // 9: Sky Blue
-	// 10-245: Color cube (6x6x6 = 216 colors)
+	// 10-225: Color cube (6x6x6 = 216 colors)
 	{0x00, 0x00, 0x00}, {0x00, 0x00, 0x33}, {0x00, 0x00, 0x66}, {0x00, 0x00, 0x99}, {0x00, 0x00, 0xCC}, {0x00, 0x00, 0xFF},
 	{0x00, 0x33, 0x00}, {0x00, 0x33, 0x33}, {0x00, 0x33, 0x66}, {0x00, 0x33, 0x99}, {0x00, 0x33, 0xCC}, {0x00, 0x33, 0xFF},
 	{0x00, 0x66, 0x00}, {0x00, 0x66, 0x33}, {0x00, 0x66, 0x66}, {0x00, 0x66, 0x99}, {0x00, 0x66, 0xCC}, {0x00, 0x66, 0xFF},
@@ -342,8 +346,16 @@ func ProcessBitmap(src []byte, width, height, bpp int, isCompressed bool, rowDel
 	return ProcessBitmapPalette(src, width, height, bpp, isCompressed, rowDelta, noHdr, &pal)
 }
 
+const maxPooledBufferCap = 16 << 20
+
 var bitmapRawPool = sync.Pool{
 	New: func() any { return &[]byte{} },
+}
+
+func putPooledBuf(pool *sync.Pool, p *[]byte) {
+	if cap(*p) <= maxPooledBufferCap {
+		pool.Put(p)
+	}
 }
 
 // ProcessBitmapPalette is ProcessBitmap with 8-bit bitmaps in pal's colours,
@@ -412,7 +424,7 @@ func ProcessBitmapInto(dst []byte, dstStride int, src []byte, width, height, bpp
 			*rawPtr = (*rawPtr)[:rawSize]
 		}
 		raw = *rawPtr
-		defer bitmapRawPool.Put(rawPtr)
+		defer putPooledBuf(&bitmapRawPool, rawPtr)
 		var written int
 		var ok bool
 		switch bpp {
@@ -441,7 +453,7 @@ func ProcessBitmapInto(dst []byte, dstStride int, src []byte, width, height, bpp
 			*rawPtr = (*rawPtr)[:rawSize]
 		}
 		raw = *rawPtr
-		defer bitmapRawPool.Put(rawPtr)
+		defer putPooledBuf(&bitmapRawPool, rawPtr)
 		copy(raw, src)
 		clear(raw[len(src):])
 	}

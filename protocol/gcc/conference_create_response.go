@@ -26,9 +26,12 @@ func (r *ConferenceCreateResponse) Deserialize(wire io.Reader) error {
 		return errors.New("bad object identifier t124")
 	}
 
-	_, err = encoding.PerReadLength(wire)
+	connectDataLen, err := encoding.PerReadLength(wire)
 	if err != nil {
 		return err
+	}
+	if l, ok := wire.(interface{ Len() int }); ok && connectDataLen > l.Len() {
+		return errors.New("gcc: conference create response length exceeds remaining bytes")
 	}
 
 	_, err = encoding.PerReadChoice(wire)
@@ -72,9 +75,12 @@ func (r *ConferenceCreateResponse) Deserialize(wire io.Reader) error {
 		return errors.New("bad H221 SC_KEY")
 	}
 
-	_, err = encoding.PerReadLength(wire)
+	userDataLen, err := encoding.PerReadLength(wire)
 	if err != nil {
 		return err
+	}
+	if l, ok := wire.(interface{ Len() int }); ok && userDataLen > l.Len() {
+		return errors.New("gcc: user data length exceeds remaining bytes")
 	}
 
 	return nil

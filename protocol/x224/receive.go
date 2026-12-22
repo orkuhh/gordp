@@ -2,6 +2,7 @@ package x224
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 )
 
@@ -22,6 +23,9 @@ func (p *Protocol) ReceiveBytes() ([]byte, error) {
 		}
 		if pkt[0] != dataFixedPartLen {
 			return nil, ErrWrongDataLength
+		}
+		if pkt[1] != 0xF0 {
+			return nil, fmt.Errorf("x224: invalid data TPDU code 0x%02x", pkt[1])
 		}
 		return pkt[3:], nil
 	}

@@ -86,7 +86,7 @@ const (
 // tile is one 64×64 tile of a surface and what later upgrades need:
 // the dequantized coefficients (current), the signs of the coefficients
 // sent so far (sign), and the bit positions reached so far.
-// Decoded RGBA pixels live transiently on each worker's L1-hot scratch.
+// Decoded RGBA pixels live transiently on each worker's scratch.
 type tile struct {
 	x, y   int // pixel origin in the surface
 	pass   uint16
@@ -209,12 +209,16 @@ func (r *region) quants(b *tileBlock) (q [3]quant, p [3]quant, err error) {
 	return q, pq.q, nil
 }
 
-// scratch is one tile decoder's L1-hot working memory.
+// scratch is one tile decoder's reusable working memory (~84 KiB plus clipScratch).
+// sign and current stage per-tile updates so a failure on component 1 or 2
+// never leaves the target tile partially mutated.
 type scratch struct {
-	buf  [3][rfx.TilePixels]int16
-	tmp  [rfx.TilePixels]int16
-	rgba [rfx.TileRGBASize]byte
-	clip clipScratch
+	buf     [3][rfx.TilePixels]int16
+	tmp     [rfx.TilePixels]int16
+	sign    [3][rfx.TilePixels]byte
+	current [3][rfx.TilePixels]int16
+	rgba    [rfx.TileRGBASize]byte
+	clip    clipScratch
 }
 
 // decodeFirst decodes a TILE_SIMPLE or TILE_FIRST into t and s.rgba, as
@@ -244,9 +248,6 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 		}
 	}
 
-	t.pass = 1
-	t.quant, t.prog = q, p
-	t.bitPos = bitPos
 	for c := 0; c < 3; c++ {
 		shift := bitPos[c]
 		buf := s.buf[c][:]
@@ -254,7 +255,7 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 			return err
 		}
 		// Record compact signs (0=zero, 1=pos, 2=neg) before LL3 differential decode.
-		sg := t.sign[c][:]
+		sg := s.sign[c][:]
 		if useAVX2 {
 			extractSignsAVX2(&buf[0], &sg[0], rfx.TilePixels)
 		} else {
@@ -288,8 +289,9 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 				sub[i] = int16(uint16(sub[i]) << sh) // #nosec G115 -- wraps as FreeRDP's
 			}
 		}
-		cur := t.current[c][:]
+		cur := s.current[c][:]
 		if diff {
+			copy(cur, t.current[c][:])
 			if useAVX2 {
 				addSaturateInt16AVX2(&buf[0], &cur[0], rfx.TilePixels)
 			} else {
@@ -303,6 +305,10 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 		}
 		inverseDWT(buf, s.tmp[:], extrapolate)
 	}
+	t.pass = 1
+	t.quant, t.prog, t.bitPos = q, p, bitPos
+	t.sign = s.sign
+	t.current = s.current
 	rfx.YCbCrToRGBA(s.buf[0][:], s.buf[1][:], s.buf[2][:], s.rgba[:])
 	return nil
 }
@@ -332,18 +338,22 @@ func decodeUpgrade(t *tile, b *tileBlock, r *region, s *scratch) error {
 			shift[c][i]--
 		}
 	}
-	t.pass++
-	t.bitPos, t.quant, t.prog = bitPos, q, p
-
 	for c := 0; c < 3; c++ {
-		cur := t.current[c][:]
-		if err := upgradeComponent(cur, t.sign[c][:], &shift[c], &numBits[c], b.data[c], b.raw[c]); err != nil {
+		cur := s.current[c][:]
+		sg := s.sign[c][:]
+		copy(cur, t.current[c][:])
+		copy(sg, t.sign[c][:])
+		if err := upgradeComponent(cur, sg, &shift[c], &numBits[c], b.data[c], b.raw[c]); err != nil {
 			return err
 		}
 		buf := s.buf[c][:]
 		copy(buf, cur)
 		inverseDWT(buf, s.tmp[:], extrapolate)
 	}
+	t.pass++
+	t.bitPos, t.quant, t.prog = bitPos, q, p
+	t.sign = s.sign
+	t.current = s.current
 	rfx.YCbCrToRGBA(s.buf[0][:], s.buf[1][:], s.buf[2][:], s.rgba[:])
 	return nil
 }

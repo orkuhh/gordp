@@ -264,11 +264,17 @@ func (pdu *Data) Serialize() []byte {
 
 	switch {
 	case pdu.ShareDataHeader.PDUType2.IsSynchronize():
-		data = pdu.SynchronizePDUData.Serialize()
+		if pdu.SynchronizePDUData != nil {
+			data = pdu.SynchronizePDUData.Serialize()
+		}
 	case pdu.ShareDataHeader.PDUType2.IsControl():
-		data = pdu.ControlPDUData.Serialize()
+		if pdu.ControlPDUData != nil {
+			data = pdu.ControlPDUData.Serialize()
+		}
 	case pdu.ShareDataHeader.PDUType2.IsFontlist():
-		data = pdu.FontListPDUData.Serialize()
+		if pdu.FontListPDUData != nil {
+			data = pdu.FontListPDUData.Serialize()
+		}
 	}
 
 	pdu.ShareDataHeader.ShareControlHeader.TotalLength = uint16(18 + len(data)) // #nosec G115

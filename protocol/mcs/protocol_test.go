@@ -83,3 +83,80 @@ func TestProtocol_Receive(t *testing.T) {
 		})
 	}
 }
+
+type mockX224SeqConn struct {
+	sent     [][]byte
+	recvSeq  [][]byte
+	recvIdx  int
+	bytesPkt []byte
+}
+
+func (m *mockX224SeqConn) Send(pduData []byte) error {
+	m.sent = append(m.sent, append([]byte(nil), pduData...))
+	return nil
+}
+
+func (m *mockX224SeqConn) Receive() (io.Reader, error) {
+	if m.recvIdx >= len(m.recvSeq) {
+		return nil, io.EOF
+	}
+	b := m.recvSeq[m.recvIdx]
+	m.recvIdx++
+	return bytes.NewReader(b), nil
+}
+
+func (m *mockX224SeqConn) ReceiveBytes() ([]byte, error) {
+	return m.bytesPkt, nil
+}
+
+func TestAttachUserOptionalInitiator(t *testing.T) {
+	// Non-success result omitting optional Initiator should report unsuccessful attach, not io.EOF.
+	mock := &mockX224SeqConn{
+		recvSeq: [][]byte{{byte(attachUserConfirm << 2), RTUserRejected}},
+	}
+	_, err := newWithConn(mock).AttachUser()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unsuccessful MCS attach user")
+}
+
+func TestJoinChannelsRejectsDuplicateAndUnexpected(t *testing.T) {
+	// Duplicate confirm for channel 1003 when requesting 1003 and 1004.
+	dupConfirm := []byte{byte(channelJoinConfirm << 2), RTSuccessful, 0x00, 0x01, 0x03, 0xeb, 0x03, 0xeb}
+	mock := &mockX224SeqConn{recvSeq: [][]byte{dupConfirm, dupConfirm}}
+	err := newWithConn(mock).JoinChannels(1002, map[string]uint16{"a": 1003, "b": 1004})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "duplicate")
+
+	// Unexpected channel confirm id 1009.
+	badConfirm := []byte{byte(channelJoinConfirm << 2), RTSuccessful, 0x00, 0x01, 0x03, 0xf1, 0x03, 0xf1}
+	mock = &mockX224SeqConn{recvSeq: [][]byte{badConfirm}}
+	err = newWithConn(mock).JoinChannels(1002, map[string]uint16{"a": 1003})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unexpected")
+}
+
+func TestSendValidationAndReceiveBytesPERLength(t *testing.T) {
+	mock := &mockX224SeqConn{}
+	p := newWithConn(mock)
+	require.Error(t, p.Send(1000, 1003, []byte{1}))
+	require.Error(t, p.SendSVCChunk(1000, 1003, 1, 3, [10]byte{}, 0, []byte{1}))
+	require.Error(t, p.SendSVCChunk(1001, 1003, 1, 3, [10]byte{}, -1, []byte{1}))
+	require.Error(t, p.SendSVCChunk(1001, 1003, 1, 3, [10]byte{}, 11, []byte{1}))
+
+	// Fragmented PER length 0xC0 must be rejected.
+	mock.bytesPkt = []byte{byte(SendDataIndication << 2), 0x00, 0x01, 0x03, 0xeb, 0x70, 0xC0, 0x00}
+	_, _, err := p.ReceiveBytes()
+	require.Error(t, err)
+
+	// Declared length exceeding packet must be rejected.
+	mock.bytesPkt = []byte{byte(SendDataIndication << 2), 0x00, 0x01, 0x03, 0xeb, 0x70, 0x05, 0xaa, 0xbb}
+	_, _, err = p.ReceiveBytes()
+	require.Error(t, err)
+
+	// Valid short length slices exact payload bytes.
+	mock.bytesPkt = []byte{byte(SendDataIndication << 2), 0x00, 0x01, 0x03, 0xeb, 0x70, 0x02, 0xaa, 0xbb, 0xff}
+	ch, data, err := p.ReceiveBytes()
+	require.NoError(t, err)
+	require.Equal(t, uint16(1003), ch)
+	require.Equal(t, []byte{0xaa, 0xbb}, data)
+}

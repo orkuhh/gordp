@@ -3,6 +3,7 @@ package pdu
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"strings"
 
 	"github.com/orkuhh/gordp/codec"
@@ -111,43 +112,31 @@ type ClientInfoPacket struct {
 	ExtraInfo      ExtendedInfoPacket
 }
 
+func encodeInfoString(s string, trim bool) ([]byte, uint16) {
+	if len(s) == 0 {
+		return []byte{0x00, 0x00}, 0
+	}
+	if trim {
+		s = strings.Trim(s, " ")
+	}
+	enc := codec.Encode(s + "\x00")
+	if len(enc) < 2 {
+		return []byte{0x00, 0x00}, 0
+	}
+	cb := len(enc) - 2
+	if cb > math.MaxUint16 {
+		cb = math.MaxUint16 &^ 1
+		enc = append(enc[:cb], 0x00, 0x00)
+	}
+	return enc, uint16(cb) // #nosec G115 -- bounded above
+}
+
 func (p *ClientInfoPacket) Serialize() []byte {
-	cbDomain := uint16(0)
-	cbUserName := uint16(0)
-	cbPassword := uint16(0)
-	cbAlternateShell := uint16(0)
-	cbWorkingDir := uint16(0)
-
-	domain := []byte{0x00, 0x00}
-	username := []byte{0x00, 0x00}
-	password := []byte{0x00, 0x00}
-	alternateShell := []byte{0x00, 0x00}
-	workingDir := []byte{0x00, 0x00}
-
-	if len(p.Domain) > 0 {
-		domain = codec.Encode(strings.Trim(p.Domain, " ") + "\x00")
-		cbDomain = uint16(len(domain) - 2) // #nosec G115
-	}
-
-	if len(p.Username) > 0 {
-		username = codec.Encode(strings.Trim(p.Username, " ") + "\x00")
-		cbUserName = uint16(len(username) - 2) // #nosec G115
-	}
-
-	if len(p.Password) > 0 {
-		password = codec.Encode(strings.Trim(p.Password, " ") + "\x00")
-		cbPassword = uint16(len(password) - 2) // #nosec G115
-	}
-
-	if len(p.AlternateShell) > 0 {
-		alternateShell = codec.Encode(strings.Trim(p.AlternateShell, " ") + "\x00")
-		cbAlternateShell = uint16(len(alternateShell) - 2) // #nosec G115
-	}
-
-	if len(p.WorkingDir) > 0 {
-		workingDir = codec.Encode(strings.Trim(p.WorkingDir, " ") + "\x00")
-		cbWorkingDir = uint16(len(workingDir) - 2) // #nosec G115
-	}
+	domain, cbDomain := encodeInfoString(p.Domain, true)
+	username, cbUserName := encodeInfoString(p.Username, true)
+	password, cbPassword := encodeInfoString(p.Password, false)
+	alternateShell, cbAlternateShell := encodeInfoString(p.AlternateShell, true)
+	workingDir, cbWorkingDir := encodeInfoString(p.WorkingDir, true)
 
 	buf := new(bytes.Buffer)
 

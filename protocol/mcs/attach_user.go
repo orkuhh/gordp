@@ -1,6 +1,7 @@
 package mcs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -29,6 +30,9 @@ func (pdu *ServerAttachUserConfirm) Deserialize(wire io.Reader) error {
 
 	pdu.Initiator, err = encoding.PerReadInteger16(1001, wire)
 	if err != nil {
+		if pdu.Result != RTSuccessful && errors.Is(err, io.EOF) {
+			return nil
+		}
 		return err
 	}
 
@@ -52,7 +56,11 @@ func (p *Protocol) AttachUser() (uint16, error) {
 
 	var resp DomainPDU
 	if err = resp.Deserialize(wire); err != nil {
-		return 0, fmt.Errorf("server MCS attach user confirm reponse: %w", err)
+		return 0, fmt.Errorf("server MCS attach user confirm response: %w", err)
+	}
+
+	if resp.ServerAttachUserConfirm == nil {
+		return 0, errors.New("server MCS attach user confirm missing payload")
 	}
 
 	if resp.ServerAttachUserConfirm.Result != RTSuccessful {

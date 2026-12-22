@@ -25,7 +25,7 @@ func (d *refDecompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	case Type64K:
 		d.setType(true)
 	default:
-		if flags&Compressed == 0 {
+		if flags&(Compressed|Flushed) == 0 {
 			return data, nil
 		}
 		return nil, ErrType
@@ -42,6 +42,7 @@ func (d *refDecompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	}
 
 	start := d.pos
+	pos := start
 	h := d.history
 	r := refBitReader{data: data}
 	// Padding to the byte is under 8 bits; anything shorter than a
@@ -60,36 +61,37 @@ func (d *refDecompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 			lit = -1
 		}
 		if lit >= 0 {
-			if d.pos >= len(h) {
+			if pos >= len(h) {
 				return nil, ErrCorrupt
 			}
-			h[d.pos] = byte(lit)
-			d.pos++
+			h[pos] = byte(lit)
+			pos++
 			continue
 		}
 
 		offset, ok := d.offset(&r)
-		if !ok {
+		if !ok || offset == 0 {
 			return nil, ErrCorrupt
 		}
 		length, ok := refMatchLength(&r, d.big)
 		if !ok {
 			return nil, ErrCorrupt
 		}
-		if d.pos+length > len(h) {
+		if pos+length > len(h) {
 			return nil, ErrCorrupt
 		}
 		// The history is a ring: once the server has gone back to its
 		// front, a match may start behind it, at the end. Byte by byte: a
 		// match may overlap what it writes.
 		mask := len(h) - 1
-		src := d.pos - offset
+		src := pos - offset
 		for i := 0; i < length; i++ {
-			h[d.pos] = h[(src+i)&mask]
-			d.pos++
+			h[pos] = h[(src+i)&mask]
+			pos++
 		}
 	}
-	return h[start:d.pos], nil
+	d.pos = pos
+	return h[start:pos], nil
 }
 
 func (d *refDecompressor) setType(big bool) {

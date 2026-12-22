@@ -3,6 +3,8 @@ package rdp
 import (
 	"bufio"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -10,6 +12,19 @@ import (
 
 	"github.com/orkuhh/gordp/logging"
 )
+
+func isTLSCertError(err error) bool {
+	var (
+		certVerifyErr *tls.CertificateVerificationError
+		unknownAuth   x509.UnknownAuthorityError
+		certInvalid   x509.CertificateInvalidError
+		hostnameErr   x509.HostnameError
+	)
+	return errors.As(err, &certVerifyErr) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostnameErr)
+}
 
 const tlsCiphertextReadBufSize = 64 * 1024
 
@@ -67,25 +82,23 @@ func (c *Client) StartTLS() error {
 		ServerName:         serverName,
 	}
 
-	c.connMu.RLock()
-	rawConn := c.conn
-	closed := c.closed
-	c.connMu.RUnlock()
+	rawConn, closed := c.currentConn()
 	if closed || rawConn == nil {
 		return net.ErrClosed
 	}
 
 	// When skipping validation or using custom verification, ensure we still set an SNI value
 	if (tlsConfig.InsecureSkipVerify || customVerify) && tlsConfig.ServerName == "" {
-		// Try to extract hostname from the connection address
-		if remote := rawConn.RemoteAddr(); remote != nil {
-			remoteAddr := remote.String()
-			host, _, err := net.SplitHostPort(remoteAddr)
-			if err == nil && host != "" {
-				tlsConfig.ServerName = host
+		if host := strings.TrimSpace(c.dialHost); host != "" {
+			tlsConfig.ServerName = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+		}
+		if tlsConfig.ServerName == "" {
+			if remote := rawConn.RemoteAddr(); remote != nil {
+				if host, _, err := net.SplitHostPort(remote.String()); err == nil && host != "" {
+					tlsConfig.ServerName = host
+				}
 			}
 		}
-		// If still no ServerName, use a generic one to satisfy TLS requirements
 		if tlsConfig.ServerName == "" {
 			tlsConfig.ServerName = "rdp-server"
 		}
@@ -96,11 +109,9 @@ func (c *Client) StartTLS() error {
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.CipherSuites = nil
 	} else {
-		// Enforce secure cipher suites when standard CA verification is enabled
+		// Enforce secure TLS 1.2 cipher suites when standard CA verification is enabled
+		// (TLS 1.3 cipher suites are managed by crypto/tls and not configurable here).
 		tlsConfig.CipherSuites = []uint16{
-			tls.TLS_AES_128_GCM_SHA256,
-			tls.TLS_AES_256_GCM_SHA384,
-			tls.TLS_CHACHA20_POLY1305_SHA256,
 			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
@@ -117,37 +128,38 @@ func (c *Client) StartTLS() error {
 
 	// Set handshake timeout to prevent hanging on any net.Conn (including tunneled connections).
 	_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer func() { _ = rawConn.SetDeadline(time.Time{}) }()
 
 	if err := tlsConn.Handshake(); err != nil {
-		_ = rawConn.SetDeadline(time.Time{})
-		// Provide more specific error messages
 		if insecureSkipVerify {
 			return fmt.Errorf("TLS handshake failed even with validation skipped: %w", err)
 		}
 
-		// Suggest skipping validation for common certificate issues
-		if strings.Contains(err.Error(), "certificate") || strings.Contains(err.Error(), "x509") {
-			return fmt.Errorf("TLS certificate verification failed: %w. Consider using -tls-skip-verify for development environments", err)
+		if isTLSCertError(err) {
+			return fmt.Errorf("TLS certificate verification failed: %w", err)
 		}
 
-		// Handle the specific case where ServerName is missing
 		if strings.Contains(err.Error(), "either ServerName or InsecureSkipVerify") {
-			return fmt.Errorf("TLS configuration error: %w. When using IP addresses, either specify -tls-server-name or use -tls-skip-verify", err)
+			return fmt.Errorf("TLS configuration error: %w", err)
 		}
 
 		return fmt.Errorf("TLS handshake failed: %w", err)
 	}
 
-	// Clear any deadlines set for the handshake
-	_ = rawConn.SetDeadline(time.Time{})
-
 	// Log TLS connection details
 	state := tlsConn.ConnectionState()
-	logging.Info("TLS: version=%s cipher=%s serverName=%s verified=%v",
+	verifyMode := "ca"
+	switch {
+	case customVerify:
+		verifyMode = "custom"
+	case insecureSkipVerify:
+		verifyMode = "skipped"
+	}
+	logging.Info("TLS: version=%s cipher=%s serverName=%s verify=%s",
 		tlsVersionString(state.Version),
 		tls.CipherSuiteName(state.CipherSuite),
 		state.ServerName,
-		!insecureSkipVerify)
+		verifyMode)
 
 	c.connMu.Lock()
 	if c.closed {
@@ -163,50 +175,17 @@ func (c *Client) StartTLS() error {
 }
 
 func (c *Client) getServerName() string {
-	c.connMu.RLock()
-	conn := c.conn
-	c.connMu.RUnlock()
-	if conn == nil {
-		return ""
-	}
-
-	remote := conn.RemoteAddr()
-	if remote == nil {
-		return ""
-	}
-	remoteAddr := remote.String()
-	if remoteAddr == "" {
-		return ""
-	}
-
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		// Fallback to extracting from hostname if available
-		parts := strings.Split(remoteAddr, ":")
-		if len(parts) > 0 {
-			host = parts[0]
-		} else {
-			return ""
-		}
-	}
-
-	// Clean up the hostname
-	host = strings.TrimSpace(host)
+	host := strings.TrimSpace(c.dialHost)
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
 	if host == "" {
 		return ""
 	}
-
-	// For IP addresses, we might not want to verify the hostname anyway
-	// Return empty to let Go use the IP directly
 	if net.ParseIP(host) != nil {
 		return ""
 	}
-
-	// Validate hostname format
 	if len(host) > 253 { // Maximum hostname length
 		return ""
 	}
-
 	return host
 }
 

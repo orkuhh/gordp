@@ -175,7 +175,7 @@ func decodePlanarInto(out []byte, stride int, src []byte, width, height int, vFl
 			*slabPtr = (*slabPtr)[:totalBytes]
 		}
 		slab := *slabPtr
-		defer planarSlabPool.Put(slabPtr)
+		defer putPooledBuf(&planarSlabPool, slabPtr)
 		pos := 0
 		slabOff := 0
 		for i := range planes {
@@ -460,15 +460,6 @@ func clampByte(v int) byte {
 		return 255
 	}
 	return byte(v)
-}
-
-// planarControl splits an RLE control byte into its run length and raw byte
-// count, applying the extended run lengths: a run length of 1 or 2 means a
-// run of cRawBytes+16 or cRawBytes+32 with no raw bytes ([MS-RDPEGDI]
-// 2.2.2.5.1.1).
-func planarControl(b byte) (run, raw int) {
-	c := planarCtrlLUT[b]
-	return int(c.run), int(c.raw)
 }
 
 // planarSkipPlaneRLE returns the number of bytes one RLE plane of w×h

@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,7 +153,7 @@ func TestStartTLSForNLAPinsTLS12(t *testing.T) {
 type framingConn struct {
 	net.Conn
 	writeMu sync.Mutex
-	closed  bool
+	closed  atomic.Bool
 	frames  [][]byte
 }
 
@@ -162,7 +163,7 @@ func (f *framingConn) Write(p []byte) (int, error) {
 		return 0, errors.New("concurrent Write without lock")
 	}
 	defer f.writeMu.Unlock()
-	if f.closed {
+	if f.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	// Validate TPKT or fast-path input frame boundary is intact.
@@ -176,7 +177,7 @@ func (f *framingConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (f *framingConn) Close() error {
-	f.closed = true
+	f.closed.Store(true)
 	return nil
 }
 func (f *framingConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }

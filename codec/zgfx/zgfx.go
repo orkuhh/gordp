@@ -126,6 +126,13 @@ func NewDecompressor() *Decompressor {
 	return &Decompressor{history: make([]byte, historySize)}
 }
 
+func (z *Decompressor) ensureHistory() {
+	if len(z.history) < historySize {
+		z.history = make([]byte, historySize)
+		z.pos = 0
+	}
+}
+
 // Decompress returns the data of an RDP_SEGMENTED_DATA.
 func (z *Decompressor) Decompress(data []byte) ([]byte, error) {
 	return z.DecompressAppend(nil, data)
@@ -135,6 +142,10 @@ func (z *Decompressor) Decompress(data []byte) ([]byte, error) {
 // dst and returns the extended slice. Callers can pass dst[:0] to reuse backing
 // storage across calls with zero steady-state allocations.
 func (z *Decompressor) DecompressAppend(dst, data []byte) ([]byte, error) {
+	if z == nil {
+		return nil, errors.New("zgfx: nil decompressor")
+	}
+	z.ensureHistory()
 	if len(data) < 1 {
 		return nil, ErrCorrupt
 	}
@@ -153,7 +164,8 @@ func (z *Decompressor) DecompressAppend(dst, data []byte) ([]byte, error) {
 		}
 		// Bound initial pre-allocation against tiny adversarial packets claiming huge size,
 		// while avoiding slice regrowth on real compressed frames (up to 64:1 ratio).
-		initCap := min(int(size), max(len(data)*64, 4096))
+		// Clamp before multiplying so len(data)*64 cannot overflow 32-bit int.
+		initCap := int(min(size, max(uint64(min(len(data), maxMultipartOutput/64))*64, 4096)))
 		if cap(dst)-len(dst) < initCap {
 			grown := make([]byte, len(dst), len(dst)+initCap)
 			copy(grown, dst)
@@ -235,6 +247,11 @@ func (z *Decompressor) segment(out, seg []byte, exactAlloc bool) ([]byte, error)
 	pad := int(body[len(body)-1])
 	body = body[:len(body)-1]
 	if pad > 7 || (len(body) == 0 && pad > 0) {
+		return nil, ErrCorrupt
+	}
+	// Guard len(body)*8 and bi*8 against signed int overflow on 32-bit targets.
+	const maxBodyBytes = int(^uint(0)>>1) / 8
+	if len(body) > maxBodyBytes {
 		return nil, ErrCorrupt
 	}
 

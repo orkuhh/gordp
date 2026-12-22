@@ -20,11 +20,14 @@ type ConnectionRequest struct {
 func (pdu *ConnectionRequest) Serialize() []byte {
 	const x224FixedPartLen = 6 // without length indicator (LI)
 
-	pdu.li = uint8(x224FixedPartLen + len(pdu.UserData)) // #nosec G115
+	li := x224FixedPartLen + len(pdu.UserData)
+	if li > 0xfe {
+		return nil
+	}
 
 	buf := new(bytes.Buffer)
 
-	_ = binary.Write(buf, binary.BigEndian, pdu.li)
+	_ = binary.Write(buf, binary.BigEndian, uint8(li)) // #nosec G115 -- bounded above
 	_ = binary.Write(buf, binary.BigEndian, pdu.CRCDT)
 	_ = binary.Write(buf, binary.BigEndian, pdu.DSTREF)
 	_ = binary.Write(buf, binary.BigEndian, pdu.SRCREF)
@@ -44,18 +47,14 @@ type ConnectionConfirm struct {
 }
 
 func (pdu *ConnectionConfirm) Deserialize(wire io.Reader) error {
-	const (
-		fixedPartLen    uint8 = 0x06
-		variablePartLen uint8 = 0x08
-		packetLen             = fixedPartLen + variablePartLen
-	)
+	const fixedPartLen uint8 = 0x06
 
 	err := binary.Read(wire, binary.BigEndian, &pdu.LI)
 	if err != nil {
 		return err
 	}
 
-	if pdu.LI != packetLen {
+	if pdu.LI < fixedPartLen || pdu.LI == 0xff {
 		return ErrSmallConnectionConfirmLength
 	}
 
@@ -92,6 +91,10 @@ func (p *Protocol) Connect(userData []byte) (io.Reader, error) {
 		err  error
 	)
 
+	if 6+len(userData) > 0xfe {
+		return nil, fmt.Errorf("x224: connection request user data too large (%d bytes)", len(userData))
+	}
+
 	req := ConnectionRequest{
 		CRCDT:        0xE0, // TPDU_CONNECTION_REQUEST
 		DSTREF:       0,
@@ -107,7 +110,7 @@ func (p *Protocol) Connect(userData []byte) (io.Reader, error) {
 
 	wire, err = p.tpktConn.Receive()
 	if err != nil {
-		return nil, fmt.Errorf("recieve connection response: %w", err)
+		return nil, fmt.Errorf("receive connection response: %w", err)
 	}
 
 	var resp ConnectionConfirm

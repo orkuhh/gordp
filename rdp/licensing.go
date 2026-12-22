@@ -2,6 +2,7 @@ package rdp
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/md5"  // #nosec G501 -- MS-RDPELE derives its keys with MD5
 	"crypto/rand" //
 	"crypto/rc4"  // #nosec G503 -- MS-RDPELE encrypts with RC4
@@ -12,11 +13,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"time"
 
 	"github.com/orkuhh/gordp/logging"
+	"github.com/orkuhh/gordp/protocol/mcs"
 )
 
 // Licensing (MS-RDPELE). After the Client Info PDU the server either
@@ -78,16 +81,16 @@ type licensingState struct {
 }
 
 func (c *Client) licensing() error {
-	if c.conn != nil {
-		_ = c.conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
+	if conn, closed := c.currentConn(); !closed && conn != nil {
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	}
 	var st licensingState
 	for i := 0; i < maxLicensingPDUs; i++ {
 		_, wire, err := c.mcsLayer.Receive()
 		if err != nil {
-			if err.Error() == "disconnect ultimatum" {
-				return fmt.Errorf("the server disconnected during licensing; the credentials may be wrong, the account locked, or the server out of sessions")
+			if errors.Is(err, mcs.ErrDisconnectUltimatum) {
+				return errors.New("the server disconnected during licensing; the credentials may be wrong, the account locked, or the server out of sessions")
 			}
 			return fmt.Errorf("licensing receive: %w", err)
 		}
@@ -142,7 +145,7 @@ func parseLicensingPDU(raw []byte) (byte, []byte, error) {
 	pre := raw[4:]
 	size := int(binary.LittleEndian.Uint16(pre[2:]))
 	if size < 4 || size > len(pre) {
-		size = len(pre)
+		return 0, nil, fmt.Errorf("licensing: invalid preamble size %d (available %d)", size, len(pre))
 	}
 	return pre[0], pre[4:size], nil
 }
@@ -159,13 +162,20 @@ func licensingErrorAlert(body []byte) error {
 }
 
 func (c *Client) sendLicensingPDU(msgType byte, msg []byte) error {
+	if 4+len(msg) > math.MaxUint16 {
+		return fmt.Errorf("licensing: outgoing PDU too large (%d bytes)", len(msg))
+	}
 	out := make([]byte, 0, 8+len(msg))
 	out = binary.LittleEndian.AppendUint16(out, secLicensePkt)
 	out = binary.LittleEndian.AppendUint16(out, 0)
 	out = append(out, msgType, preambleVersion3)
-	out = binary.LittleEndian.AppendUint16(out, uint16(4+len(msg))) // #nosec G115 -- licensing messages are small
+	out = binary.LittleEndian.AppendUint16(out, uint16(4+len(msg))) // #nosec G115 -- checked above
 	out = append(out, msg...)
-	return c.mcsLayer.Send(c.userID, c.channelIDMap["global"], out)
+	c.mu.RLock()
+	userID := c.userID
+	globalCh := c.channelIDMap["global"]
+	c.mu.RUnlock()
+	return c.mcsLayer.Send(userID, globalCh, out)
 }
 
 func clientMachineName() string {
@@ -221,9 +231,15 @@ func (st *licensingState) newLicenseRequest(body []byte, user, machine string) (
 	out = binary.LittleEndian.AppendUint32(out, keyExchangeAlgRSA)
 	out = binary.LittleEndian.AppendUint32(out, platformID)
 	out = append(out, st.clientRandom[:]...)
-	out = appendBlob(out, bbRandomBlob, encrypted)
-	out = appendBlob(out, bbClientUserNameBlob, append([]byte(user), 0))
-	out = appendBlob(out, bbClientMachineNameBlob, append([]byte(machine), 0))
+	if out, err = appendBlob(out, bbRandomBlob, encrypted); err != nil {
+		return nil, err
+	}
+	if out, err = appendBlob(out, bbClientUserNameBlob, append([]byte(user), 0)); err != nil {
+		return nil, err
+	}
+	if out, err = appendBlob(out, bbClientMachineNameBlob, append([]byte(machine), 0)); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -245,9 +261,15 @@ func (st *licensingState) platformChallengeResponse(body []byte) ([]byte, error)
 	if _, err := io.ReadFull(r, mac); err != nil {
 		return nil, errors.New("short platform challenge")
 	}
-	challenge := rc4Crypt(st.encryptionKey, encChallenge)
-	if !bytes.Equal(licensingMAC(st.macSaltKey, challenge), mac) {
+	challenge, err := rc4Crypt(st.encryptionKey, encChallenge)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt platform challenge: %w", err)
+	}
+	if !hmac.Equal(licensingMAC(st.macSaltKey, challenge), mac) {
 		return nil, errors.New("the platform challenge's MAC does not match; the server's keys differ from the client's")
+	}
+	if len(challenge) > math.MaxUint16 {
+		return nil, errors.New("platform challenge too large")
 	}
 
 	// PLATFORM_CHALLENGE_RESPONSE_DATA: version 1.0, a Win32 client,
@@ -256,13 +278,26 @@ func (st *licensingState) platformChallengeResponse(body []byte) ([]byte, error)
 	data = binary.LittleEndian.AppendUint16(data, 0x0100)
 	data = binary.LittleEndian.AppendUint16(data, 0x0100)
 	data = binary.LittleEndian.AppendUint16(data, 0x0003)
-	data = binary.LittleEndian.AppendUint16(data, uint16(len(challenge))) // #nosec G115
+	data = binary.LittleEndian.AppendUint16(data, uint16(len(challenge))) // #nosec G115 -- checked above
 	data = append(data, challenge...)
 	hwid := clientHardwareID()
 
+	encData, err := rc4Crypt(st.encryptionKey, data)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt platform challenge response: %w", err)
+	}
+	encHWID, err := rc4Crypt(st.encryptionKey, hwid)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt hardware ID: %w", err)
+	}
+
 	var out []byte
-	out = appendBlob(out, bbEncryptedDataBlob, rc4Crypt(st.encryptionKey, data))
-	out = appendBlob(out, bbEncryptedDataBlob, rc4Crypt(st.encryptionKey, hwid))
+	if out, err = appendBlob(out, bbEncryptedDataBlob, encData); err != nil {
+		return nil, err
+	}
+	if out, err = appendBlob(out, bbEncryptedDataBlob, encHWID); err != nil {
+		return nil, err
+	}
 	out = append(out, licensingMAC(st.macSaltKey, append(append([]byte(nil), data...), hwid...))...)
 	return out, nil
 }
@@ -327,14 +362,14 @@ func licensingMAC(key, data []byte) []byte {
 	return m.Sum(nil)
 }
 
-func rc4Crypt(key, data []byte) []byte {
+func rc4Crypt(key, data []byte) ([]byte, error) {
 	c, err := rc4.NewCipher(key) // #nosec G401
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]byte, len(data))
 	c.XORKeyStream(out, data)
-	return out
+	return out, nil
 }
 
 // parseServerCertificate returns the RSA key of a server certificate
@@ -346,7 +381,9 @@ func parseServerCertificate(cert []byte) (*rsa.PublicKey, error) {
 	}
 	r := bytes.NewReader(cert)
 	var version uint32
-	_ = binary.Read(r, binary.LittleEndian, &version)
+	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
+		return nil, err
+	}
 	switch version & 0x7FFFFFFF {
 	case certChainVersion1:
 		// dwSigAlgId, dwKeyAlgId, then the public key blob.
@@ -354,7 +391,9 @@ func parseServerCertificate(cert []byte) (*rsa.PublicKey, error) {
 			return nil, err
 		}
 		var blobType, blobLen uint16
-		_ = binary.Read(r, binary.LittleEndian, &blobType)
+		if err := binary.Read(r, binary.LittleEndian, &blobType); err != nil {
+			return nil, err
+		}
 		if err := binary.Read(r, binary.LittleEndian, &blobLen); err != nil {
 			return nil, err
 		}
@@ -377,11 +416,13 @@ func parseServerCertificate(cert []byte) (*rsa.PublicKey, error) {
 			if err := binary.Read(r, binary.LittleEndian, &size); err != nil {
 				return nil, err
 			}
-			if size > uint32(r.Len()) {
+			if uint64(size) > uint64(r.Len()) {
 				return nil, errors.New("short certificate chain")
 			}
 			leaf = make([]byte, size)
-			_, _ = io.ReadFull(r, leaf)
+			if _, err := io.ReadFull(r, leaf); err != nil {
+				return nil, errors.New("short certificate chain")
+			}
 		}
 		x, err := x509.ParseCertificate(leaf)
 		if err != nil {
@@ -406,11 +447,21 @@ func parseRSAPublicKeyBlob(b []byte) (*rsa.PublicKey, error) {
 	keyLen := binary.LittleEndian.Uint32(b[4:])
 	bitLen := binary.LittleEndian.Uint32(b[8:])
 	exp := binary.LittleEndian.Uint32(b[16:])
-	modLen := int(bitLen / 8)
-	if modLen == 0 || int(keyLen) < modLen || len(b) < 20+modLen {
+	if bitLen == 0 || bitLen%8 != 0 {
 		return nil, errors.New("bad RSA public key length")
 	}
-	return &rsa.PublicKey{N: new(big.Int).SetBytes(reverse(b[20 : 20+modLen])), E: int(exp)}, nil
+	modLen := uint64(bitLen / 8)
+	if uint64(keyLen) < modLen || uint64(len(b)-20) < modLen {
+		return nil, errors.New("bad RSA public key length")
+	}
+	if exp < 3 || exp%2 == 0 || uint64(exp) > math.MaxInt {
+		return nil, errors.New("bad RSA public exponent")
+	}
+	n := new(big.Int).SetBytes(reverse(b[20 : 20+int(modLen)]))
+	if n.Sign() <= 0 || n.BitLen() < 512 {
+		return nil, errors.New("bad RSA modulus")
+	}
+	return &rsa.PublicKey{N: n, E: int(exp)}, nil
 }
 
 // rsaEncryptLE encrypts data, little-endian, with raw RSA, as RDP encrypts
@@ -448,10 +499,13 @@ func readBlob(r *bytes.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func appendBlob(out []byte, typ uint16, data []byte) []byte {
+func appendBlob(out []byte, typ uint16, data []byte) ([]byte, error) {
+	if len(data) > math.MaxUint16 {
+		return nil, fmt.Errorf("licensing: blob type 0x%04X too large (%d bytes)", typ, len(data))
+	}
 	out = binary.LittleEndian.AppendUint16(out, typ)
-	out = binary.LittleEndian.AppendUint16(out, uint16(len(data))) // #nosec G115
-	return append(out, data...)
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(data))) // #nosec G115 -- checked above
+	return append(out, data...), nil
 }
 
 func skip(r *bytes.Reader, n int64) error {

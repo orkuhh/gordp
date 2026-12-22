@@ -10,8 +10,10 @@ import (
 
 func PerReadChoice(r io.Reader) (uint8, error) {
 	var choice uint8
-
-	return choice, binary.Read(r, binary.BigEndian, &choice)
+	if err := binary.Read(r, binary.BigEndian, &choice); err != nil {
+		return 0, err
+	}
+	return choice, nil
 }
 
 func PerReadLength(r io.Reader) (int, error) {
@@ -25,11 +27,14 @@ func PerReadLength(r io.Reader) (int, error) {
 		return 0, err
 	}
 
-	if octet&0x80 != 0x80 {
+	if octet&0x80 == 0 {
 		return int(octet), nil
 	}
+	if octet&0xC0 == 0xC0 {
+		return 0, errors.New("encoding: per fragmented length not supported")
+	}
 
-	octet &^= 0x80
+	octet &^= 0xC0
 	size = int(octet) << 8
 
 	if err = binary.Read(r, binary.BigEndian, &octet); err != nil {
@@ -98,34 +103,48 @@ func PerReadInteger(r io.Reader) (int, error) {
 	switch size {
 	case 1:
 		var num uint8
-
-		return int(num), binary.Read(r, binary.BigEndian, &num)
+		if err = binary.Read(r, binary.BigEndian, &num); err != nil {
+			return 0, err
+		}
+		return int(num), nil
 	case 2:
 		var num uint16
-
-		return int(num), binary.Read(r, binary.BigEndian, &num)
+		if err = binary.Read(r, binary.BigEndian, &num); err != nil {
+			return 0, err
+		}
+		return int(num), nil
 	case 4:
 		var num uint32
-
-		return int(num), binary.Read(r, binary.BigEndian, &num)
+		if err = binary.Read(r, binary.BigEndian, &num); err != nil {
+			return 0, err
+		}
+		return int(num), nil
 	default:
-		return 0, errors.New("bad integer length")
+		return 0, errors.New("encoding: bad integer length")
 	}
 }
 
 func PerReadEnumerates(r io.Reader) (uint8, error) {
 	var num uint8
-
-	return num, binary.Read(r, binary.BigEndian, &num)
+	if err := binary.Read(r, binary.BigEndian, &num); err != nil {
+		return 0, err
+	}
+	return num, nil
 }
 
 func PerReadNumberOfSet(r io.Reader) (uint8, error) {
 	var num uint8
-
-	return num, binary.Read(r, binary.BigEndian, &num)
+	if err := binary.Read(r, binary.BigEndian, &num); err != nil {
+		return 0, err
+	}
+	return num, nil
 }
 
 func PerReadOctetStream(octetStream []byte, minValue int, r io.Reader) (bool, error) {
+	if minValue < 0 {
+		return false, errors.New("encoding: negative min value")
+	}
+
 	length, err := PerReadLength(r)
 	if err != nil {
 		return false, err
@@ -187,26 +206,26 @@ func PerWriteSelection(selection uint8, w io.Writer) {
 }
 
 func PerWriteNumericString(nStr string, minValue int, w io.Writer) {
+	if minValue < 0 {
+		minValue = 0
+	}
 	length := len(nStr)
-	mLength := minValue
+	mLength := max(length-minValue, 0)
 
-	if length-minValue >= 0 {
-		mLength = length - minValue
+	result := make([]byte, 0, (length+1)/2)
+	digit := func(b byte) byte {
+		if b >= '0' && b <= '9' {
+			return b - '0'
+		}
+		return 0
 	}
 
-	result := make([]byte, 0, mLength)
-
 	for i := 0; i < length; i += 2 {
-		c1 := nStr[i]
-		c2 := byte(0x30)
-
+		c1 := digit(nStr[i])
+		var c2 byte
 		if i+1 < length {
-			c2 = nStr[i+1]
+			c2 = digit(nStr[i+1])
 		}
-
-		c1 = (c1 - 0x30) % 10
-		c2 = (c2 - 0x30) % 10
-
 		result = append(result, (c1<<4)|c2)
 	}
 
@@ -215,6 +234,9 @@ func PerWriteNumericString(nStr string, minValue int, w io.Writer) {
 }
 
 func PerWritePadding(length int, w io.Writer) {
+	if length <= 0 {
+		return
+	}
 	_, _ = w.Write(make([]byte, length))
 }
 
@@ -223,20 +245,14 @@ func PerWriteNumberOfSet(numberOfSet uint8, w io.Writer) {
 }
 
 func PerWriteOctetStream(oStr string, minValue int, w io.Writer) {
+	if minValue < 0 {
+		minValue = 0
+	}
 	length := len(oStr)
-	mLength := minValue
-
-	if length-minValue >= 0 {
-		mLength = length - minValue
-	}
-
-	result := make([]byte, 0, mLength)
-	for i := 0; i < length; i++ {
-		result = append(result, oStr[i])
-	}
+	mLength := max(length-minValue, 0)
 
 	PerWriteLength(uint16(mLength), w) // #nosec G115
-	_, _ = w.Write(result)
+	_, _ = io.WriteString(w, oStr)
 }
 
 func PerWriteInteger(value int, w io.Writer) {
@@ -262,35 +278,4 @@ func PerWriteInteger16(value, minimum uint16, w io.Writer) {
 	value -= minimum
 
 	_ = binary.Write(w, binary.BigEndian, value)
-}
-
-// BerWriteInteger16 writes a 16-bit integer in BER format
-func BerWriteInteger16(n uint16, w io.Writer) {
-	_, _ = w.Write([]byte{0x02}) // tag integer
-	BerWriteLength(2, w)
-	_ = binary.Write(w, binary.BigEndian, n)
-}
-
-// BerReadInteger16 reads a 16-bit integer in BER format
-func BerReadInteger16(r io.Reader) (uint16, error) {
-	universalTag, err := BerReadUniversalTag(TagInteger, false, r)
-	if err != nil {
-		return 0, err
-	}
-
-	if !universalTag {
-		return 0, errors.New("bad integer tag")
-	}
-
-	size, err := BerReadLength(r)
-	if err != nil {
-		return 0, err
-	}
-
-	if size != 2 {
-		return 0, errors.New("expected 2-byte integer")
-	}
-
-	var num uint16
-	return num, binary.Read(r, binary.BigEndian, &num)
 }

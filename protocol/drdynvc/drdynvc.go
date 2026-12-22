@@ -5,6 +5,7 @@ package drdynvc
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -14,7 +15,7 @@ const ChannelName = "drdynvc"
 
 // Command IDs (MS-RDPEDYC 2.2.1)
 const (
-	CmdCreate     uint8 = 0x01 // CYCNVC_CREATE_REQ / _RSP
+	CmdCreate     uint8 = 0x01 // DYNVC_CREATE_REQ / _RSP
 	CmdDataFirst  uint8 = 0x02 // DYNVC_DATA_FIRST
 	CmdData       uint8 = 0x03 // DYNVC_DATA
 	CmdClose      uint8 = 0x04 // DYNVC_CLOSE
@@ -79,13 +80,18 @@ func (c *CapsPDU) Serialize() []byte {
 func (c *CapsPDU) Deserialize(r io.Reader) error {
 	var headerByte, pad byte
 	if err := binary.Read(r, binary.LittleEndian, &headerByte); err != nil {
-		return fmt.Errorf("caps header: %w", err)
+		return fmt.Errorf("drdynvc: caps header: %w", err)
+	}
+	var header Header
+	header.Deserialize(headerByte)
+	if header.Cmd != CmdCapability {
+		return fmt.Errorf("drdynvc: unexpected caps command 0x%02x", header.Cmd)
 	}
 	if err := binary.Read(r, binary.LittleEndian, &pad); err != nil {
-		return fmt.Errorf("caps pad: %w", err)
+		return fmt.Errorf("drdynvc: caps pad: %w", err)
 	}
 	if err := binary.Read(r, binary.LittleEndian, &c.Version); err != nil {
-		return fmt.Errorf("caps version: %w", err)
+		return fmt.Errorf("drdynvc: caps version: %w", err)
 	}
 	return nil
 }
@@ -99,6 +105,18 @@ type CreateResponsePDU struct {
 // Serialize encodes CreateResponsePDU with a channel ID of cbChID's size,
 // as the request had it.
 func (c *CreateResponsePDU) Serialize(cbChID uint8) []byte {
+	switch cbChID {
+	case 0:
+		if c.ChannelID > 0xFF {
+			cbChID = 2
+		}
+	case 1:
+		if c.ChannelID > 0xFFFF {
+			cbChID = 2
+		}
+	default:
+		cbChID = 2
+	}
 	buf := new(bytes.Buffer)
 	header := Header{CbChID: cbChID, Cmd: CmdCreate}
 	buf.WriteByte(header.Serialize())
@@ -160,7 +178,7 @@ func (d *DataPDU) Serialize() []byte {
 // ParsePDU parses a DRDYNVC PDU and returns the command type and remaining data
 func ParsePDU(data []byte) (cmd uint8, cbChID uint8, remaining []byte, err error) {
 	if len(data) < 1 {
-		return 0, 0, nil, fmt.Errorf("DRDYNVC PDU too short")
+		return 0, 0, nil, errors.New("drdynvc: pdu too short")
 	}
 
 	var header Header
@@ -180,11 +198,11 @@ func ReadChannelID(data []byte, cbChID uint8) (channelID uint32, remaining []byt
 	case 2:
 		size = 4
 	default:
-		return 0, nil, fmt.Errorf("invalid channel ID size selector %d", cbChID)
+		return 0, nil, fmt.Errorf("drdynvc: invalid channel ID size selector %d", cbChID)
 	}
 
 	if len(data) < size {
-		return 0, nil, fmt.Errorf("not enough data for channel ID")
+		return 0, nil, errors.New("drdynvc: not enough data for channel ID")
 	}
 
 	switch cbChID {

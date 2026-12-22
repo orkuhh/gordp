@@ -90,10 +90,15 @@ func (pdu *UpdatePDU) Deserialize(wire io.Reader) error {
 	return pdu.deserializeWithHdr(wire, &hdr)
 }
 
+// Receive reads one Fast-Path Update PDU. The returned UpdatePDU and its Data
+// slice alias internal storage and remain valid only until the next Receive call.
 func (i *Protocol) Receive() (*UpdatePDU, error) {
 	i.rxPDU = UpdatePDU{Data: i.updatePDUData}
 	if err := i.rxPDU.deserializeWithHdr(i.conn, &i.rxHdr); err != nil {
 		return nil, err
+	}
+	if cap(i.rxPDU.Data) > cap(i.updatePDUData) {
+		i.updatePDUData = i.rxPDU.Data[:cap(i.rxPDU.Data)]
 	}
 	return &i.rxPDU, nil
 }

@@ -1,6 +1,7 @@
 package rdp
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -54,16 +55,18 @@ func (c *Client) Connect() error {
 
 	phaseStart = time.Now()
 	if err = c.connectionFinalization(); err != nil {
-		return fmt.Errorf("connection finalizatioin: %w", err)
+		return fmt.Errorf("connection finalization: %w", err)
 	}
 	timings["finalization"] = time.Since(phaseStart)
 
 	// Initialize display control if enabled
-	if c.displayControl != nil {
-		if channelID, ok := c.channelIDMap["drdynvc"]; ok {
-			// The server opens the display control channel.
-			c.displayControl.Initialize(channelID)
-		}
+	c.mu.RLock()
+	dc := c.displayControl
+	channelID, hasDRDYNVC := c.channelIDMap["drdynvc"]
+	c.mu.RUnlock()
+	if dc != nil && hasDRDYNVC {
+		// The server opens the display control channel.
+		dc.Initialize(channelID)
 	}
 
 	// Request a full screen refresh from the server
@@ -95,9 +98,10 @@ func ValidateSelectedProtocol(requested, selected pdu.NegotiationProtocol) error
 		return fmt.Errorf("protocol downgrade rejected: server attempted downgrade to unencrypted standard RDP")
 	}
 	switch selected {
-	case pdu.NegotiationProtocolSSL, pdu.NegotiationProtocolHybrid, pdu.NegotiationProtocolHybridEx,
-		pdu.NegotiationProtocolHybrid | pdu.NegotiationProtocolHybridEx:
+	case pdu.NegotiationProtocolSSL, pdu.NegotiationProtocolHybrid:
 		return nil
+	case pdu.NegotiationProtocolHybridEx, pdu.NegotiationProtocolHybrid | pdu.NegotiationProtocolHybridEx:
+		return fmt.Errorf("unsupported security protocol 0x%x: HYBRID_EX (Early User Authorization Result PDU) is not implemented", uint32(selected))
 	default:
 		return fmt.Errorf("protocol downgrade rejected: unsupported security protocol 0x%x", uint32(selected))
 	}
@@ -106,12 +110,13 @@ func ValidateSelectedProtocol(requested, selected pdu.NegotiationProtocol) error
 func (c *Client) connectionInitiation() error {
 	var err error
 
-	// Request both SSL and Hybrid (NLA) protocols - server will pick what it supports
-	// If useNLA is set, we prefer NLA but will fall back to SSL.
+	// Per MS-RDPBCGR 2.2.1.1.1, when requesting PROTOCOL_HYBRID, PROTOCOL_SSL
+	// should also be set because TLS is a prerequisite of CredSSP.
+	// When useNLA is set, any server response that does not select Hybrid (NLA)
+	// is strictly rejected below so a server or MITM cannot downgrade to TLS.
 	// Standard unencrypted RDP (NegotiationProtocolRDP == 0) is strictly forbidden.
 	requestedProtocol := c.selectedProtocol
 	if c.useNLA {
-		// Request both SSL and Hybrid so server can choose
 		requestedProtocol = pdu.NegotiationProtocolSSL | pdu.NegotiationProtocolHybrid
 	}
 	if requestedProtocol == pdu.NegotiationProtocolRDP {
@@ -145,7 +150,7 @@ func (c *Client) connectionInitiation() error {
 		// Provide helpful error messages
 		switch failureCode {
 		case pdu.NegotiationFailureCodeHybridRequired:
-			return fmt.Errorf("server requires Network Level Authentication (NLA/CredSSP). Enable NLA in config or set USE_NLA=true environment variable")
+			return errors.New("server requires Network Level Authentication (NLA/CredSSP)")
 		case pdu.NegotiationFailureCodeSSLRequired:
 			return fmt.Errorf("server requires SSL/TLS but negotiation failed")
 		case pdu.NegotiationFailureCodeSSLWithUserAuthRequired:
@@ -161,6 +166,9 @@ func (c *Client) connectionInitiation() error {
 	if err := ValidateSelectedProtocol(requestedProtocol, selectedProto); err != nil {
 		return err
 	}
+	if c.useNLA && !selectedProto.IsHybrid() {
+		return fmt.Errorf("protocol downgrade rejected: NLA requested but server selected 0x%x", uint32(selectedProto))
+	}
 
 	// Update selectedProtocol to what the server actually chose
 	c.selectedProtocol = selectedProto
@@ -168,7 +176,7 @@ func (c *Client) connectionInitiation() error {
 	// Log the selected security protocol
 	var protoName string
 	switch {
-	case selectedProto.IsHybrid() || selectedProto.IsHybridEx():
+	case selectedProto.IsHybrid():
 		protoName = "NLA/CredSSP"
 	case selectedProto.IsSSL():
 		protoName = "TLS"
@@ -177,8 +185,8 @@ func (c *Client) connectionInitiation() error {
 	}
 	logging.Info("Security: protocol=%s", protoName)
 
-	// Handle Hybrid (NLA) protocol - preferred when available
-	if selectedProto.IsHybrid() || selectedProto.IsHybridEx() {
+	// Handle Hybrid (NLA) protocol
+	if selectedProto.IsHybrid() {
 		return c.StartNLA()
 	}
 
@@ -223,8 +231,13 @@ func (c *Client) basicSettingsExchange() error {
 		if err := mcsConn.SendConnectInitial(clientUserDataSet.Serialize()); err != nil {
 			return err
 		}
-		if b, err := c.buffReader.Peek(1); err == nil && b[0] == 0x30 {
-			return readTSRequestError(c.buffReader)
+		c.connMu.RLock()
+		br := c.buffReader
+		c.connMu.RUnlock()
+		if br != nil {
+			if b, err := br.Peek(1); err == nil && b[0] == 0x30 {
+				return readTSRequestError(br)
+			}
 		}
 		wire, err := mcsConn.ReceiveConnectResponse()
 		if err != nil {
@@ -246,6 +259,9 @@ func (c *Client) readServerUserData(wire io.Reader) error {
 		return err
 	}
 
+	if serverUserData.ServerNetworkData == nil {
+		return errors.New("server user data missing ServerNetworkData")
+	}
 	c.initChannels(serverUserData.ServerNetworkData)
 
 	// RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED = 0x00000008 (MS-RDPBCGR 2.2.1.4.2):
@@ -321,16 +337,13 @@ func (c *Client) secureSettingsExchange() error {
 	useEnhancedSecurity := c.selectedProtocol.IsSSL() || c.selectedProtocol.IsHybrid()
 	data := clientInfoPDU.Serialize(useEnhancedSecurity)
 
-	if err := c.mcsLayer.Send(c.userID, c.channelIDMap["global"], data); err != nil {
+	c.mu.RLock()
+	userID := c.userID
+	globalCh := c.channelIDMap["global"]
+	c.mu.RUnlock()
+	if err := c.mcsLayer.Send(userID, globalCh, data); err != nil {
 		return fmt.Errorf("client info: %w", err)
 	}
 
 	return nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
