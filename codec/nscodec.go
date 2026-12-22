@@ -263,9 +263,11 @@ func DecodeNSCodecInto(dst []byte, dstStride int, data []byte, width, height int
 				co := int(int8(coRow[ci] << shift))
 				cg := int(int8(cgRow[ci] << shift))
 				rb, gb, bb := 512+co-cg, 512+cg, 512-co-cg
-				y0, y1 := int(yRow[x]), int(yRow[x+1])
-				p0 := uint64(nsClampLUT[uint(y0+rb)&1023]) | uint64(nsClampLUT[uint(y0+gb)&1023])<<8 | uint64(nsClampLUT[uint(y0+bb)&1023])<<16 | uint64(aRow[x])<<24
-				p1 := uint64(nsClampLUT[uint(y1+rb)&1023]) | uint64(nsClampLUT[uint(y1+gb)&1023])<<8 | uint64(nsClampLUT[uint(y1+bb)&1023])<<16 | uint64(aRow[x+1])<<24
+				yb := yRow[x : x+2 : x+2]
+				ab := aRow[x : x+2 : x+2]
+				y0, y1 := int(yb[0]), int(yb[1])
+				p0 := uint64(nsClampLUT[uint(y0+rb)&1023]) | uint64(nsClampLUT[uint(y0+gb)&1023])<<8 | uint64(nsClampLUT[uint(y0+bb)&1023])<<16 | uint64(ab[0])<<24
+				p1 := uint64(nsClampLUT[uint(y1+rb)&1023]) | uint64(nsClampLUT[uint(y1+gb)&1023])<<8 | uint64(nsClampLUT[uint(y1+bb)&1023])<<16 | uint64(ab[1])<<24
 				binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
 			}
 			if x < width {

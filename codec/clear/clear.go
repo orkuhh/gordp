@@ -392,14 +392,20 @@ func flushVBarBatch(pix []byte, stride, bx, yStart, count int, batch *[8]*vBar, 
 	}
 	rowOff := yStart*stride + bx*4
 	if nb == 8 {
-		b0, b1, b2, b3 := batch[0], batch[1], batch[2], batch[3]
-		b4, b5, b6, b7 := batch[4], batch[5], batch[6], batch[7]
+		b0 := batch[0].rgba[:count]
+		b1 := batch[1].rgba[:count]
+		b2 := batch[2].rgba[:count]
+		b3 := batch[3].rgba[:count]
+		b4 := batch[4].rgba[:count]
+		b5 := batch[5].rgba[:count]
+		b6 := batch[6].rgba[:count]
+		b7 := batch[7].rgba[:count]
 		for y := range count {
 			dst := pix[rowOff : rowOff+32 : rowOff+32]
-			binary.LittleEndian.PutUint64(dst[0:], uint64(b0.rgba[y])|uint64(b1.rgba[y])<<32)
-			binary.LittleEndian.PutUint64(dst[8:], uint64(b2.rgba[y])|uint64(b3.rgba[y])<<32)
-			binary.LittleEndian.PutUint64(dst[16:], uint64(b4.rgba[y])|uint64(b5.rgba[y])<<32)
-			binary.LittleEndian.PutUint64(dst[24:], uint64(b6.rgba[y])|uint64(b7.rgba[y])<<32)
+			binary.LittleEndian.PutUint64(dst[0:], uint64(b0[y])|uint64(b1[y])<<32)
+			binary.LittleEndian.PutUint64(dst[8:], uint64(b2[y])|uint64(b3[y])<<32)
+			binary.LittleEndian.PutUint64(dst[16:], uint64(b4[y])|uint64(b5[y])<<32)
+			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y])|uint64(b7[y])<<32)
 			rowOff += stride
 		}
 		return
@@ -443,11 +449,15 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 		}
 		vBarCount := xEnd - xStart + 1
 		vBarHeight := yEnd - yStart + 1
+		if vBarHeight > maxVBarHeight {
+			return fmt.Errorf("clear: V-bar height %d > %d", vBarHeight, maxVBarHeight)
+		}
 		fastBounds := vBarCount <= out.w && xStart+vBarCount <= out.w && yStart+vBarHeight <= out.h
 
 		var batch [8]*vBar
 		nb := 0
 		batchX := xStart
+		batchHasHit := false
 
 		for i := range vBarCount {
 			if !sub.has(2) {
@@ -457,12 +467,6 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 				return errTruncated
 			}
 			header := sub.u16()
-			if vBarHeight > maxVBarHeight {
-				if nb > 0 {
-					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
-				}
-				return fmt.Errorf("clear: V-bar height %d > %d", vBarHeight, maxVBarHeight)
-			}
 
 			var entry, short *vBar
 			update := false
@@ -501,15 +505,30 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					}
 					return errTruncated
 				}
-				short = &shortVBars[d.shortCursor]
-				short.setCount(shortCount)
+				short = &shortVBars[d.shortCursor&(shortVBarSize-1)]
 				src := sub.b[sub.p : sub.p+shortCount*3 : sub.p+shortCount*3]
-				for y := range shortCount {
+				sdst := short.rgba[:shortCount]
+				y := 0
+				for ; y+3 < shortCount; y += 4 {
 					o := y * 3
-					short.rgba[y] = uint32(src[o+2]) | uint32(src[o+1])<<8 | uint32(src[o])<<16 | 0xFF000000
+					s := src[o : o+12 : o+12]
+					dd := sdst[y : y+4 : y+4]
+					dd[0] = uint32(s[2]) | uint32(s[1])<<8 | uint32(s[0])<<16 | 0xFF000000
+					dd[1] = uint32(s[5]) | uint32(s[4])<<8 | uint32(s[3])<<16 | 0xFF000000
+					dd[2] = uint32(s[8]) | uint32(s[7])<<8 | uint32(s[6])<<16 | 0xFF000000
+					dd[3] = uint32(s[11]) | uint32(s[10])<<8 | uint32(s[9])<<16 | 0xFF000000
+				}
+				for ; y < shortCount; y++ {
+					o := y * 3
+					s := src[o : o+3 : o+3]
+					sdst[y] = uint32(s[2]) | uint32(s[1])<<8 | uint32(s[0])<<16 | 0xFF000000
+				}
+				short.count = uint8(shortCount)
+				if short.count > short.size {
+					short.size = short.count
 				}
 				sub.p += shortCount * 3
-				d.shortCursor = (d.shortCursor + 1) % shortVBarSize
+				d.shortCursor = (d.shortCursor + 1) & (shortVBarSize - 1)
 				update = true
 			case header&0x8000 == 0x8000: // VBAR_CACHE_HIT
 				entry = &vBars[header&0x7FFF]
@@ -524,28 +543,38 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 			}
 
 			if update {
-				// Flush any buffered V-bars before mutating vBars[d.vBarCursor]
-				// so an earlier batched bar cannot be aliased by this overwrite.
-				if nb > 0 {
+				// Only flush if a buffered VBAR_CACHE_HIT could alias vBars[d.vBarCursor];
+				// consecutive update entries occupy distinct ring slots (8 << 32768).
+				if nb > 0 && batchHasHit {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					nb = 0
-				}
-				entry = &vBars[d.vBarCursor]
-				entry.setCount(vBarHeight)
-				topN := min(yOn, vBarHeight)
-				for y := range topN {
-					entry.rgba[y] = bgPx
+					batchHasHit = false
 				}
 				count := 0
 				if yOn < vBarHeight {
 					count = min(shortCount, vBarHeight-yOn)
 				}
 				if count > int(short.count) {
+					if nb > 0 {
+						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					}
 					return errors.New("clear: short V-bar too short")
 				}
-				copy(entry.rgba[topN:topN+count], short.rgba[:count])
-				for y := topN + count; y < vBarHeight; y++ {
-					entry.rgba[y] = bgPx
+				entry = &vBars[d.vBarCursor]
+				er := entry.rgba[:vBarHeight]
+				topN := min(yOn, vBarHeight)
+				for y := range er[:topN] {
+					er[y] = bgPx
+				}
+				if count > 0 {
+					copy(er[topN:topN+count], short.rgba[:count])
+				}
+				for y := range er[topN+count:] {
+					er[topN+count+y] = bgPx
+				}
+				entry.count = uint8(vBarHeight)
+				if entry.count > entry.size {
+					entry.size = entry.count
 				}
 				d.vBarCursor = (d.vBarCursor + 1) % vBarStorageSize
 			}
@@ -554,6 +583,7 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 				if nb > 0 {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					nb = 0
+					batchHasHit = false
 				}
 				entry.setCount(vBarHeight)
 			}
@@ -563,10 +593,14 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					batchX = xStart + i
 				}
 				batch[nb] = entry
+				if !update {
+					batchHasHit = true
+				}
 				nb++
 				if nb == 8 {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, 8)
 					nb = 0
+					batchHasHit = false
 				}
 				continue
 			}

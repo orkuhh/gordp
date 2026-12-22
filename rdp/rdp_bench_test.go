@@ -586,3 +586,27 @@ func BenchmarkWire_SendGraphicsFrameAck(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(conn.writes)/float64(b.N), "writes/op")
 }
+
+// BenchmarkWire_GraphicsPoolDataPtr verifies zero-alloc PoolDataPtr + PutGraphicsBufPtr handoff.
+func BenchmarkWire_GraphicsPoolDataPtr(b *testing.B) {
+	plain := makeBenchUILike(4096, 99)
+	msg := encodeBenchZgfxMessage(plain, false)
+	c := &Client{}
+	c.EnableGraphics(GraphicsHandler{
+		PoolDataPtr: func(pdus *[]byte) {
+			PutGraphicsBufPtr(pdus)
+		},
+	})
+	g := c.graphics
+	if err := g.receive(msg); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(plain)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := g.receive(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

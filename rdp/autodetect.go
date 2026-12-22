@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/orkuhh/gordp/logging"
+	"github.com/orkuhh/gordp/protocol/mcs"
 )
 
 // Network auto-detection (MS-RDPBCGR 2.2.14): the client says it can, and
@@ -206,20 +207,40 @@ func (c *Client) handleAutodetect(req []byte) error {
 // sendAutodetect sends an auto-detect response (AUTODETECT_RESPONSE_PDU).
 func (c *Client) sendAutodetect(seq, typ uint16, body []byte) error {
 	le := binary.LittleEndian
-	var buf [32]byte
-	if len(body) > len(buf)-10 {
+	if len(body) > 22 {
 		return fmt.Errorf("autodetect response body too large: %d bytes", len(body))
 	}
-	le.PutUint16(buf[0:2], secAutodetectRsp)
-	le.PutUint16(buf[2:4], 0)
-	buf[4] = byte(6 + len(body)) // #nosec G115 -- checked above (<= 28)
-	buf[5] = typeIDAutodetectResponse
-	le.PutUint16(buf[6:8], seq)
-	le.PutUint16(buf[8:10], typ)
-	n := 10 + copy(buf[10:], body)
 	c.mu.RLock()
 	userID := c.userID
 	globalCh := c.channelIDMap["global"]
 	c.mu.RUnlock()
+
+	if len(body) <= 8 {
+		if mp, ok := c.mcsLayer.(*mcs.Protocol); ok {
+			var fixed [18]byte
+			le.PutUint16(fixed[0:2], secAutodetectRsp)
+			le.PutUint16(fixed[2:4], 0)
+			fixed[4] = byte(6 + len(body)) // #nosec G115 -- <= 14
+			fixed[5] = typeIDAutodetectResponse
+			le.PutUint16(fixed[6:8], seq)
+			le.PutUint16(fixed[8:10], typ)
+			n := 10 + copy(fixed[10:], body)
+			return mp.SendFixed(userID, globalCh, fixed, n)
+		}
+	}
+	return c.sendAutodetectFallback(userID, globalCh, seq, typ, body)
+}
+
+//go:noinline
+func (c *Client) sendAutodetectFallback(userID, globalCh, seq, typ uint16, body []byte) error {
+	le := binary.LittleEndian
+	var buf [32]byte
+	le.PutUint16(buf[0:2], secAutodetectRsp)
+	le.PutUint16(buf[2:4], 0)
+	buf[4] = byte(6 + len(body)) // #nosec G115 -- checked by caller (<= 28)
+	buf[5] = typeIDAutodetectResponse
+	le.PutUint16(buf[6:8], seq)
+	le.PutUint16(buf[8:10], typ)
+	n := 10 + copy(buf[10:], body)
 	return c.mcsLayer.Send(userID, globalCh, buf[:n])
 }

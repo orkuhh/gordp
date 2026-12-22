@@ -9,6 +9,7 @@ import (
 
 	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/audio"
+	"github.com/orkuhh/gordp/protocol/mcs"
 )
 
 const (
@@ -37,20 +38,23 @@ type AudioCallback func(data []byte, format *audio.AudioFormat, timestamp uint16
 
 // AudioHandler manages RDPSND protocol for audio output
 type AudioHandler struct {
-	mu              sync.RWMutex
-	procMu          sync.Mutex // serializes HandleChannelData so defragmenter/waveBuf stay safe without holding mu during callbacks or sends
-	client          *Client
-	callback        AudioCallback
-	enabled         bool
-	preferPCM       bool // If true, strictly enforce PCM-only within ValidRDPAudioFormat bounds
-	serverFormats   []audio.AudioFormat
-	clientFormats   []audio.AudioFormat // formats we sent back to server (FormatNo indexes this)
-	selectedFormat  int
-	volumeLeft      uint16
-	volumeRight     uint16
-	defragmenter    audio.ChannelDefragmenter
-	pendingWaveInfo *audio.WaveInfoPDU
-	waveBuf         []byte
+	mu                 sync.RWMutex
+	procMu             sync.Mutex // serializes HandleChannelData so defragmenter/waveBuf stay safe without holding mu during callbacks or sends
+	client             *Client
+	callback           AudioCallback
+	enabled            bool
+	preferPCM          bool // If true, strictly enforce PCM-only within ValidRDPAudioFormat bounds
+	serverFormats      []audio.AudioFormat
+	clientFormats      []audio.AudioFormat // formats we sent back to server (FormatNo indexes this)
+	selectedFormat     int
+	volumeLeft         uint16
+	volumeRight        uint16
+	defragmenter       audio.ChannelDefragmenter
+	pendingWaveInfo    audio.WaveInfoPDU
+	pendingWaveInit    [4]byte
+	hasPendingWaveInfo bool
+	waveBuf            []byte
+	volBuf             []byte // reused under procMu during HandleChannelData delivery (capped at 64 KiB)
 }
 
 // NewAudioHandler creates a new audio handler
@@ -149,23 +153,29 @@ func (h *AudioHandler) HandleChannelData(data []byte) error {
 	// bytes are padding, whose place the WaveInfo's four bytes of audio
 	// take (MS-RDPSND 2.2.3.4).
 	h.mu.Lock()
-	w := h.pendingWaveInfo
-	if w != nil {
-		h.pendingWaveInfo = nil
+	hasWave := h.hasPendingWaveInfo
+	var (
+		w    audio.WaveInfoPDU
+		init [4]byte
+	)
+	if hasWave {
+		w = h.pendingWaveInfo
+		init = h.pendingWaveInit
+		h.hasPendingWaveInfo = false
 	}
 	h.mu.Unlock()
-	if w != nil {
+	if hasWave {
 		if len(completeData) < 4 {
 			return nil
 		}
-		need := len(w.InitialData) + len(completeData) - 4
+		need := len(init) + len(completeData) - 4
 		if cap(h.waveBuf) < need {
 			h.waveBuf = make([]byte, need)
 		}
 		pcm := h.waveBuf[:need]
-		n := copy(pcm, w.InitialData)
+		n := copy(pcm, init[:])
 		copy(pcm[n:], completeData[4:])
-		h.deliver(pcm, w.FormatNo, w.Timestamp)
+		h.deliverWithBuf(pcm, w.FormatNo, w.Timestamp, true)
 		if cap(h.waveBuf) > 64<<10 {
 			h.waveBuf = nil
 		} else {
@@ -404,14 +414,20 @@ func (h *AudioHandler) handleTraining(body []byte) error {
 
 // handleWave processes SNDC_WAVE from server (first part of audio)
 func (h *AudioHandler) handleWave(body []byte) error {
-	var waveInfo audio.WaveInfoPDU
-	if err := waveInfo.Deserialize(body); err != nil {
-		return err
+	if len(body) < 12 {
+		return fmt.Errorf("wave info too short")
 	}
+	_ = body[11]
 
 	// The audio comes in the Wave PDU next, which confirms it.
 	h.mu.Lock()
-	h.pendingWaveInfo = &waveInfo
+	h.pendingWaveInfo.Timestamp = binary.LittleEndian.Uint16(body[0:2])
+	h.pendingWaveInfo.FormatNo = binary.LittleEndian.Uint16(body[2:4])
+	h.pendingWaveInfo.BlockNo = body[4]
+	copy(h.pendingWaveInfo.Padding[:], body[5:8])
+	copy(h.pendingWaveInit[:], body[8:12])
+	h.pendingWaveInfo.InitialData = h.pendingWaveInit[:]
+	h.hasPendingWaveInfo = true
 	h.mu.Unlock()
 	return nil
 }
@@ -437,12 +453,17 @@ func (h *AudioHandler) Volume() (left, right uint16) {
 	return left, right
 }
 
-// ApplyPCMVolume applies RDPSND per-channel linear gain (0x0000 muted .. 0xFFFF unity)
-// to 8-bit unsigned or 16-bit signed little-endian PCM bytes.
-func ApplyPCMVolume(data []byte, channels, bitsPerSample int, volumeLeft, volumeRight uint16) []byte {
+// ApplyPCMVolumeInto applies RDPSND per-channel linear gain (vol packs left
+// gain in the low 16 bits and right gain in the high 16 bits; 0x0000 muted ..
+// 0xFFFF unity) to 8-bit unsigned or 16-bit signed little-endian PCM bytes,
+// reusing dst when scaling is needed and cap(dst) >= len(data). When no
+// scaling is needed or bitsPerSample is unsupported, data is returned as-is.
+func ApplyPCMVolumeInto(dst, data []byte, bitsPerSample, channels uint16, vol uint32) []byte {
 	if len(data) == 0 || (bitsPerSample != 8 && bitsPerSample != 16) {
 		return data
 	}
+	volumeLeft := uint16(vol)        // #nosec G115 -- low 16 bits
+	volumeRight := uint16(vol >> 16) // #nosec G115 -- high 16 bits
 	if channels <= 1 {
 		if volumeLeft == 0xFFFF {
 			return data
@@ -451,61 +472,95 @@ func ApplyPCMVolume(data []byte, channels, bitsPerSample int, volumeLeft, volume
 		return data
 	}
 
-	out := make([]byte, len(data))
-	copy(out, data)
+	if cap(dst) >= len(data) {
+		dst = dst[:len(data)]
+	} else {
+		dst = make([]byte, len(data))
+	}
+	copy(dst, data)
 	stereo := channels >= 2
 	switch bitsPerSample {
 	case 16:
-		for idx := 0; idx+1 < len(out); idx += 2 {
-			sampleIdx := idx / 2
-			vol := volumeLeft
-			if stereo && (sampleIdx&1) == 1 {
-				vol = volumeRight
-			}
-			if vol == 0xFFFF {
-				continue
-			}
-			s := int16(binary.LittleEndian.Uint16(out[idx:])) // #nosec G115
-			var scaled int16
-			if vol != 0 {
-				v := (int64(s) * int64(vol)) / 0xFFFF
-				if v < -32768 {
-					v = -32768
-				} else if v > 32767 {
-					v = 32767
+		n := len(dst) &^ 1
+		if stereo {
+			for idx := 0; idx < n; idx += 2 {
+				vgain := volumeLeft
+				if (idx & 2) != 0 {
+					vgain = volumeRight
 				}
-				scaled = int16(v)
+				if vgain == 0xFFFF {
+					continue
+				}
+				var scaled int16
+				if vgain != 0 {
+					s := int32(int16(binary.LittleEndian.Uint16(dst[idx:]))) // #nosec G115
+					mask := s >> 31
+					absS := uint32((s ^ mask) - mask)     // #nosec G115 -- abs in [0, 32768]
+					p := absS * uint32(vgain)             // #nosec G115
+					q := int32((p + 1 + (p >> 16)) >> 16) // #nosec G115 -- exact floor(p / 0xFFFF)
+					scaled = int16((q ^ mask) - mask)     // #nosec G115 -- truncates toward zero
+				}
+				binary.LittleEndian.PutUint16(dst[idx:], uint16(scaled)) // #nosec G115
 			}
-			binary.LittleEndian.PutUint16(out[idx:], uint16(scaled)) // #nosec G115
+		} else if volumeLeft == 0 {
+			clear(dst[:n])
+		} else {
+			gain := uint32(volumeLeft)
+			for idx := 0; idx < n; idx += 2 {
+				s := int32(int16(binary.LittleEndian.Uint16(dst[idx:]))) // #nosec G115
+				mask := s >> 31
+				absS := uint32((s ^ mask) - mask)                        // #nosec G115
+				p := absS * gain                                         // #nosec G115
+				q := int32((p + 1 + (p >> 16)) >> 16)                    // #nosec G115
+				scaled := int16((q ^ mask) - mask)                       // #nosec G115
+				binary.LittleEndian.PutUint16(dst[idx:], uint16(scaled)) // #nosec G115
+			}
 		}
 	case 8:
-		for idx, sample := range out {
-			vol := volumeLeft
+		for idx, sample := range dst {
+			vgain := volumeLeft
 			if stereo && (idx&1) == 1 {
-				vol = volumeRight
+				vgain = volumeRight
 			}
-			if vol == 0xFFFF {
+			if vgain == 0xFFFF {
 				continue
 			}
-			if vol == 0 {
-				out[idx] = 128
+			if vgain == 0 {
+				dst[idx] = 128
 				continue
 			}
-			centered := int64(sample) - 128
-			v := (centered*int64(vol))/0xFFFF + 128
-			if v < 0 {
-				v = 0
-			} else if v > 255 {
-				v = 255
-			}
-			out[idx] = byte(v)
+			centered := int32(sample) - 128
+			mask := centered >> 31
+			absC := uint32((centered ^ mask) - mask) // #nosec G115 -- abs in [0, 128]
+			p := absC * uint32(vgain)                // #nosec G115
+			q := int32((p + 1 + (p >> 16)) >> 16)    // #nosec G115
+			dst[idx] = byte((q ^ mask) - mask + 128) // #nosec G115 -- always in [0, 255]
 		}
 	}
-	return out
+	return dst
+}
+
+// ApplyPCMVolume applies RDPSND per-channel linear gain (0x0000 muted .. 0xFFFF unity)
+// to 8-bit unsigned or 16-bit signed little-endian PCM bytes.
+func ApplyPCMVolume(data []byte, channels, bitsPerSample int, volumeLeft, volumeRight uint16) []byte {
+	if bitsPerSample != 8 && bitsPerSample != 16 {
+		return data
+	}
+	if channels < 0 {
+		channels = 0
+	} else if channels > 2 {
+		channels = 2
+	}
+	vol := uint32(volumeLeft) | uint32(volumeRight)<<16
+	return ApplyPCMVolumeInto(nil, data, uint16(bitsPerSample), uint16(channels), vol) // #nosec G115 -- bitsPerSample is 8 or 16; channels clamped to [0, 2]
 }
 
 // deliver gives the callback audio in the client's format formatNo.
 func (h *AudioHandler) deliver(data []byte, formatNo, timestamp uint16) {
+	h.deliverWithBuf(data, formatNo, timestamp, false)
+}
+
+func (h *AudioHandler) deliverWithBuf(data []byte, formatNo, timestamp uint16, useVolBuf bool) {
 	if len(data) == 0 {
 		return
 	}
@@ -541,22 +596,32 @@ func (h *AudioHandler) deliver(data []byte, formatNo, timestamp uint16) {
 	}
 	out := data
 	if format.FormatTag == audio.WAVE_FORMAT_PCM {
-		out = ApplyPCMVolume(data, int(format.Channels), int(format.BitsPerSample), volLeft, volRight)
+		vol := uint32(volLeft) | uint32(volRight)<<16
+		var dst []byte
+		if useVolBuf {
+			dst = h.volBuf[:0]
+		}
+		out = ApplyPCMVolumeInto(dst, data, format.BitsPerSample, format.Channels, vol)
+		if useVolBuf && cap(out) > 0 && cap(out) <= 64<<10 && (len(data) == 0 || &out[0] != &data[0]) {
+			h.volBuf = out[:0]
+		}
 	}
 	cb(out, &format, timestamp)
 }
 
 // handleWave2 processes SNDC_WAVE2 from server (simplified wave PDU)
 func (h *AudioHandler) handleWave2(body []byte) error {
-	var wave2 audio.Wave2PDU
-	if err := wave2.Deserialize(body); err != nil {
-		return err
+	if len(body) < 12 {
+		return fmt.Errorf("wave2 PDU too short")
 	}
-
-	h.deliver(wave2.Data, wave2.FormatNo, wave2.Timestamp)
+	timestamp := binary.LittleEndian.Uint16(body[0:2])
+	formatNo := binary.LittleEndian.Uint16(body[2:4])
+	blockNo := body[4]
+	// AudioCallback documents that data is only valid for the duration of the callback.
+	h.deliverWithBuf(body[12:], formatNo, timestamp, true)
 
 	// Send wave confirm
-	return h.sendWaveConfirm(wave2.Timestamp, wave2.BlockNo)
+	return h.sendWaveConfirm(timestamp, blockNo)
 }
 
 func (h *AudioHandler) rdpsndChannelID() (uint16, bool) {
@@ -582,6 +647,25 @@ func (h *AudioHandler) sendWaveConfirm(timestamp uint16, blockNo uint8) error {
 	if !ok {
 		return nil
 	}
+	if mp, ok := h.client.mcsLayer.(*mcs.Protocol); ok && !logging.DebugEnabled() {
+		// RDPSND header (4) + WaveConfirm body (4) = 8 bytes
+		var prefix [10]byte
+		prefix[0] = audio.SND_WAVE_CONFIRM
+		prefix[1] = 0
+		binary.LittleEndian.PutUint16(prefix[2:4], 4)
+		binary.LittleEndian.PutUint16(prefix[4:6], timestamp)
+		prefix[6] = blockNo
+		prefix[7] = 0
+		h.client.mu.RLock()
+		userID := h.client.userID
+		h.client.mu.RUnlock()
+		return mp.SendSVCChunk(userID, channelID, 8, audio.ChannelFlagFirst|audio.ChannelFlagLast, prefix, 8, nil)
+	}
+	return h.sendWaveConfirmFallback(channelID, timestamp, blockNo)
+}
+
+//go:noinline
+func (h *AudioHandler) sendWaveConfirmFallback(channelID, timestamp uint16, blockNo uint8) error {
 	// Static VC header (8) + RDPSND header (4) + WaveConfirm body (4) = 16 bytes
 	var pdu [16]byte
 	le := binary.LittleEndian

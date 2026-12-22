@@ -370,6 +370,89 @@ func TestRLGRRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRLGR3CodeFFFFParity(t *testing.T) {
+	// Lead-in: in[0]=1 drops k to 0 (RL mode, kr=0), then two nonzero pairs
+	// raise kr to 10 while keeping k=0. Then (-1, 32767) encodes code=0xFFFF
+	// with v1=1, v2=0xFFFE, followed by trailing pairs so >= 8 bytes remain.
+	makeStream := func(v1Pair [2]int16) []byte {
+		in := make([]int16, TilePixels)
+		in[0] = 1
+		in[1], in[2] = 1, 16
+		in[3], in[4] = 1, 1024
+		in[5], in[6] = v1Pair[0], v1Pair[1]
+		for i := 7; i < 71; i++ {
+			in[i] = 1
+		}
+		return rlgrEncode(RLGR3, in)
+	}
+
+	enc := makeStream([2]int16{-1, 32767})
+	got := make([]int16, TilePixels)
+	want := make([]int16, TilePixels)
+	gotErr := rlgrDecode(RLGR3, enc, got)
+	wantErr := rlgrDecodeRef(RLGR3, enc, want)
+	if gotErr != nil || wantErr != nil {
+		t.Fatalf("code=0xFFFF (v1=1, v2=0xFFFE): got err=%v, ref err=%v; want both nil", gotErr, wantErr)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("code=0xFFFF mismatch at %d: got %d, want %d", i, got[i], want[i])
+		}
+	}
+	if got[5] != -1 || got[6] != 32767 {
+		t.Fatalf("decoded pair = (%d, %d), want (-1, 32767)", got[5], got[6])
+	}
+
+	// Encode the same code=0xFFFF with v1=0 (giving v2=0xFFFF): both reject.
+	badEnc := func() []byte {
+		var out []byte
+		var acc uint64
+		var nacc uint
+		put := func(n uint, v uint32) {
+			for ; n > 0; n-- {
+				acc = acc<<1 | uint64(v>>(n-1)&1)
+				nacc++
+				if nacc == 8 {
+					out = append(out, byte(acc))
+					acc, nacc = 0, 0
+				}
+			}
+		}
+		putBit := func(c uint32, b uint32) {
+			for ; c > 0; c-- {
+				put(1, b)
+			}
+		}
+		// in[0]=1 (k=1, kr=1): run=0, sign=0, mag-1=0 -> kp=2 (k=0), krp=6 (kr=0)
+		put(5, 0b10000)
+		// (1, 16) -> v=(2,32), sum=34, kr=0: 34 ones, 0, nb=6 v1=2 -> krp=40 (kr=5)
+		putBit(34, 1)
+		put(1, 0)
+		put(6, 2)
+		// (1, 1024) -> v=(2,2048), sum=2050, kr=5: vk=64, rem=2, nb=12 v1=2 -> krp=80 (kr=10)
+		putBit(64, 1)
+		put(1, 0)
+		put(5, 2)
+		put(12, 2)
+		// code=0xFFFF at kr=10: vk=63, rem=1023, nb=16, v1=0 (so v2=0xFFFF)
+		putBit(63, 1)
+		put(1, 0)
+		put(10, 1023)
+		put(16, 0)
+		// 16 trailing bytes so len(cur) >= 8.
+		for range 16 {
+			put(8, 0)
+		}
+		if nacc > 0 {
+			out = append(out, byte(acc<<(8-nacc)))
+		}
+		return out
+	}()
+	if gotErr, wantErr := rlgrDecode(RLGR3, badEnc, got), rlgrDecodeRef(RLGR3, badEnc, want); gotErr != ErrRLGRDecodeError || wantErr != ErrRLGRDecodeError {
+		t.Fatalf("code=0xFFFF (v1=0, v2=0xFFFF): got err=%v, ref err=%v; want ErrRLGRDecodeError", gotErr, wantErr)
+	}
+}
+
 func TestDequantizeBands(t *testing.T) {
 	buf := make([]int16, TilePixels)
 	for i := range buf {

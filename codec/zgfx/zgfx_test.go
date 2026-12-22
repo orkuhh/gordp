@@ -2,6 +2,7 @@ package zgfx
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand"
 	"testing"
 )
@@ -64,6 +65,62 @@ func TestNilAndZeroValueDecompressor(t *testing.T) {
 	got, err = zero.Decompress(foxMultipart)
 	if err != nil || !bytes.Equal(got, fox) {
 		t.Fatalf("zero Decompressor multipart: %q %v", got, err)
+	}
+}
+
+func TestDecompressorReset(t *testing.T) {
+	var nilZ *Decompressor
+	nilZ.Reset()
+
+	var zero Decompressor
+	zero.Reset()
+	if zero.history != nil || zero.pos != 0 {
+		t.Fatalf("zero Reset allocated or changed pos: len=%d pos=%d", len(zero.history), zero.pos)
+	}
+
+	z := NewDecompressor()
+	bufPtr := &z.history[0]
+	if _, err := z.Decompress(foxMultipart); err != nil {
+		t.Fatal(err)
+	}
+	if z.pos == 0 {
+		t.Fatal("expected non-zero pos after Decompress")
+	}
+
+	z.Reset()
+	if z.pos != 0 {
+		t.Fatalf("pos after Reset = %d, want 0", z.pos)
+	}
+	if &z.history[0] != bufPtr {
+		t.Fatal("Reset reallocated history buffer")
+	}
+	for i, b := range z.history {
+		if b != 0 {
+			t.Fatalf("history[%d] = %#x after Reset, want 0", i, b)
+		}
+	}
+
+	// Decoding only the compressed third segment after Reset must not see prior history.
+	// Feed the first two segments of foxMultipart so history ends right where segment 3 expects.
+	prefix := append([]byte(nil), foxMultipart[:7]...)
+	binary.LittleEndian.PutUint16(prefix[1:3], 2)
+	binary.LittleEndian.PutUint32(prefix[3:7], 29)
+	prefix = append(prefix, foxMultipart[7:7+4+17+4+14]...)
+	if _, err := z.Decompress(prefix); err != nil {
+		t.Fatalf("prefix Decompress after Reset failed: %v", err)
+	}
+	seg3 := append([]byte{segmentedSingle}, foxMultipart[7+4+17+4+14+4:]...)
+	got, err := z.Decompress(seg3)
+	if err != nil || !bytes.Equal(got, []byte("r the lazy dog")) {
+		t.Fatalf("compressed segment with live history: got %q, err %v", got, err)
+	}
+	z.Reset()
+	got, err = z.Decompress(seg3)
+	if err != nil {
+		t.Fatalf("compressed segment after Reset failed: %v", err)
+	}
+	if bytes.Equal(got, []byte("r the lazy dog")) {
+		t.Fatalf("Reset did not clear history: still decoded %q", got)
 	}
 }
 

@@ -18,6 +18,8 @@ import (
 // as the client's virtual channel capability set leaves it.
 const channelChunkLength = 1600
 
+const maxChannelBufRetain = 256 << 10
+
 // vcChunkSize returns the negotiated client->server static virtual channel
 // chunk length, falling back to the 1600-byte spec default before capabilities
 // exchange or for servers that don't advertise a larger size.
@@ -242,7 +244,7 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 	if flags&ChannelFlagFirst != 0 {
 		ch.total = total
 		ch.active = true
-		initCap := min(total, 64<<10)
+		initCap := min(total, maxChannelBufRetain)
 		if cap(ch.buf) < initCap {
 			ch.buf = make([]byte, 0, initCap)
 		} else {
@@ -265,7 +267,7 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 	if flags&ChannelFlagLast != 0 {
 		if len(ch.buf) < ch.total {
 			got, want := len(ch.buf), ch.total
-			if cap(ch.buf) > 64<<10 {
+			if cap(ch.buf) > maxChannelBufRetain {
 				ch.buf = nil
 			} else {
 				ch.buf = ch.buf[:0]
@@ -281,7 +283,7 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 		if ch.handle != nil {
 			ch.handle(pdu)
 		}
-		if cap(ch.buf) > 64<<10 {
+		if cap(ch.buf) > maxChannelBufRetain {
 			ch.buf = nil
 		} else {
 			ch.buf = ch.buf[:0]

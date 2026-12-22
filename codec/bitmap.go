@@ -85,13 +85,15 @@ func (p *Palette) ToRGBA(src, dst []byte) {
 	for ; i+3 < n; i += 4 {
 		sb := src[i : i+4 : i+4]
 		db := dst[i*4 : i*4+16 : i*4+16]
-		c0, c1, c2, c3 := p[sb[0]], p[sb[1]], p[sb[2]], p[sb[3]]
-		binary.LittleEndian.PutUint64(db[0:], uint64(binary.LittleEndian.Uint32(c0[:]))|uint64(binary.LittleEndian.Uint32(c1[:]))<<32)
-		binary.LittleEndian.PutUint64(db[8:], uint64(binary.LittleEndian.Uint32(c2[:]))|uint64(binary.LittleEndian.Uint32(c3[:]))<<32)
+		p0 := uint64(binary.LittleEndian.Uint32(p[sb[0]][:]))
+		p1 := uint64(binary.LittleEndian.Uint32(p[sb[1]][:]))
+		p2 := uint64(binary.LittleEndian.Uint32(p[sb[2]][:]))
+		p3 := uint64(binary.LittleEndian.Uint32(p[sb[3]][:]))
+		binary.LittleEndian.PutUint64(db[0:], p0|p1<<32)
+		binary.LittleEndian.PutUint64(db[8:], p2|p3<<32)
 	}
 	for ; i < n; i++ {
-		c := p[src[i]]
-		binary.LittleEndian.PutUint32(dst[i*4:], binary.LittleEndian.Uint32(c[:]))
+		binary.LittleEndian.PutUint32(dst[i*4:], binary.LittleEndian.Uint32(p[src[i]][:]))
 	}
 }
 
@@ -194,9 +196,9 @@ func RGB555ToRGBA(src []byte, dst []byte) {
 	src = src[:n*2]
 	dst = dst[:n*4]
 	i := 0
-	if useAVX2 && n >= 16 {
+	if useSIMD && n >= 16 {
 		n16 := n >> 4
-		rgb555ToRGBAAVX2(&src[0], &dst[0], n16)
+		rgb555ToRGBASIMD(&src[0], &dst[0], n16)
 		i = n16 << 4
 	}
 	for ; i+3 < n; i += 4 {
@@ -211,19 +213,17 @@ func RGB555ToRGBA(src []byte, dst []byte) {
 		binary.LittleEndian.PutUint64(db[8:], uint64(p2)|uint64(p3)<<32)
 	}
 	for ; i < n; i++ {
-		pel := uint16(src[i*2]) | uint16(src[i*2+1])<<8
+		pel := binary.LittleEndian.Uint16(src[i*2:])
 		binary.LittleEndian.PutUint32(dst[i*4:], rgb555Pixel(pel))
 	}
 }
 
 func rgb555Pixel(pel uint16) uint32 {
-	r := (pel & 0x7C00) >> 10
-	g := (pel & 0x03E0) >> 5
-	b := pel & 0x001F
-	r = (r << 3) | (r >> 2)
-	g = (g << 3) | (g >> 2)
-	b = (b << 3) | (b >> 2)
-	return uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
+	p := uint32(pel)
+	r := ((p >> 7) & 0x0000F8) | ((p >> 12) & 0x000007)
+	g := ((p << 6) & 0x00F800) | ((p << 1) & 0x000700)
+	b := ((p << 19) & 0xF80000) | ((p << 14) & 0x070000)
+	return r | g | b | 0xFF000000
 }
 
 var rgb565LUT [65536]uint32
@@ -249,9 +249,9 @@ func RGB565ToRGBA(src []byte, dst []byte) {
 	src = src[:n*2]
 	dst = dst[:n*4]
 	i := 0
-	if useAVX2 && n >= 16 {
+	if useSIMD && n >= 16 {
 		n16 := n >> 4
-		rgb565ToRGBAAVX2(&src[0], &dst[0], n16)
+		rgb565ToRGBASIMD(&src[0], &dst[0], n16)
 		i = n16 << 4
 	}
 	for ; i+3 < n; i += 4 {
@@ -280,11 +280,11 @@ func BGR24ToRGBA(src []byte, dst []byte) {
 	src = src[:n*3]
 	dst = dst[:n*4]
 	i := 0
-	if useAVX2 && n >= 6 {
-		// Each 4-pixel AVX2 group reads 16 bytes advancing by 12, so cap at (n-2)/4
+	if useSIMD && n >= 6 {
+		// Each 4-pixel SIMD group may read 16 bytes advancing by 12, so cap at (n-2)/4
 		// to keep the final 16-byte load strictly within len(src) == n*3.
 		n4 := (n - 2) >> 2
-		bgr24ToRGBAAVX2(&src[0], &dst[0], n4)
+		bgr24ToRGBASIMD(&src[0], &dst[0], n4)
 		i = n4 << 2
 	}
 	for ; i+3 < n; i += 4 {
@@ -302,7 +302,8 @@ func BGR24ToRGBA(src []byte, dst []byte) {
 	for ; i < n; i++ {
 		s := i * 3
 		d := i * 4
-		binary.LittleEndian.PutUint32(dst[d:], uint32(src[s+2])|uint32(src[s+1])<<8|uint32(src[s])<<16|0xFF000000)
+		sb := src[s : s+3 : s+3]
+		binary.LittleEndian.PutUint32(dst[d:], uint32(sb[2])|uint32(sb[1])<<8|uint32(sb[0])<<16|0xFF000000)
 	}
 }
 
@@ -316,9 +317,9 @@ func BGRA32ToRGBA(src []byte, dst []byte) {
 	src = src[:n]
 	dst = dst[:n]
 	i := 0
-	if useAVX2 && npix >= 8 {
+	if useSIMD && npix >= 8 {
 		n8 := npix >> 3
-		bgra32ToRGBAAVX2(&src[0], &dst[0], n8)
+		bgra32ToRGBASIMD(&src[0], &dst[0], n8)
 		i = n8 << 5
 	}
 	for ; i+8 <= n; i += 8 {

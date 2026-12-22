@@ -394,6 +394,55 @@ func TestBandsAndVBarCaches(t *testing.T) {
 	}
 }
 
+// TestVBarHitMismatchFlushAlias ensures batchHasHit is set when a
+// height-mismatched VBAR_CACHE_HIT is appended after flushing an earlier entry,
+// so a following update that wraps vBarCursor onto that slot flushes it first.
+func TestVBarHitMismatchFlushAlias(t *testing.T) {
+	const w, h = 3, 3
+	d := NewDecoder()
+	img := newImage(w, h, 0)
+
+	// Populate vBars[0] with height 2 (orig0, orig1).
+	seedBand := []byte{
+		0, 0, 0, 0, 0, 0, 1, 0, // x 0..0, y 0..1
+		0x00, 0x00, 0x00, // bg B, G, R
+		0x00, 0x02, // SHORT_VBAR_CACHE_MISS yOn=0, yOff=2
+		0x11, 0x22, 0x33, // pixel 0 (B, G, R)
+		0x44, 0x55, 0x66, // pixel 1 (B, G, R)
+	}
+	if err := d.Decode(composition(0, 0, nil, seedBand, nil), w, h, img, w*4); err != nil {
+		t.Fatalf("seed decode: %v", err)
+	}
+
+	// Position cursor so column 0 writes vBarStorageSize-1 and wraps onto slot 0.
+	d.vBarCursor = vBarStorageSize - 1
+	band := []byte{
+		0, 0, 2, 0, 0, 0, 2, 0, // x 0..2, y 0..2 (height 3 != vBars[0].count 2)
+		0xaa, 0xbb, 0xcc, // bg B, G, R
+		// col 0: buffered entry (writes vBars[vBarStorageSize-1], wraps vBarCursor to 0)
+		0x00, 0x01, 0x01, 0x02, 0x03,
+		// col 1: VBAR_CACHE_HIT on slot 0 (count 2 != 3 triggers flush of col 0)
+		0x00, 0x80,
+		// col 2: SHORT_VBAR_CACHE_MISS overwriting vBars[0]
+		0x00, 0x01, 0xd1, 0xd2, 0xd3,
+	}
+	img = newImage(w, h, 0)
+	if err := d.Decode(composition(0, 1, nil, band, nil), w, h, img, w*4); err != nil {
+		t.Fatalf("alias band decode: %v", err)
+	}
+
+	wantCol0 := [][4]byte{{0x03, 0x02, 0x01, 0xff}, {0xcc, 0xbb, 0xaa, 0xff}, {0xcc, 0xbb, 0xaa, 0xff}}
+	wantCol1 := [][4]byte{{0x33, 0x22, 0x11, 0xff}, {0x66, 0x55, 0x44, 0xff}, {0x00, 0x00, 0x00, 0xff}}
+	wantCol2 := [][4]byte{{0xd3, 0xd2, 0xd1, 0xff}, {0xcc, 0xbb, 0xaa, 0xff}, {0xcc, 0xbb, 0xaa, 0xff}}
+	for x, col := range [][][4]byte{wantCol0, wantCol1, wantCol2} {
+		for y, want := range col {
+			if got := pixelAt(img, w*4, x, y); got != want {
+				t.Errorf("pixel %d,%d = %x, want %x", x, y, got, want)
+			}
+		}
+	}
+}
+
 func TestBadArguments(t *testing.T) {
 	d := NewDecoder()
 	src := []byte(example2)

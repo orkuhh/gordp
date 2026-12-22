@@ -19,8 +19,8 @@ import (
 var updateCounter atomic.Int64
 
 // GetUpdate reads the next screen update from the RDP server.
-// The returned *Update (and, for fast-path updates, its Data slice) may be
-// reused by the next call to GetUpdate; callers retaining it must copy it.
+// The returned *Update and its Data slice may be reused by the next call to
+// GetUpdate; callers retaining either must copy them.
 func (c *Client) GetUpdate() (*Update, error) {
 	for {
 		c.connMu.RLock()
@@ -117,7 +117,13 @@ func (c *Client) decompressFastPath(data []byte) ([]byte, error) {
 			return nil, errors.New("fast-path update too large")
 		}
 		if out == nil {
-			out = append(make([]byte, 0, len(data)*2), data[:len(data)-len(rest)]...)
+			need := len(data) * 2
+			if cap(c.fpOutBuf) >= need {
+				out = c.fpOutBuf[:0]
+			} else {
+				out = make([]byte, 0, need)
+			}
+			out = append(out, data[:len(data)-len(rest)]...)
 		}
 		out = append(out, hdr&^0xc0)
 		out = binary.LittleEndian.AppendUint16(out, uint16(len(body))) // #nosec G115 -- checked
@@ -126,6 +132,11 @@ func (c *Client) decompressFastPath(data []byte) ([]byte, error) {
 	}
 	if out == nil {
 		return data, nil
+	}
+	if cap(out) <= maxDecompressBufRetain {
+		c.fpOutBuf = out
+	} else {
+		c.fpOutBuf = nil
 	}
 	return out, nil
 }
@@ -219,10 +230,16 @@ func (c *Client) getX224Update() (*Update, error) {
 
 	// Continuous auto-detection: answered, not an update.
 	if hasPayload {
-		wire, handled, err = c.autodetectOrBytes(payload)
-	} else {
-		wire, handled, err = c.autodetectOr(wire)
+		if isAutodetect(payload) {
+			return nil, c.handleAutodetect(payload[4:])
+		}
+		data, err := c.decompressData(payload)
+		if err != nil {
+			return nil, err
+		}
+		return c.handleSlowPathDataBytes(channelID, data)
 	}
+	wire, handled, err = c.autodetectOr(wire)
 	if err != nil {
 		return nil, err
 	}
@@ -244,35 +261,13 @@ func (c *Client) getX224Update() (*Update, error) {
 	}
 
 	// Read ShareDataHeader fields
-	var shareID uint32
-	var padding uint8
-	var streamID uint8
-	var uncompressedLength uint16
-	var pduType2 pdu.Type2
-	var compressedType uint8
-	var compressedLength uint16
-
-	if err := binary.Read(wire, binary.LittleEndian, &shareID); err != nil {
-		return nil, fmt.Errorf("read shareID: %w", err)
+	var hdr [12]byte
+	if _, err := io.ReadFull(wire, hdr[:]); err != nil {
+		return nil, fmt.Errorf("read share data header: %w", err)
 	}
-	if err := binary.Read(wire, binary.LittleEndian, &padding); err != nil {
-		return nil, fmt.Errorf("read padding: %w", err)
-	}
-	if err := binary.Read(wire, binary.LittleEndian, &streamID); err != nil {
-		return nil, fmt.Errorf("read streamID: %w", err)
-	}
-	if err := binary.Read(wire, binary.LittleEndian, &uncompressedLength); err != nil {
-		return nil, fmt.Errorf("read uncompressedLength: %w", err)
-	}
-	if err := binary.Read(wire, binary.LittleEndian, &pduType2); err != nil {
-		return nil, fmt.Errorf("read pduType2: %w", err)
-	}
-	if err := binary.Read(wire, binary.LittleEndian, &compressedType); err != nil {
-		return nil, fmt.Errorf("read compressedType: %w", err)
-	}
-	if err := binary.Read(wire, binary.LittleEndian, &compressedLength); err != nil {
-		return nil, fmt.Errorf("read compressedLength: %w", err)
-	}
+	uncompressedLength := binary.LittleEndian.Uint16(hdr[6:8])
+	pduType2 := pdu.Type2(hdr[8])
+	compressedType := hdr[9]
 
 	if logging.DebugEnabled() {
 		logging.Debug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
@@ -296,12 +291,53 @@ func (c *Client) getX224Update() (*Update, error) {
 	return nil, nil
 }
 
+func (c *Client) handleSlowPathDataBytes(channelID uint16, data []byte) (*Update, error) {
+	if len(data) < 6 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	pduType := pdu.Type(binary.LittleEndian.Uint16(data[2:4]))
+	if logging.DebugEnabled() {
+		logging.Debug("x224 channel=%d pduType=%v", channelID, pduType)
+	}
+	if pduType.IsDeactivateAll() {
+		return nil, pdu.ErrDeactivateAll
+	}
+	if len(data) < shareDataHeaderLen {
+		return nil, fmt.Errorf("read share data header: %w", io.ErrUnexpectedEOF)
+	}
+	uncompressedLength := binary.LittleEndian.Uint16(data[12:14])
+	pduType2 := pdu.Type2(data[14])
+	compressedType := data[15]
+	if logging.DebugEnabled() {
+		logging.Debug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
+	}
+	body := data[shareDataHeaderLen:]
+	if pduType2.IsUpdate() {
+		if len(body) < 2 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		updateType := binary.LittleEndian.Uint16(body[0:2])
+		return c.buildSlowPathUpdate(updateType, body[2:])
+	}
+	if pduType2.IsErrorInfo() {
+		var errorInfo pdu.ErrorInfoPDUData
+		if err := errorInfo.Deserialize(bytes.NewReader(body)); err != nil {
+			logging.Warn("Error deserializing error info PDU: %v", err)
+		} else {
+			logging.Warn("Received error info: %s", errorInfo.String())
+			c.lastErrorInfo.Store(errorInfo.ErrorInfo)
+		}
+	}
+	return nil, nil
+}
+
 func (c *Client) handleSlowPathGraphicsUpdate(wire io.Reader) (*Update, error) {
 	// Read updateType (2 bytes) - [MS-RDPBCGR] 2.2.9.1.1.3 Slow-Path Graphics Update
-	var updateType uint16
-	if err := binary.Read(wire, binary.LittleEndian, &updateType); err != nil {
+	var typeBuf [2]byte
+	if _, err := io.ReadFull(wire, typeBuf[:]); err != nil {
 		return nil, err
 	}
+	updateType := binary.LittleEndian.Uint16(typeBuf[:])
 
 	// Read the rest of the data (bitmap data including numberRectangles)
 	var (
@@ -317,13 +353,13 @@ func (c *Client) handleSlowPathGraphicsUpdate(wire io.Reader) (*Update, error) {
 			return nil, err
 		}
 	}
+	return c.buildSlowPathUpdate(updateType, updateData)
+}
+
+func (c *Client) buildSlowPathUpdate(updateType uint16, updateData []byte) (*Update, error) {
 	if logging.DebugEnabled() {
 		logging.Debug("slow-path update type=%d len=%d", updateType, len(updateData))
 	}
-
-	// Convert to fastpath format for the browser
-	// The JavaScript parseBitmapUpdate expects: [updateType (2 bytes)] [numberRectangles (2 bytes)] [bitmap data...]
-	// So we need to include the updateType in the data we send
 
 	var fastpathCode uint8
 	switch updateType {
@@ -340,20 +376,28 @@ func (c *Client) handleSlowPathGraphicsUpdate(wire io.Reader) (*Update, error) {
 
 	// Build fastpath-style data for the browser
 	// Format: [updateHeader (1 byte)] [size (2 bytes LE)] [updateType (2 bytes LE)] [bitmap data...]
-	// The size field should be the size of everything after the updateHeader+size, i.e. updateType + bitmapData
 	if len(updateData) > 0xfffd {
 		return nil, fmt.Errorf("slow-path graphics update too large: %d bytes", len(updateData))
 	}
-	updateHeader := fastpathCode                 // fragmentation=0 (single), compression=0 (none)
 	totalDataSize := uint16(2 + len(updateData)) // #nosec G115 -- checked above
+	need := 5 + len(updateData)
 
-	fpData := make([]byte, 3+2+len(updateData))
-	fpData[0] = updateHeader
+	var fpData []byte
+	if cap(c.slowFPBuf) >= need {
+		fpData = c.slowFPBuf[:need]
+	} else {
+		fpData = make([]byte, need)
+		if need <= maxDecompressBufRetain {
+			c.slowFPBuf = fpData
+		}
+	}
+	fpData[0] = fastpathCode
 	binary.LittleEndian.PutUint16(fpData[1:3], totalDataSize)
 	binary.LittleEndian.PutUint16(fpData[3:5], updateType)
 	copy(fpData[5:], updateData)
 
-	return &Update{Data: fpData}, nil
+	c.rxUpdate = Update{Data: fpData}
+	return &c.rxUpdate, nil
 }
 
 // PDUsRead is how many PDUs GetUpdate has read, fast-path and X.224, for

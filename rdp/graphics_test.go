@@ -100,7 +100,7 @@ func TestGraphicsReopenResetsZGFX(t *testing.T) {
 		t.Fatalf("msg1: %v", err)
 	}
 
-	// Close and reopen the graphics channel -> zgfx decompressor must reset cleanly.
+	// Close and reopen the graphics channel -> zgfx decompressor must reset in place (no 2.5 MiB realloc).
 	if err := h.HandleDRDYNVC(closeReq(7)); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -110,8 +110,8 @@ func TestGraphicsReopenResetsZGFX(t *testing.T) {
 	if opened != 2 {
 		t.Fatalf("opened = %d, want 2", opened)
 	}
-	if c.graphics.zgfx == initialZGFX {
-		t.Fatal("reopening EGFX channel did not reset ZGFX decompressor")
+	if c.graphics.zgfx != initialZGFX {
+		t.Fatal("reopening EGFX channel allocated a new ZGFX decompressor instead of calling Reset()")
 	}
 
 	msg2 := append([]byte{0xe0, 0x04}, []byte("reopened-channel")...)
@@ -121,4 +121,40 @@ func TestGraphicsReopenResetsZGFX(t *testing.T) {
 	if len(got) != 2 || !bytes.Equal(got[1], []byte("reopened-channel")) {
 		t.Fatalf("got = %q, want second message decoded cleanly", got)
 	}
+}
+
+func TestGraphicsPoolDataPtr(t *testing.T) {
+	var got []byte
+	var gotPtr *[]byte
+	c := &Client{}
+	c.EnableGraphics(GraphicsHandler{
+		PoolDataPtr: func(pdus *[]byte) {
+			gotPtr = pdus
+			got = append([]byte(nil), (*pdus)...)
+			PutGraphicsBufPtr(pdus)
+		},
+	})
+	msg := append([]byte{0xe0, 0x04}, []byte("egfx-pool-ptr")...)
+	if err := c.graphics.receive(msg); err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	if gotPtr == nil || !bytes.Equal(got, []byte("egfx-pool-ptr")) {
+		t.Fatalf("got=%q ptr=%v", got, gotPtr)
+	}
+
+	// Empty message returns pooled buffer without calling PoolDataPtr.
+	gotPtr = nil
+	if err := c.graphics.receive([]byte{0xe0, 0x04}); err != nil {
+		t.Fatalf("receive empty: %v", err)
+	}
+	if gotPtr != nil {
+		t.Fatal("PoolDataPtr called for empty payload")
+	}
+
+	// Corrupt message returns pooled buffer and propagates error.
+	if err := c.graphics.receive([]byte{0xff}); err == nil {
+		t.Fatal("expected error for invalid ZGFX descriptor")
+	}
+	// PutGraphicsBufPtr(nil) must be a safe no-op.
+	PutGraphicsBufPtr(nil)
 }

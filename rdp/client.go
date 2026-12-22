@@ -93,6 +93,11 @@ type Client struct {
 	inputTxBuf   [256]byte
 	channelTxBuf []byte
 
+	// Reusable read-path scratch buffers (reader goroutine only; capped at 256 KiB)
+	fpOutBuf   []byte
+	slowOutBuf []byte
+	slowFPBuf  []byte
+
 	rxUpdate Update
 }
 

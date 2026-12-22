@@ -334,16 +334,17 @@ func (d *Decoder) region(s *surface, b []byte, dst []byte, stride int, updated f
 	r.flags = flags
 	r.rects = r.rects[:0]
 	for i := 0; i < numRects; i++ {
-		x := int(binary.LittleEndian.Uint16(b))
-		y := int(binary.LittleEndian.Uint16(b[2:]))
-		w := int(binary.LittleEndian.Uint16(b[4:]))
-		h := int(binary.LittleEndian.Uint16(b[6:]))
+		_ = b[7]
+		x := int(binary.LittleEndian.Uint16(b[0:2]))
+		y := int(binary.LittleEndian.Uint16(b[2:4]))
+		w := int(binary.LittleEndian.Uint16(b[4:6]))
+		h := int(binary.LittleEndian.Uint16(b[6:8]))
 		r.rects = append(r.rects, box{x, y, x + w, y + h})
 		b = b[8:]
 	}
 	r.quant = r.quant[:0]
 	for i := 0; i < numQuant; i++ {
-		q := readQuant(b)
+		q := readQuant(b[:5])
 		for _, v := range q {
 			if v < 6 {
 				return nil, fmt.Errorf("%w: quant value %d below 6", ErrRegion, v)
@@ -354,9 +355,10 @@ func (d *Decoder) region(s *surface, b []byte, dst []byte, stride int, updated f
 	}
 	r.prog = r.prog[:0]
 	for i := 0; i < numProg; i++ {
+		_ = b[15]
 		r.prog = append(r.prog, progQuant{
 			quality: b[0],
-			q:       [3]quant{readQuant(b[1:]), readQuant(b[6:]), readQuant(b[11:])},
+			q:       [3]quant{readQuant(b[1:6]), readQuant(b[6:11]), readQuant(b[11:16])},
 		})
 		b = b[16:]
 	}
@@ -535,9 +537,9 @@ func (p *progWorkerPool) run(s *surface, jobs []job, blocks []tileBlock, r *regi
 	p.jr.dst = nil
 }
 
-// decodeAndBlitJobs decodes each job's blocks and immediately blits its L1-hot
-// RGBA output onto its disjoint patch of dst. Tiny regions (<4 tiles) run inline
-// to avoid wakeup overhead.
+// decodeAndBlitJobs decodes each job's blocks and immediately blits the
+// freshly decoded RGBA output onto its disjoint patch of dst. Tiny regions
+// (<4 tiles) run inline to avoid wakeup overhead.
 func (d *Decoder) decodeAndBlitJobs(s *surface, jobs []job, blocks []tileBlock, r *region, dst []byte, stride int) {
 	if len(jobs) == 0 {
 		return
@@ -563,7 +565,7 @@ func (d *Decoder) decodeAndBlitJobs(s *surface, jobs []job, blocks []tileBlock, 
 	tilePool.run(s, jobs, blocks, r, dst, stride, workers)
 }
 
-// blitTile copies the clipped parts of a freshly decoded tile (in L1-hot rgba)
+// blitTile copies the clipped parts of a freshly decoded tile's RGBA buffer
 // directly into its disjoint patch of dst.
 func blitTile(s *surface, t *tile, rgba []byte, rects []box, cs *clipScratch, dst []byte, stride int) {
 	c := box{t.x, t.y, min(t.x+tileSize, s.width), min(t.y+tileSize, s.height)}

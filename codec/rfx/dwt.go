@@ -5,6 +5,8 @@ package rfx
 // 16×16 LL2 at 3840... into the band area at 3072, level 2 the 32×32 LL1
 // into 0, and level 1 the 64×64 picture at 0. tmp holds 4096 values.
 func inverseDWT(buf, tmp []int16) {
+	buf = buf[:TilePixels]
+	tmp = tmp[:TilePixels]
 	idwtBlock(buf[offsetHL3:], tmp, 8)
 	idwtBlock(buf[offsetHL2:], tmp, 16)
 	idwtBlock(buf[offsetHL1:], tmp, 32)
@@ -14,17 +16,22 @@ func inverseDWT(buf, tmp []int16) {
 // order) into one 2sw×2sw block at buf, as rfx_dwt_2d_decode_block.
 // Arithmetic is in int, stored as int16, as FreeRDP's.
 func idwtBlock(buf, tmp []int16, sw int) {
+	if sw <= 0 {
+		return
+	}
 	tw := 2 * sw
 	n2 := sw * sw
-	hl, lh, hh, ll := buf[0:n2], buf[n2:2*n2], buf[2*n2:3*n2], buf[3*n2:4*n2]
-	lDst, hDst := tmp[0:sw*tw], tmp[sw*tw:2*sw*tw]
+	tot := tw * tw
+	buf = buf[:tot]
+	tmp = tmp[:tot]
+	hl, lh, hh, ll := buf[0:n2], buf[n2:2*n2], buf[2*n2:3*n2], buf[3*n2:tot]
+	lDst, hDst := tmp[0:sw*tw], tmp[sw*tw:tot]
 
 	// Horizontal: LL+HL rows into L, LH+HH rows into H.
-	if useAVX2 {
-		idwtHorizRowsAVX2(&ll[0], &hl[0], &lDst[0], sw)
-		idwtHorizRowsAVX2(&lh[0], &hh[0], &hDst[0], sw)
-		out := buf[:tw*tw]
-		idwtVerticalAVX2(&lDst[0], &hDst[0], &out[0], sw)
+	if useSIMD {
+		idwtHorizRowsSIMD(&ll[0], &hl[0], &lDst[0], sw)
+		idwtHorizRowsSIMD(&lh[0], &hh[0], &hDst[0], sw)
+		idwtVerticalSIMD(&lDst[0], &hDst[0], &buf[0], sw)
 		return
 	}
 	for y := 0; y < sw; y++ {
@@ -33,23 +40,31 @@ func idwtBlock(buf, tmp []int16, sw int) {
 	}
 
 	// Vertical: L and H rows into out in row-major order for sequential L1 cache access.
-	out := buf[:tw*tw]
-	idwtVerticalGo(lDst, hDst, out, sw)
+	idwtVerticalGo(lDst, hDst, buf, sw)
 }
 
 func idwtVerticalGo(lDst, hDst, out []int16, sw int) {
+	if sw <= 0 {
+		return
+	}
 	tw := 2 * sw
+	half := sw * tw
+	lDst, hDst, out = lDst[:half], hDst[:half], out[:2*half]
 	l0, h0, out0 := lDst[:tw], hDst[:tw], out[:tw]
 	for x := 0; x < tw; x++ {
 		out0[x] = int16(int(l0[x]) - int(h0[x]))
 	}
 	for n := 1; n < sw; n++ {
-		lRow := lDst[n*tw : (n+1)*tw]
-		hPrevRow := hDst[(n-1)*tw : n*tw]
-		hCurRow := hDst[n*tw : (n+1)*tw]
-		prevEven := out[(2*n-2)*tw : (2*n-1)*tw]
-		oddRow := out[(2*n-1)*tw : (2*n)*tw]
-		evenRow := out[(2*n)*tw : (2*n+1)*tw]
+		lRow := lDst[n*tw : (n+1)*tw : (n+1)*tw]
+		hPrevRow := hDst[(n-1)*tw : n*tw : n*tw]
+		hCurRow := hDst[n*tw : (n+1)*tw : (n+1)*tw]
+		prevEven := out[(2*n-2)*tw : (2*n-1)*tw : (2*n-1)*tw]
+		oddRow := out[(2*n-1)*tw : (2*n)*tw : (2*n)*tw]
+		evenRow := out[(2*n)*tw : (2*n+1)*tw : (2*n+1)*tw]
+		_ = hCurRow[tw-1]
+		_ = prevEven[tw-1]
+		_ = oddRow[tw-1]
+		_ = evenRow[tw-1]
 		for x := 0; x < tw; x++ {
 			hp := int(hPrevRow[x])
 			next := int16(int(lRow[x]) - ((hp + int(hCurRow[x]) + 1) >> 1))
@@ -57,9 +72,11 @@ func idwtVerticalGo(lDst, hDst, out []int16, sw int) {
 			oddRow[x] = int16((hp << 1) + ((int(prevEven[x]) + int(next)) >> 1))
 		}
 	}
-	hLast := hDst[(sw-1)*tw : sw*tw]
-	prevEven := out[(2*sw-2)*tw : (2*sw-1)*tw]
-	lastOdd := out[(2*sw-1)*tw : (2*sw)*tw]
+	hLast := hDst[(sw-1)*tw : sw*tw : sw*tw]
+	prevEven := out[(2*sw-2)*tw : (2*sw-1)*tw : (2*sw-1)*tw]
+	lastOdd := out[(2*sw-1)*tw : (2*sw)*tw : (2*sw)*tw]
+	_ = prevEven[tw-1]
+	_ = lastOdd[tw-1]
 	for x := 0; x < tw; x++ {
 		lastOdd[x] = int16((int(hLast[x]) << 1) + int(prevEven[x]))
 	}
@@ -70,6 +87,9 @@ func idwtVerticalGo(lDst, hDst, out []int16, sw int) {
 // reloading dst.
 func idwtRow(low, high, dst []int16) {
 	sw := len(low)
+	if sw == 0 {
+		return
+	}
 	high = high[:sw]
 	dst = dst[:2*sw]
 	hp := int(high[0])
@@ -78,8 +98,9 @@ func idwtRow(low, high, dst []int16) {
 	for n := 1; n < sw; n++ {
 		hc := int(high[n])
 		nextEven := int16(int(low[n]) - ((hp + hc + 1) >> 1))
-		dst[2*n-1] = int16((hp << 1) + ((int(prevEven) + int(nextEven)) >> 1))
-		dst[2*n] = nextEven
+		out := dst[2*n-1 : 2*n+1]
+		out[0] = int16((hp << 1) + ((int(prevEven) + int(nextEven)) >> 1))
+		out[1] = nextEven
 		prevEven = nextEven
 		hp = hc
 	}

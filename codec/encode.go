@@ -1,18 +1,16 @@
 package codec
 
 import (
-	"bytes"
 	"encoding/binary"
 	"unicode/utf16"
 )
 
 // Encode converts a string to UTF-16LE encoded bytes.
 func Encode(s string) []byte {
-	buf := new(bytes.Buffer)
-
-	for _, ch := range utf16.Encode([]rune(s)) {
-		_ = binary.Write(buf, binary.LittleEndian, ch)
+	u := utf16.Encode([]rune(s))
+	out := make([]byte, len(u)*2)
+	for i, ch := range u {
+		binary.LittleEndian.PutUint16(out[i*2:], ch)
 	}
-
-	return buf.Bytes()
+	return out
 }

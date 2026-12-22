@@ -6,6 +6,7 @@ package mppc
 import (
 	"encoding/binary"
 	"errors"
+	"math/bits"
 )
 
 // Compression flags (MS-RDPBCGR 2.2.9.1.2.1, compressionFlags): the type in
@@ -71,7 +72,7 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	r := bitReader{data: data, rem: len(data) * 8}
 	r.refill()
 	for r.rem >= 8 {
-		if r.nbits < 24 {
+		if r.nbits < 32 {
 			r.refill()
 		}
 		// Bit 63 is 0 => 8-bit ASCII literal; 10 + 7 bits => 0x80|v.
@@ -111,9 +112,42 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 		src := pos - offset
 		if src >= 0 && offset > 0 {
 			end := pos + length
-			for pos < end {
-				pos += copy(h[pos:end], h[src:pos])
+			dst := h[pos:end]
+			switch offset {
+			case 1:
+				b := h[src]
+				for i := range dst {
+					dst[i] = b
+				}
+			case 2:
+				if length >= 2 {
+					dst[0], dst[1] = h[src], h[src+1]
+					for copied := 2; copied < length; {
+						copied += copy(dst[copied:], dst[:copied])
+					}
+				} else {
+					dst[0] = h[src]
+				}
+			case 4:
+				if length >= 4 {
+					copy(dst[:4], h[src:pos])
+					for copied := 4; copied < length; {
+						copied += copy(dst[copied:], dst[:copied])
+					}
+				} else {
+					copy(dst, h[src:src+length])
+				}
+			default:
+				if offset >= length {
+					copy(dst, h[src:src+length])
+				} else {
+					copied := copy(dst, h[src:pos])
+					for copied < length {
+						copied += copy(dst[copied:], dst[:copied])
+					}
+				}
 			}
+			pos = end
 			continue
 		}
 		for i := 0; i < length; i++ {
@@ -137,25 +171,55 @@ func (d *Decompressor) setType(big bool) {
 
 // offset reads a copy offset, after the 11 that marks one.
 func (d *Decompressor) offset(r *bitReader) (int, bool) {
+	if r.nbits < 19 {
+		return d.offsetSlow(r)
+	}
+	if d.big {
+		p := r.buf >> 59
+		if p == 0b11111 { // 6 bits: 0–63
+			return int(r.readFast(11) & 0x3f), true
+		}
+		if p == 0b11110 { // 8 bits: 64–319
+			return int(r.readFast(13)&0xff) + 64, true
+		}
+		if p>>1 == 0b1110 { // 11 bits: 320–2367
+			return int(r.readFast(15)&0x7ff) + 320, true
+		}
+		return int(r.readFast(19)&0xffff) + 2368, true
+	}
+	p := r.buf >> 60
+	if p == 0b1111 { // 6 bits: 0–63
+		return int(r.readFast(10) & 0x3f), true
+	}
+	if p == 0b1110 { // 8 bits: 64–319
+		return int(r.readFast(12)&0xff) + 64, true
+	}
+	return int(r.readFast(16)&0x1fff) + 320, true
+}
+
+//go:noinline
+func (d *Decompressor) offsetSlow(r *bitReader) (int, bool) {
 	if r.left() < 3 {
 		return 0, false
 	}
 	if d.big {
+		p := r.peek(5)
 		switch {
-		case r.peek(5) == 0b11111: // 6 bits: 0–63
+		case p == 0b11111: // 6 bits: 0–63
 			return int(r.read(11) & 0x3f), r.ok()
-		case r.peek(5) == 0b11110: // 8 bits: 64–319
+		case p == 0b11110: // 8 bits: 64–319
 			return int(r.read(13)&0xff) + 64, r.ok()
-		case r.peek(4) == 0b1110: // 11 bits: 320–2367
+		case p>>1 == 0b1110: // 11 bits: 320–2367
 			return int(r.read(15)&0x7ff) + 320, r.ok()
 		default: // 110 + 16 bits: 2368–65535
 			return int(r.read(19)&0xffff) + 2368, r.ok()
 		}
 	}
+	p := r.peek(4)
 	switch {
-	case r.peek(4) == 0b1111: // 6 bits: 0–63
+	case p == 0b1111: // 6 bits: 0–63
 		return int(r.read(10) & 0x3f), r.ok()
-	case r.peek(4) == 0b1110: // 8 bits: 64–319
+	case p == 0b1110: // 8 bits: 64–319
 		return int(r.read(12)&0xff) + 64, r.ok()
 	default: // 110 + 13 bits: 320–8191
 		return int(r.read(16)&0x1fff) + 320, r.ok()
@@ -169,21 +233,28 @@ func matchLength(r *bitReader, big bool) (int, bool) {
 	if big {
 		maxOnes = 14 // up to 65535
 	}
-	k := 0
-	for r.read(1) == 1 {
-		k++
-		if k > maxOnes || !r.ok() {
-			return 0, false
-		}
+	if r.nbits < maxOnes+1 {
+		r.refill()
 	}
-	if !r.ok() {
+	k := bits.LeadingZeros64(^r.buf)
+	if k > maxOnes || k+1 > r.rem {
+		r.bad = true
 		return 0, false
 	}
+	r.buf <<= uint(k + 1)
+	r.nbits -= k + 1
+	r.rem -= k + 1
 	if k == 0 {
 		return 3, true
 	}
-	n := 1<<(k+1) + int(r.read(k+1))
-	return n, r.ok()
+	if k+1 > r.rem {
+		r.bad = true
+		return 0, false
+	}
+	if r.nbits < k+1 {
+		r.refill()
+	}
+	return 1<<(k+1) + int(r.readFast(k+1)), true
 }
 
 // bitReader reads bits most significant first using a 64-bit accumulator.
@@ -201,13 +272,18 @@ func (r *bitReader) left() int { return r.rem }
 func (r *bitReader) ok() bool { return !r.bad }
 
 func (r *bitReader) refill() {
-	if r.nbits <= 32 && r.pos+4 <= len(r.data) {
-		u := binary.BigEndian.Uint32(r.data[r.pos:])
-		r.buf |= uint64(u) << uint(32-r.nbits)
-		r.pos += 4
-		r.nbits += 32
+	if r.pos+8 <= len(r.data) {
+		nbytes := (64 - r.nbits) >> 3
+		r.buf |= (binary.BigEndian.Uint64(r.data[r.pos:]) >> uint(64-nbytes*8)) << uint(64-r.nbits-nbytes*8)
+		r.pos += nbytes
+		r.nbits += nbytes * 8
 		return
 	}
+	r.refillTail()
+}
+
+//go:noinline
+func (r *bitReader) refillTail() {
 	for r.nbits <= 56 && r.pos < len(r.data) {
 		r.buf |= uint64(r.data[r.pos]) << uint(56-r.nbits)
 		r.pos++

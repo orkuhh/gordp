@@ -35,7 +35,14 @@ var (
 )
 
 func (pdu *UpdatePDU) deserializeWithHdr(wire io.Reader, hdr *[3]byte) error {
-	if _, err := io.ReadFull(wire, hdr[:1]); err != nil {
+	br, isByteReader := wire.(io.ByteReader)
+	var err error
+	if isByteReader {
+		hdr[0], err = br.ReadByte()
+	} else {
+		_, err = io.ReadFull(wire, hdr[:1])
+	}
+	if err != nil {
 		return err
 	}
 	pdu.fpOutputHeader = hdr[0]
@@ -52,7 +59,12 @@ func (pdu *UpdatePDU) deserializeWithHdr(wire io.Reader, hdr *[3]byte) error {
 		return errEncryptedUnsupported
 	}
 
-	if _, err := io.ReadFull(wire, hdr[1:2]); err != nil {
+	if isByteReader {
+		hdr[1], err = br.ReadByte()
+	} else {
+		_, err = io.ReadFull(wire, hdr[1:2])
+	}
+	if err != nil {
 		return err
 	}
 	length1 := hdr[1]
@@ -60,7 +72,12 @@ func (pdu *UpdatePDU) deserializeWithHdr(wire io.Reader, hdr *[3]byte) error {
 	headerLen := uint16(2)
 
 	if length1&0x80 != 0 {
-		if _, err := io.ReadFull(wire, hdr[2:3]); err != nil {
+		if isByteReader {
+			hdr[2], err = br.ReadByte()
+		} else {
+			_, err = io.ReadFull(wire, hdr[2:3])
+		}
+		if err != nil {
 			return err
 		}
 		length = uint16(length1&0x7f)<<8 | uint16(hdr[2])
@@ -81,7 +98,7 @@ func (pdu *UpdatePDU) deserializeWithHdr(wire io.Reader, hdr *[3]byte) error {
 		pdu.Data = make([]byte, length)
 	}
 
-	_, err := io.ReadFull(wire, pdu.Data)
+	_, err = io.ReadFull(wire, pdu.Data)
 	return err
 }
 

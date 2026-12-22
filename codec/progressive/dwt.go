@@ -62,18 +62,21 @@ func idwtBlockExtrapolate(buf, tmp []int16, level uint) {
 		nH = (64 + (1 << (level - 1))) >> level
 	}
 	step := nL + nH
+	nHL := nH * nL
+	nHH := nH * nH
+	nLL := nL * nL
 
-	hl := buf[0 : nH*nL]
-	lh := buf[nH*nL : 2*nH*nL]
-	hh := buf[2*nH*nL : 2*nH*nL+nH*nH]
-	ll := buf[2*nH*nL+nH*nH : 2*nH*nL+nH*nH+nL*nL]
+	hl := buf[0:nHL]
+	lh := buf[nHL : 2*nHL]
+	hh := buf[2*nHL : 2*nHL+nHH]
+	ll := buf[2*nHL+nHH : 2*nHL+nHH+nLL]
 	l := tmp[0 : nL*step]
-	h := tmp[nL*step : (nL+nH)*step]
+	h := tmp[nL*step : step*step]
 
 	// Horizontal: LL + HL -> L, LH + HH -> H.
-	if useAVX2 {
-		idwtHorizExAVX2(&ll[0], &hl[0], &l[0], nL, nL, nH)
-		idwtHorizExAVX2(&lh[0], &hh[0], &h[0], nH, nL, nH)
+	if useSIMD {
+		idwtHorizExSIMD(&ll[0], &hl[0], &l[0], nL, nL, nH)
+		idwtHorizExSIMD(&lh[0], &hh[0], &h[0], nH, nL, nH)
 	} else {
 		for i := 0; i < nL; i++ {
 			idwtRowExtrapolate(ll[i*nL:(i+1)*nL], hl[i*nH:(i+1)*nH], l[i*step:(i+1)*step], nL, nH)
@@ -91,29 +94,44 @@ func idwtBlockExtrapolate(buf, tmp []int16, level uint) {
 // row-major for sequential L1 cache access, preserving C truncating division
 // and int16 clamping identically to idwtRowExtrapolate.
 func idwtVerticalExtrapolate(l, h, out []int16, nL, nH, step int) {
-	if useAVX2 && step >= 16 {
+	if nH <= 0 || step <= 0 {
+		return
+	}
+	if useSIMD && step >= 16 {
 		vecCols := step &^ 15
-		idwtVerticalExMidAVX2(&l[0], &h[0], &out[0], nH, step, vecCols)
+		idwtVerticalExMidSIMD(&l[0], &h[0], &out[0], nH, step, vecCols)
 		// Handle trailing scalar columns (1 column for step=17 or 33; 0 for step=64).
-		for x := vecCols; x < step; x++ {
-			out[x] = clamp16(int(l[x]) - int(h[x]))
-		}
-		for j := 0; j < nH-1; j++ {
-			lOff := (j + 1) * step
-			hpOff := j * step
-			hcOff := (j + 1) * step
-			peOff := (2 * j) * step
-			odOff := (2*j + 1) * step
-			neOff := (2*j + 2) * step
+		if vecCols < step {
+			l0, h0, out0 := l[:step], h[:step], out[:step]
 			for x := vecCols; x < step; x++ {
-				hp := int(h[hpOff+x])
-				x2 := clamp16(int(l[lOff+x]) - (hp+int(h[hcOff+x]))/2)
-				out[odOff+x] = clamp16((int(out[peOff+x])+int(x2))/2 + 2*hp)
-				out[neOff+x] = x2
+				out0[x] = clamp16(int(l0[x]) - int(h0[x]))
+			}
+			for j := 0; j < nH-1; j++ {
+				lRow := l[(j+1)*step : (j+2)*step]
+				hPrev := h[j*step : (j+1)*step]
+				hCur := h[(j+1)*step : (j+2)*step]
+				prevEven := out[(2*j)*step : (2*j+1)*step]
+				oddRow := out[(2*j+1)*step : (2*j+2)*step]
+				nextEven := out[(2*j+2)*step : (2*j+3)*step]
+				_ = lRow[step-1]
+				_ = hPrev[step-1]
+				_ = hCur[step-1]
+				_ = prevEven[step-1]
+				_ = oddRow[step-1]
+				_ = nextEven[step-1]
+				for x := vecCols; x < step; x++ {
+					hp := int(hPrev[x])
+					x2 := clamp16(int(lRow[x]) - (hp+int(hCur[x]))/2)
+					oddRow[x] = clamp16((int(prevEven[x])+int(x2))/2 + 2*hp)
+					nextEven[x] = x2
+				}
 			}
 		}
 	} else {
 		l0, h0, out0 := l[:step], h[:step], out[:step]
+		_ = l0[step-1]
+		_ = h0[step-1]
+		_ = out0[step-1]
 		for x := 0; x < step; x++ {
 			out0[x] = clamp16(int(l0[x]) - int(h0[x]))
 		}
@@ -124,6 +142,12 @@ func idwtVerticalExtrapolate(l, h, out []int16, nL, nH, step int) {
 			prevEven := out[(2*j)*step : (2*j+1)*step]
 			oddRow := out[(2*j+1)*step : (2*j+2)*step]
 			nextEven := out[(2*j+2)*step : (2*j+3)*step]
+			_ = lRow[step-1]
+			_ = hPrev[step-1]
+			_ = hCur[step-1]
+			_ = prevEven[step-1]
+			_ = oddRow[step-1]
+			_ = nextEven[step-1]
 			for x := 0; x < step; x++ {
 				hp := int(hPrev[x])
 				x2 := clamp16(int(lRow[x]) - (hp+int(hCur[x]))/2)
@@ -136,8 +160,11 @@ func idwtVerticalExtrapolate(l, h, out []int16, nL, nH, step int) {
 	base := 2 * (nH - 1)
 	prevEven := out[base*step : (base+1)*step]
 	hLast := h[(nH-1)*step : nH*step]
+	_ = prevEven[step-1]
+	_ = hLast[step-1]
 	if nL <= nH {
 		oddRow := out[(base+1)*step : (base+2)*step]
+		_ = oddRow[step-1]
 		for x := 0; x < step; x++ {
 			oddRow[x] = clamp16(int(prevEven[x]) + 2*int(hLast[x]))
 		}
@@ -147,6 +174,9 @@ func idwtVerticalExtrapolate(l, h, out []int16, nL, nH, step int) {
 		lLast := l[nH*step : (nH+1)*step]
 		oddRow := out[(base+1)*step : (base+2)*step]
 		evenRow := out[(base+2)*step : (base+3)*step]
+		_ = lLast[step-1]
+		_ = oddRow[step-1]
+		_ = evenRow[step-1]
 		for x := 0; x < step; x++ {
 			hl := int(hLast[x])
 			x0 := clamp16(int(lLast[x]) - hl)
@@ -160,6 +190,11 @@ func idwtVerticalExtrapolate(l, h, out []int16, nL, nH, step int) {
 	oddRow1 := out[(base+1)*step : (base+2)*step]
 	evenRow := out[(base+2)*step : (base+3)*step]
 	oddRow2 := out[(base+3)*step : (base+4)*step]
+	_ = lPen[step-1]
+	_ = lLast[step-1]
+	_ = oddRow1[step-1]
+	_ = evenRow[step-1]
+	_ = oddRow2[step-1]
 	for x := 0; x < step; x++ {
 		hl := int(hLast[x])
 		x0 := clamp16(int(lPen[x]) - hl/2)
@@ -172,6 +207,9 @@ func idwtVerticalExtrapolate(l, h, out []int16, nL, nH, step int) {
 // idwtRowExtrapolate is the unit-stride horizontal progressive_rfx_idwt_x pass:
 // nL low and nH high samples (nL is nH+1 or nH+2) into nL+nH samples.
 func idwtRowExtrapolate(low, high, dst []int16, nL, nH int) {
+	if nH <= 0 || nL <= 0 {
+		return
+	}
 	low = low[:nL]
 	high = high[:nH]
 	dst = dst[:nL+nH]

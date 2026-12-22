@@ -241,9 +241,9 @@ func TestIntoAPIsPreserveStridePadding(t *testing.T) {
 	}
 }
 
-func TestPlanarDeltaRLEAVX2MatchesScalar(t *testing.T) {
-	if !useAVX2 {
-		t.Skip("AVX2 not available")
+func TestPlanarDeltaRLESIMDMatchesScalar(t *testing.T) {
+	if !useSIMD {
+		t.Skip("SIMD not available")
 	}
 	rng := rand.New(rand.NewSource(707))
 	for _, w := range []int{1, 2, 7, 15, 16, 17, 31, 32, 47, 48, 63, 64, 65, 80, 127, 128, 193} {
@@ -262,7 +262,7 @@ func TestPlanarDeltaRLEAVX2MatchesScalar(t *testing.T) {
 		got := make([]byte, w*h)
 		nGot, errGot := planarDecodePlaneRLE(rle, got, w, h)
 		if errGot != nil {
-			t.Fatalf("w=%d h=%d AVX2 err: %v", w, h, errGot)
+			t.Fatalf("w=%d h=%d SIMD err: %v", w, h, errGot)
 		}
 		if nGot != len(rle) || !bytes.Equal(got, plane) {
 			t.Fatalf("w=%d h=%d round-trip mismatch (n=%d/%d)", w, h, nGot, len(rle))
@@ -273,6 +273,131 @@ func TestPlanarDeltaRLEAVX2MatchesScalar(t *testing.T) {
 				t.Fatalf("w=%d h=%d truncated stream succeeded", w, h)
 			}
 		}
+	}
+}
+
+func TestYCoCgAndPlanarRGB_SIMDMatchesReference(t *testing.T) {
+	if !useSIMD {
+		t.Skip("SIMD not available")
+	}
+	rng := rand.New(rand.NewSource(2026))
+	widths := []int{0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 1920}
+	for _, w := range widths {
+		n16 := w >> 4
+		y0 := make([]byte, w)
+		y1 := make([]byte, w)
+		cw := (w + 1) >> 1
+		co420 := make([]byte, cw)
+		cg420 := make([]byte, cw)
+		co444 := make([]byte, w)
+		cg444 := make([]byte, w)
+		r := make([]byte, w)
+		g := make([]byte, w)
+		b := make([]byte, w)
+		rng.Read(y0)
+		rng.Read(y1)
+		rng.Read(co420)
+		rng.Read(cg420)
+		rng.Read(co444)
+		rng.Read(cg444)
+		rng.Read(r)
+		rng.Read(g)
+		rng.Read(b)
+
+		// planarRGBRowOpaqueSIMD
+		gotRGB := make([]byte, w*4)
+		wantRGB := make([]byte, w*4)
+		for x := range n16 << 4 {
+			wantRGB[x*4+0] = r[x]
+			wantRGB[x*4+1] = g[x]
+			wantRGB[x*4+2] = b[x]
+			wantRGB[x*4+3] = 255
+		}
+		if n16 > 0 {
+			planarRGBRowOpaqueSIMD(&r[0], &g[0], &b[0], &gotRGB[0], n16)
+		}
+		if !bytes.Equal(gotRGB, wantRGB) {
+			t.Fatalf("planarRGBRowOpaqueSIMD w=%d mismatch", w)
+		}
+
+		for _, shift := range []uint{0, 1, 2, 3, 4, 5, 6} {
+			shift8 := uint64(8 + shift)
+			for _, swapRB := range []int{0, 1} {
+				refPx := func(yv, cov, cgv byte) (byte, byte, byte) {
+					yy := 512 + int(yv)
+					co := int(int8(cov << shift))
+					cg := int(int8(cgv << shift))
+					if swapRB != 0 {
+						return nsClampLUT[uint(yy-co-cg)&1023], nsClampLUT[uint(yy+cg)&1023], nsClampLUT[uint(yy+co-cg)&1023]
+					}
+					return nsClampLUT[uint(yy+co-cg)&1023], nsClampLUT[uint(yy+cg)&1023], nsClampLUT[uint(yy-co-cg)&1023]
+				}
+
+				got0 := make([]byte, w*4)
+				got1 := make([]byte, w*4)
+				want0 := make([]byte, w*4)
+				want1 := make([]byte, w*4)
+				for x := range n16 << 4 {
+					cr, cg, cb := refPx(y0[x], co420[x>>1], cg420[x>>1])
+					want0[x*4+0], want0[x*4+1], want0[x*4+2], want0[x*4+3] = cr, cg, cb, 255
+					cr, cg, cb = refPx(y1[x], co420[x>>1], cg420[x>>1])
+					want1[x*4+0], want1[x*4+1], want1[x*4+2], want1[x*4+3] = cr, cg, cb, 255
+				}
+				if n16 > 0 {
+					yCoCg420RowOpaqueSIMD(&y0[0], &co420[0], &cg420[0], &got0[0], n16, shift8, swapRB)
+				}
+				if !bytes.Equal(got0, want0) {
+					t.Fatalf("yCoCg420RowOpaqueSIMD w=%d shift=%d swap=%d mismatch", w, shift, swapRB)
+				}
+				clear(got0)
+				if n16 > 0 {
+					yCoCg420Row2OpaqueSIMD(&y0[0], &y1[0], &co420[0], &cg420[0], &got0[0], &got1[0], n16, shift8, swapRB)
+				}
+				if !bytes.Equal(got0, want0) || !bytes.Equal(got1, want1) {
+					t.Fatalf("yCoCg420Row2OpaqueSIMD w=%d shift=%d swap=%d mismatch", w, shift, swapRB)
+				}
+
+				got444 := make([]byte, w*4)
+				want444 := make([]byte, w*4)
+				for x := range n16 << 4 {
+					cr, cg, cb := refPx(y0[x], co444[x], cg444[x])
+					want444[x*4+0], want444[x*4+1], want444[x*4+2], want444[x*4+3] = cr, cg, cb, 255
+				}
+				if n16 > 0 {
+					yCoCg444RowOpaqueSIMD(&y0[0], &co444[0], &cg444[0], &got444[0], n16, shift8, swapRB)
+				}
+				if !bytes.Equal(got444, want444) {
+					t.Fatalf("yCoCg444RowOpaqueSIMD w=%d shift=%d swap=%d mismatch", w, shift, swapRB)
+				}
+			}
+		}
+	}
+
+	// Verify explicit 0 and negative count guards do not touch dst.
+	sentinel := bytes.Repeat([]byte{0xCC}, 64)
+	dst := bytes.Clone(sentinel)
+	buf := make([]byte, 64)
+	for _, n := range []int{0, -1, -16} {
+		yCoCg420RowOpaqueSIMD(&buf[0], &buf[0], &buf[0], &dst[0], n, 8, 0)
+		yCoCg420Row2OpaqueSIMD(&buf[0], &buf[0], &buf[0], &buf[0], &dst[0], &dst[0], n, 8, 0)
+		yCoCg444RowOpaqueSIMD(&buf[0], &buf[0], &buf[0], &dst[0], n, 8, 0)
+		planarRGBRowOpaqueSIMD(&buf[0], &buf[0], &buf[0], &dst[0], n)
+		bgra32ToRGBASIMD(&buf[0], &dst[0], n)
+		bgr24ToRGBASIMD(&buf[0], &dst[0], n)
+		rgb565ToRGBASIMD(&buf[0], &dst[0], n)
+		rgb555ToRGBASIMD(&buf[0], &dst[0], n)
+		if !bytes.Equal(dst, sentinel) {
+			t.Fatalf("SIMD kernel mutated dst for count=%d", n)
+		}
+	}
+	if n := planarDecodeDeltaRowsSIMD(&buf[0], 0, &dst[0], 0, 1, &planarCtrlLUT[0].run, &planarZigZagLUT[0]); n != 0 {
+		t.Fatalf("planarDecodeDeltaRowsSIMD(w=0) = %d, want 0", n)
+	}
+	if n := planarDecodeDeltaRowsSIMD(&buf[0], 0, &dst[0], 16, 0, &planarCtrlLUT[0].run, &planarZigZagLUT[0]); n != 0 {
+		t.Fatalf("planarDecodeDeltaRowsSIMD(rows=0) = %d, want 0", n)
+	}
+	if n := planarDecodeDeltaRowsSIMD(&buf[0], -1, &dst[0], 16, 1, &planarCtrlLUT[0].run, &planarZigZagLUT[0]); n != -1 {
+		t.Fatalf("planarDecodeDeltaRowsSIMD(srcLen=-1) = %d, want -1", n)
 	}
 }
 

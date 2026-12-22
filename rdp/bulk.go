@@ -13,6 +13,8 @@ import (
 // PDU's body comes after (TS_SHAREDATAHEADER).
 const shareDataHeaderLen = 18
 
+const maxDecompressBufRetain = 256 << 10
+
 // decompressData returns a slow-path PDU of the I/O channel with its body
 // decompressed, if it's a data PDU compressed, and as it was otherwise.
 func (c *Client) decompressData(data []byte) ([]byte, error) {
@@ -29,9 +31,18 @@ func (c *Client) decompressData(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("slow-path PDU (flags %#x, %d bytes): %w", flags, len(data)-shareDataHeaderLen, err)
 	}
-	out := make([]byte, shareDataHeaderLen, shareDataHeaderLen+len(body))
-	copy(out, data)
-	out = append(out, body...)
+	need := shareDataHeaderLen + len(body)
+	var out []byte
+	if cap(c.slowOutBuf) >= need {
+		out = c.slowOutBuf[:need]
+	} else {
+		out = make([]byte, need)
+		if need <= maxDecompressBufRetain {
+			c.slowOutBuf = out
+		}
+	}
+	copy(out[:shareDataHeaderLen], data[:shareDataHeaderLen])
+	copy(out[shareDataHeaderLen:], body)
 	le.PutUint16(out, uint16(min(len(out), 0xffff))) // #nosec G115 -- capped
 	out[15] = 0
 	le.PutUint16(out[16:], 0)

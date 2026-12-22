@@ -16,11 +16,17 @@ func DebugEnabled() bool {
 	return debugEnabled
 }
 
+//go:noinline
+func debugf(format string, args ...any) {
+	std.Printf("[DEBUG] "+format, args...)
+}
+
 // Debug logs a debug message when RDP debug logging is enabled.
 func Debug(format string, args ...any) {
-	if debugEnabled {
-		std.Printf("[DEBUG] "+format, args...)
+	if !debugEnabled {
+		return
 	}
+	debugf(format, args...)
 }
 
 // Info logs an info message.

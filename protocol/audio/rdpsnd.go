@@ -299,22 +299,18 @@ func (w *WaveInfoPDU) Deserialize(data []byte) error {
 	if len(data) < 12 {
 		return fmt.Errorf("wave info too short")
 	}
-	r := bytes.NewReader(data)
-	if err := binary.Read(r, binary.LittleEndian, &w.Timestamp); err != nil {
-		return err
+	_ = data[11]
+	w.Timestamp = binary.LittleEndian.Uint16(data[0:2])
+	w.FormatNo = binary.LittleEndian.Uint16(data[2:4])
+	w.BlockNo = data[4]
+	copy(w.Padding[:], data[5:8])
+	if cap(w.InitialData) >= 4 {
+		w.InitialData = w.InitialData[:4]
+	} else {
+		w.InitialData = make([]byte, 4)
 	}
-	if err := binary.Read(r, binary.LittleEndian, &w.FormatNo); err != nil {
-		return err
-	}
-	if err := binary.Read(r, binary.LittleEndian, &w.BlockNo); err != nil {
-		return err
-	}
-	if _, err := io.ReadFull(r, w.Padding[:]); err != nil {
-		return err
-	}
-	w.InitialData = make([]byte, 4)
-	_, err := io.ReadFull(r, w.InitialData)
-	return err
+	copy(w.InitialData, data[8:12])
+	return nil
 }
 
 // Wave2PDU represents SNDC_WAVE2 (simplified wave PDU).
@@ -334,28 +330,18 @@ func (w *Wave2PDU) Deserialize(data []byte) error {
 	if len(data) < 12 {
 		return fmt.Errorf("wave2 PDU too short")
 	}
-	r := bytes.NewReader(data)
-	if err := binary.Read(r, binary.LittleEndian, &w.Timestamp); err != nil {
-		return err
-	}
-	if err := binary.Read(r, binary.LittleEndian, &w.FormatNo); err != nil {
-		return err
-	}
-	if err := binary.Read(r, binary.LittleEndian, &w.BlockNo); err != nil {
-		return err
-	}
-	if _, err := io.ReadFull(r, w.Padding[:]); err != nil {
-		return err
-	}
-	if err := binary.Read(r, binary.LittleEndian, &w.DataSize); err != nil {
-		return err
-	}
+	_ = data[11]
+	w.Timestamp = binary.LittleEndian.Uint16(data[0:2])
+	w.FormatNo = binary.LittleEndian.Uint16(data[2:4])
+	w.BlockNo = data[4]
+	copy(w.Padding[:], data[5:8])
+	w.DataSize = binary.LittleEndian.Uint32(data[8:12])
 
 	remaining := len(data) - 12
 	if remaining > 0 {
 		w.Data = make([]byte, remaining)
-		_, err := io.ReadFull(r, w.Data)
-		return err
+		copy(w.Data, data[12:])
+		return nil
 	}
 	w.Data = nil
 	return nil

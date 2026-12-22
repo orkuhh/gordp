@@ -18,8 +18,8 @@ import "encoding/binary"
 func yCbCrToRGBA(y, cb, cr []int16, out []byte) {
 	y, cb, cr = y[:TilePixels], cb[:TilePixels], cr[:TilePixels]
 	out = out[:TileRGBASize]
-	if useAVX2 {
-		yCbCrToRGBAAVX2(&y[0], &cb[0], &cr[0], &out[0])
+	if useSIMD {
+		yCbCrToRGBASIMD(&y[0], &cb[0], &cr[0], &out[0])
 		return
 	}
 	yCbCrToRGBAGo(y, cb, cr, out)
