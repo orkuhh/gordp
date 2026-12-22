@@ -318,32 +318,6 @@ var (
 	}
 )
 
-// writeFgBgImage writes a foreground/background image using the given pixel format
-func writeFgBgImage[T uint8 | uint16 | uint32](pf PixelFormat[T], dest []byte, destIdx int, rowDelta int, bitmask byte, fgPel T, cBits int, firstLine bool) int {
-	bpp := pf.BytesPerPixel
-	for i := 0; i < cBits && i < 8; i++ {
-		if destIdx+bpp-1 >= len(dest) {
-			break
-		}
-		if firstLine {
-			if bitmask&FgBgBitmasks[i] != 0 {
-				pf.WritePixel(dest, destIdx, fgPel)
-			} else {
-				pf.WritePixel(dest, destIdx, 0)
-			}
-		} else {
-			xorPixel := pf.ReadPixel(dest, destIdx-rowDelta)
-			if bitmask&FgBgBitmasks[i] != 0 {
-				pf.WritePixel(dest, destIdx, xorPixel^fgPel)
-			} else {
-				pf.WritePixel(dest, destIdx, xorPixel)
-			}
-		}
-		destIdx += bpp
-	}
-	return destIdx
-}
-
 // RLEDecompress decompresses RLE-encoded bitmap data using the specified
 // pixel format (MS-RDPBCGR 2.2.9.1.1.3.1.2.4). It reports false for data
 // that ends inside an order, as FreeRDP's decoder does: a truncated
@@ -1485,24 +1459,45 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 	return d, true
 }
 
-func ReadPixel16(data []byte, idx int) uint16     { return Pixel16.ReadPixel(data, idx) }
+// ReadPixel16 reads a little-endian 16-bit pixel from data at idx.
+func ReadPixel16(data []byte, idx int) uint16 { return Pixel16.ReadPixel(data, idx) }
+
+// WritePixel16 writes a little-endian 16-bit pixel p to data at idx.
 func WritePixel16(data []byte, idx int, p uint16) { Pixel16.WritePixel(data, idx, p) }
-func ReadPixel24(data []byte, idx int) uint32     { return Pixel24.ReadPixel(data, idx) }
+
+// ReadPixel24 reads a little-endian 24-bit pixel from data at idx.
+func ReadPixel24(data []byte, idx int) uint32 { return Pixel24.ReadPixel(data, idx) }
+
+// WritePixel24 writes a little-endian 24-bit pixel p to data at idx.
 func WritePixel24(data []byte, idx int, p uint32) { Pixel24.WritePixel(data, idx, p) }
-func ReadPixel32(data []byte, idx int) uint32     { return Pixel32.ReadPixel(data, idx) }
+
+// ReadPixel32 reads a little-endian 32-bit pixel from data at idx.
+func ReadPixel32(data []byte, idx int) uint32 { return Pixel32.ReadPixel(data, idx) }
+
+// WritePixel32 writes a little-endian 32-bit pixel p to data at idx.
 func WritePixel32(data []byte, idx int, p uint32) { Pixel32.WritePixel(data, idx, p) }
+
+// RLEDecompress8 decompresses 8-bit RLE-encoded bitmap data into dest.
 func RLEDecompress8(src, dest []byte, rowDelta int) bool {
 	return RLEDecompress(Pixel8, src, dest, rowDelta)
 }
+
+// RLEDecompress15 decompresses 15-bit RLE-encoded bitmap data into dest.
 func RLEDecompress15(src, dest []byte, rowDelta int) bool {
 	return RLEDecompress(Pixel15, src, dest, rowDelta)
 }
+
+// RLEDecompress16 decompresses 16-bit RLE-encoded bitmap data into dest.
 func RLEDecompress16(src, dest []byte, rowDelta int) bool {
 	return RLEDecompress(Pixel16, src, dest, rowDelta)
 }
+
+// RLEDecompress24 decompresses 24-bit RLE-encoded bitmap data into dest.
 func RLEDecompress24(src, dest []byte, rowDelta int) bool {
 	return RLEDecompress(Pixel24, src, dest, rowDelta)
 }
+
+// RLEDecompress32 decompresses 32-bit RLE-encoded bitmap data into dest.
 func RLEDecompress32(src, dest []byte, rowDelta int) bool {
 	return RLEDecompress(Pixel32, src, dest, rowDelta)
 }

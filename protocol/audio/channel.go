@@ -26,6 +26,7 @@ type ChannelPDUHeader struct {
 	Flags  uint32 // Channel flags
 }
 
+// Serialize encodes the virtual channel PDU header to wire format.
 func (h *ChannelPDUHeader) Serialize() []byte {
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint32(buf[0:4], h.Length)
@@ -33,6 +34,7 @@ func (h *ChannelPDUHeader) Serialize() []byte {
 	return buf
 }
 
+// Deserialize decodes the virtual channel PDU header from wire format.
 func (h *ChannelPDUHeader) Deserialize(r io.Reader) error {
 	if err := binary.Read(r, binary.LittleEndian, &h.Length); err != nil {
 		return fmt.Errorf("channel header length: %w", err)

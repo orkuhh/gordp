@@ -24,16 +24,6 @@ var nsClampLUT = func() (t [1024]byte) {
 	return
 }()
 
-func clampByteNS(v int) byte {
-	if v < 0 {
-		return 0
-	}
-	if v > 255 {
-		return 255
-	}
-	return byte(v)
-}
-
 var nsScratchPool = sync.Pool{
 	New: func() any { return &[]byte{} },
 }

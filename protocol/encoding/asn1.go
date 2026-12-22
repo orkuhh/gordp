@@ -19,12 +19,16 @@ const (
 
 // ASN.1 tag constants
 const (
-	TagMask           uint8 = 0x1F
-	TagBoolean        uint8 = 0x01
-	TagInteger        uint8 = 0x02
-	TagBitString      uint8 = 0x03
-	TagOctetString    uint8 = 0x04
-	TagObjectIdenfier uint8 = 0x06
+	TagMask             uint8 = 0x1F
+	TagBoolean          uint8 = 0x01
+	TagInteger          uint8 = 0x02
+	TagBitString        uint8 = 0x03
+	TagOctetString      uint8 = 0x04
+	TagObjectIdentifier uint8 = 0x06
+	// TagObjectIdenfier is a misspelled alias for TagObjectIdentifier.
+	//
+	// Deprecated: Use TagObjectIdentifier instead.
+	TagObjectIdenfier uint8 = TagObjectIdentifier
 	TagEnumerated     uint8 = 0x0A
 	TagSequence       uint8 = 0x10
 	TagSequenceOf     uint8 = 0x10

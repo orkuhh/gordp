@@ -6,6 +6,7 @@ import (
 	"io"
 )
 
+// Protocol reads Fast-Path Update PDUs from an underlying io.ReadWriter.
 type Protocol struct {
 	conn io.ReadWriter
 
@@ -14,6 +15,7 @@ type Protocol struct {
 	updatePDUData []byte
 }
 
+// New creates a new Fast-Path Protocol reading from conn.
 func New(conn io.ReadWriter) *Protocol {
 	return &Protocol{
 		conn: conn,

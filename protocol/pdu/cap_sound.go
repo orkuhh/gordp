@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -20,10 +19,8 @@ func NewSoundCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *SoundCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.SoundFlags)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0))
-
-	return buf.Bytes()
+	var out [4]byte
+	binary.LittleEndian.PutUint16(out[0:2], s.SoundFlags)
+	// out[2:4] padding (zeroed)
+	return out[:]
 }

@@ -58,41 +58,34 @@ func (h *Header) Deserialize(b byte) {
 	h.Cmd = (b >> 4) & 0x0F
 }
 
-// CapsPDU represents DYNVC_CAPS (MS-RDPEDYC 2.2.1.1)
+// CapsPDU represents DYNVC_CAPS (MS-RDPEDYC 2.2.1.1).
 type CapsPDU struct {
 	Version uint16
 }
 
-// Serialize encodes CapsPDU to wire format
+// Serialize encodes CapsPDU to wire format.
 func (c *CapsPDU) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	// Header: CbChID=0, Sp=0 (pad), Cmd=CmdCapability
+	var out [4]byte
+	// Header: CbChID=0, Sp=0 (pad), Cmd=CmdCapability.
 	header := Header{CbChID: 0, Sp: 0, Cmd: CmdCapability}
-	buf.WriteByte(header.Serialize())
-	buf.WriteByte(0) // Pad
-
-	_ = binary.Write(buf, binary.LittleEndian, c.Version)
-	return buf.Bytes()
+	out[0] = header.Serialize()
+	out[1] = 0 // Pad
+	binary.LittleEndian.PutUint16(out[2:4], c.Version)
+	return out[:]
 }
 
-// Deserialize decodes CapsPDU from wire format
+// Deserialize decodes CapsPDU from wire format.
 func (c *CapsPDU) Deserialize(r io.Reader) error {
-	var headerByte, pad byte
-	if err := binary.Read(r, binary.LittleEndian, &headerByte); err != nil {
-		return fmt.Errorf("drdynvc: caps header: %w", err)
+	var buf [4]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return fmt.Errorf("drdynvc: caps pdu: %w", err)
 	}
 	var header Header
-	header.Deserialize(headerByte)
+	header.Deserialize(buf[0])
 	if header.Cmd != CmdCapability {
 		return fmt.Errorf("drdynvc: unexpected caps command 0x%02x", header.Cmd)
 	}
-	if err := binary.Read(r, binary.LittleEndian, &pad); err != nil {
-		return fmt.Errorf("drdynvc: caps pad: %w", err)
-	}
-	if err := binary.Read(r, binary.LittleEndian, &c.Version); err != nil {
-		return fmt.Errorf("drdynvc: caps version: %w", err)
-	}
+	c.Version = binary.LittleEndian.Uint16(buf[2:4])
 	return nil
 }
 

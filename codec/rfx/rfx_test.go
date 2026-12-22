@@ -534,3 +534,25 @@ func BenchmarkFrame510Tiles(b *testing.B) {
 		}
 	}
 }
+
+func TestParseMessageAndNilContext(t *testing.T) {
+	var nilCtx *Context
+	if _, err := nilCtx.ParseMessage(sampleHeader); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("nil (*Context).ParseMessage: got %v, want ErrNilContext", err)
+	}
+	if _, err := ParseRFXMessage(sampleHeader, nil); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("ParseRFXMessage(nil): got %v, want ErrNilContext", err)
+	}
+	ctx := NewContext()
+	if _, err := ctx.ParseMessage(sampleHeader); err != nil {
+		t.Fatalf("ParseMessage(header): %v", err)
+	}
+	frame, err := ctx.ParseMessage(sampleData)
+	if err != nil {
+		t.Fatalf("ParseMessage(data): %v", err)
+	}
+	if len(frame.Tiles) != 1 {
+		t.Fatalf("got %d tiles, want 1", len(frame.Tiles))
+	}
+	checkSampleTile(t, frame.Tiles[0])
+}

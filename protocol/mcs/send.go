@@ -8,6 +8,7 @@ import (
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// ClientSendDataRequest represents an MCS Send Data Request PDU (T.125).
 type ClientSendDataRequest struct {
 	Initiator uint16
 	ChannelId uint16
@@ -26,6 +27,7 @@ func encodeSendDataHeader(dst []byte, userID, channelID uint16, payloadLen int) 
 	return 6
 }
 
+// Serialize encodes the Send Data Request PDU to wire format.
 func (d *ClientSendDataRequest) Serialize() []byte {
 	if d.Initiator < 1001 {
 		return nil
@@ -40,6 +42,7 @@ func (d *ClientSendDataRequest) Serialize() []byte {
 	return out
 }
 
+// Deserialize decodes the Send Data Request header from wire format.
 func (d *ClientSendDataRequest) Deserialize(wire io.Reader) error {
 	var err error
 
@@ -75,6 +78,7 @@ type fixedHeaderSender interface {
 	SendFixedHeaders(mcsHdr [8]byte, mcsLen int, extraHdr [18]byte, extraLen int, payload []byte) error
 }
 
+// Send transmits pduData on channelID as an MCS Send Data Request.
 func (p *Protocol) Send(userID, channelID uint16, pduData []byte) error {
 	if userID < 1001 {
 		return fmt.Errorf("client MCS send data request: invalid user ID %d", userID)

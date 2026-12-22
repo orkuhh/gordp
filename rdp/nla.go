@@ -3,6 +3,8 @@ package rdp
 import (
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +13,6 @@ import (
 	"time"
 
 	"github.com/orkuhh/gordp/auth"
-	"github.com/orkuhh/gordp/logging"
 )
 
 // maxNLAMessageSize is the maximum size for NLA/CredSSP messages (64KB)
@@ -67,15 +68,37 @@ func (c *Client) StartNLA() error {
 	if closed || conn == nil {
 		return net.ErrClosed
 	}
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	restoreDeadline := c.applyPhaseDeadline(conn, 30*time.Second)
+	defer restoreDeadline()
 
 	// Parse domain from username if present (DOMAIN\user or user@domain)
 	domain, user := c.parseDomainUser()
-	logging.Debug("NLA: Authenticating user")
+	c.mu.RLock()
+	workstation := c.workstation
+	useCBT := c.useChannelBinding
+	c.mu.RUnlock()
+	c.logDebug("NLA: Authenticating user")
 
 	// Create NTLMv2 context
 	ntlmCtx := auth.NewNTLMv2(domain, user, c.password)
+	if workstation != "" {
+		ntlmCtx.SetWorkstation(workstation)
+	}
+	if useCBT {
+		tlsConn, ok := conn.(*tls.Conn)
+		if !ok {
+			return errors.New("NLA: channel binding requires a TLS connection")
+		}
+		state := tlsConn.ConnectionState()
+		if len(state.PeerCertificates) == 0 {
+			return errors.New("NLA: channel binding requires a peer certificate")
+		}
+		cbt, err := auth.ComputeTLSServerEndPointCBT(state.PeerCertificates[0].Raw)
+		if err != nil {
+			return fmt.Errorf("NLA: compute channel binding token: %w", err)
+		}
+		ntlmCtx.SetChannelBindings(cbt)
+	}
 
 	// Generate client nonce (32 bytes) - required for version 5+
 	clientNonce := make([]byte, 32)
@@ -90,20 +113,20 @@ func (c *Client) StartNLA() error {
 	if _, err := conn.Write(tsReq); err != nil {
 		return fmt.Errorf("NLA: failed to send negotiate message: %w", err)
 	}
-	logging.Debug("NLA: Sent negotiate message (%d bytes)", len(tsReq))
+	c.logDebug("NLA: Sent negotiate message (%d bytes)", len(tsReq))
 
 	// Step 2: Receive server challenge (with size limit)
 	resp, err := readNLAMessage(conn, maxNLAMessageSize)
 	if err != nil {
 		return fmt.Errorf("NLA: failed to read challenge: %w", err)
 	}
-	logging.Debug("NLA: Received challenge (%d bytes)", len(resp))
+	c.logDebug("NLA: Received challenge (%d bytes)", len(resp))
 
 	tsResp, err := auth.DecodeTSRequest(resp)
 	if err != nil {
 		return fmt.Errorf("NLA: failed to decode challenge: %w", err)
 	}
-	logging.Debug("NLA: Server version=%d, errorCode=%d", tsResp.Version, tsResp.ErrorCode)
+	c.logDebug("NLA: Server version=%d, errorCode=%d", tsResp.Version, tsResp.ErrorCode)
 	if tsResp.ErrorCode != 0 {
 		return nlaError(tsResp.ErrorCode)
 	}
@@ -115,7 +138,7 @@ func (c *Client) StartNLA() error {
 		return fmt.Errorf("NLA: unsupported CredSSP version %d", negotiatedVersion)
 	}
 	bindingNonce := auth.CredSSPBindingNonce(tsResp, clientNonce)
-	logging.Debug("NLA: Using CredSSP binding nonce len=%d (serverNonce=%t)", len(bindingNonce), len(tsResp.ServerNonce) > 0)
+	c.logDebug("NLA: Using CredSSP binding nonce len=%d (serverNonce=%t)", len(bindingNonce), len(tsResp.ServerNonce) > 0)
 
 	if len(tsResp.NegoTokens) == 0 {
 		return errors.New("NLA: no challenge token received from server")
@@ -132,20 +155,20 @@ func (c *Client) StartNLA() error {
 	if err != nil {
 		return fmt.Errorf("NLA: failed to get TLS public key: %w", err)
 	}
-	logging.Debug("NLA: Got TLS SubjectPublicKey (%d bytes)", len(pubKey))
+	c.logDebug("NLA: Got TLS SubjectPublicKey (%d bytes)", len(pubKey))
 
 	// For version 5+, compute hash-based pubKeyAuth using negotiatedVersion.
 	var pubKeyData []byte
 	if negotiatedVersion >= 5 {
 		pubKeyData = auth.ComputeClientPubKeyAuth(negotiatedVersion, pubKey, bindingNonce)
-		logging.Debug("NLA: Using version %d hash-based pubKeyAuth", negotiatedVersion)
+		c.logDebug("NLA: Using version %d hash-based pubKeyAuth", negotiatedVersion)
 	} else {
 		pubKeyData = pubKey
-		logging.Debug("NLA: Using version %d raw pubKey", negotiatedVersion)
+		c.logDebug("NLA: Using version %d raw pubKey", negotiatedVersion)
 	}
 
 	encryptedPubKey := ntlmSec.GssEncrypt(pubKeyData)
-	logging.Debug("NLA: Encrypted pubKeyAuth len=%d", len(encryptedPubKey))
+	c.logDebug("NLA: Encrypted pubKeyAuth len=%d", len(encryptedPubKey))
 
 	// Send authenticate message with encrypted public key and optional client nonce.
 	// clientNonce is a version 5+ field and should only be sent when negotiated.
@@ -157,14 +180,14 @@ func (c *Client) StartNLA() error {
 	if _, err := conn.Write(tsReq); err != nil {
 		return fmt.Errorf("NLA: failed to send authenticate message: %w", err)
 	}
-	logging.Debug("NLA: Sent authenticate message (%d bytes)", len(tsReq))
+	c.logDebug("NLA: Sent authenticate message (%d bytes)", len(tsReq))
 
 	// Step 4: Receive public key verification from server (with size limit)
 	resp, err = readNLAMessage(conn, maxNLAMessageSize)
 	if err != nil {
 		return fmt.Errorf("NLA: failed to read public key response: %w", err)
 	}
-	logging.Debug("NLA: Received public key response (%d bytes)", len(resp))
+	c.logDebug("NLA: Received public key response (%d bytes)", len(resp))
 
 	tsResp, err = auth.DecodeTSRequest(resp)
 	if err != nil {
@@ -183,22 +206,22 @@ func (c *Client) StartNLA() error {
 	if len(tsResp.PubKeyAuth) == 0 {
 		return errors.New("NLA: the server did not prove its identity (no pubKeyAuth)")
 	}
-	decryptedPubKeyAuth := ntlmSec.GssDecrypt(tsResp.PubKeyAuth)
-	if decryptedPubKeyAuth == nil {
-		return errors.New("NLA: failed to decrypt server pubKeyAuth")
+	decryptedPubKeyAuth, err := ntlmSec.Unseal(tsResp.PubKeyAuth)
+	if err != nil {
+		return fmt.Errorf("NLA: failed to decrypt server pubKeyAuth: %w", err)
 	}
 	// Verify using the negotiated CredSSP version (so Step 4 cannot downgrade v5+ hash binding).
 	if !auth.VerifyServerPubKeyAuth(negotiatedVersion, decryptedPubKeyAuth, pubKey, bindingNonce) {
 		return errors.New("NLA: server pubKeyAuth verification failed")
 	}
-	logging.Debug("NLA: Server pubKeyAuth verified successfully")
+	c.logDebug("NLA: Server pubKeyAuth verified successfully")
 
 	// Step 5: Send credentials
 	// Per MS-CSSP, TSPasswordCreds MUST be UTF-16LE encoded
 	domainBytes, userBytes, passBytes := ntlmCtx.GetCredSSPCredentials()
 	credentials := auth.EncodeCredentials(domainBytes, userBytes, passBytes)
 	encryptedCreds := ntlmSec.GssEncrypt(credentials)
-	logging.Debug("NLA: Sending encrypted credentials")
+	c.logDebug("NLA: Sending encrypted credentials")
 
 	tsReq = auth.EncodeTSRequestWithVersion(negotiatedVersion, nil, encryptedCreds, nil, nil)
 	if _, err := conn.Write(tsReq); err != nil {
@@ -208,29 +231,37 @@ func (c *Client) StartNLA() error {
 	// MCS Connect Initial; one refusing them answers with a TSRequest's
 	// errorCode, which basicSettingsExchange reads in place of the MCS
 	// Connect Response.
-	logging.Info("NLA: credentials sent")
+	c.logInfo("NLA: credentials sent")
 	return nil
 }
 
 // nlaError explains a CredSSP errorCode, an NTSTATUS or an HRESULT.
 func nlaError(code uint32) error {
-	msg := map[uint32]string{
-		0xC000006D: "the user name or password is incorrect",
-		0x8009030C: "the user name or password is incorrect",
-		0xC000006A: "the user name or password is incorrect",
-		0xC0000064: "the user name or password is incorrect",
-		0xC000006E: "the account may not sign in now (account restrictions)",
-		0xC000006F: "the account may not sign in at this time of day",
-		0xC0000070: "the account may not sign in from this computer",
-		0xC0000071: "the password has expired",
-		0xC0000224: "the password must be changed before signing in",
-		0xC0000072: "the account is disabled",
-		0xC0000193: "the account has expired",
-		0xC0000234: "the account is locked out",
-		0xC000015B: "the account is not allowed to sign in through Remote Desktop",
-		0xC0000413: "the account is not allowed to sign in to this computer (authentication firewall)",
-	}[code]
-	if msg == "" {
+	var msg string
+	switch code {
+	case 0xC000006D, 0x8009030C, 0xC000006A, 0xC0000064:
+		msg = "the user name or password is incorrect"
+	case 0xC000006E:
+		msg = "the account may not sign in now (account restrictions)"
+	case 0xC000006F:
+		msg = "the account may not sign in at this time of day"
+	case 0xC0000070:
+		msg = "the account may not sign in from this computer"
+	case 0xC0000071:
+		msg = "the password has expired"
+	case 0xC0000224:
+		msg = "the password must be changed before signing in"
+	case 0xC0000072:
+		msg = "the account is disabled"
+	case 0xC0000193:
+		msg = "the account has expired"
+	case 0xC0000234:
+		msg = "the account is locked out"
+	case 0xC000015B:
+		msg = "the account is not allowed to sign in through Remote Desktop"
+	case 0xC0000413:
+		msg = "the account is not allowed to sign in to this computer (authentication firewall)"
+	default:
 		return fmt.Errorf("NLA: the server refused the sign-in (error 0x%08X)", code)
 	}
 	return fmt.Errorf("NLA: %s", msg)
@@ -282,8 +313,8 @@ func (c *Client) startTLSForNLA() error {
 
 	tlsConn := tls.Client(wrapReadBuffer(rawConn), tlsConfig)
 
-	_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
-	defer func() { _ = rawConn.SetDeadline(time.Time{}) }()
+	restoreDeadline := c.applyPhaseDeadline(rawConn, 30*time.Second)
+	defer restoreDeadline()
 
 	if err := tlsConn.Handshake(); err != nil {
 		if isTLSCertError(err) {
@@ -324,97 +355,28 @@ func (c *Client) getTLSPublicKey() ([]byte, error) {
 		return nil, errors.New("no peer certificates")
 	}
 
-	cert := state.PeerCertificates[0]
-
-	// Parse SubjectPublicKeyInfo to extract just SubjectPublicKey
-	// SubjectPublicKeyInfo ::= SEQUENCE {
-	//   algorithm AlgorithmIdentifier,
-	//   subjectPublicKey BIT STRING
-	// }
-	// We need the raw bytes of the BIT STRING (including its unused bits prefix)
-	spki := cert.RawSubjectPublicKeyInfo
-	if len(spki) < 4 {
-		return nil, errors.New("SubjectPublicKeyInfo too short")
-	}
-
-	// Parse outer SEQUENCE
-	if spki[0] != 0x30 {
-		return nil, errors.New("expected SEQUENCE tag for SubjectPublicKeyInfo")
-	}
-
-	// Parse length
-	offset := 1
-	seqLen, lenBytes, ok := parseASN1Length(spki[offset:])
-	if !ok {
-		return nil, errors.New("invalid SubjectPublicKeyInfo length")
-	}
-	offset += lenBytes
-	if seqLen == 0 || offset+seqLen > len(spki) {
-		return nil, errors.New("invalid SubjectPublicKeyInfo length")
-	}
-
-	// Skip AlgorithmIdentifier SEQUENCE
-	if offset >= len(spki) || spki[offset] != 0x30 {
-		return nil, errors.New("expected SEQUENCE tag for AlgorithmIdentifier")
-	}
-	if offset+1 >= len(spki) {
-		return nil, errors.New("AlgorithmIdentifier truncated")
-	}
-	algIdLen, algIdLenBytes, ok := parseASN1Length(spki[offset+1:])
-	if !ok || offset+1+algIdLenBytes+algIdLen > len(spki) {
-		return nil, errors.New("invalid AlgorithmIdentifier length")
-	}
-	offset += 1 + algIdLenBytes + algIdLen
-
-	// Now at SubjectPublicKey BIT STRING
-	if offset >= len(spki) || spki[offset] != 0x03 {
-		return nil, errors.New("expected BIT STRING tag for SubjectPublicKey")
-	}
-	offset++ // skip tag
-
-	bitStrLen, bitStrLenBytes, ok := parseASN1Length(spki[offset:])
-	if !ok {
-		return nil, errors.New("invalid SubjectPublicKey BIT STRING length")
-	}
-	offset += bitStrLenBytes
-
-	if offset+bitStrLen > len(spki) {
-		return nil, errors.New("SubjectPublicKey extends past end of SubjectPublicKeyInfo")
-	}
-
-	// Skip the "unused bits" byte (first byte of BIT STRING content)
-	// FreeRDP's i2d_PublicKey returns just the raw key structure without this byte
-	if bitStrLen < 2 || spki[offset] != 0 {
-		return nil, errors.New("SubjectPublicKey BIT STRING invalid or too short")
-	}
-	offset++ // skip unused bits byte
-	bitStrLen--
-
-	// Return just the raw public key DER (SEQUENCE { modulus, exponent } for RSA)
-	return spki[offset : offset+bitStrLen], nil
+	return extractPublicKey(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
 }
 
-// parseASN1Length parses ASN.1 DER length encoding
-// Returns the length value, the number of bytes consumed, and whether parsing succeeded.
-func parseASN1Length(data []byte) (int, int, bool) {
-	if len(data) == 0 {
-		return 0, 0, false
+// extractPublicKey parses a DER-encoded X.509 SubjectPublicKeyInfo and returns
+// the raw subjectPublicKey BIT STRING payload (without the unused-bits prefix)
+// as expected by MS-CSSP pubKeyAuth.
+func extractPublicKey(spkiDER []byte) ([]byte, error) {
+	var spki struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
 	}
-	if data[0] < 128 {
-		return int(data[0]), 1, true
+	rest, err := asn1.Unmarshal(spkiDER, &spki)
+	if err != nil {
+		return nil, fmt.Errorf("parse SubjectPublicKeyInfo: %w", err)
 	}
-	numBytes := int(data[0] & 0x7F)
-	if numBytes == 0 || numBytes > 4 || 1+numBytes > len(data) {
-		return 0, 0, false
+	if len(rest) != 0 {
+		return nil, errors.New("SubjectPublicKeyInfo has trailing bytes")
 	}
-	var length uint64
-	for i := 0; i < numBytes; i++ {
-		length = (length << 8) | uint64(data[1+i])
+	if spki.PublicKey.BitLength%8 != 0 || len(spki.PublicKey.Bytes) == 0 {
+		return nil, errors.New("SubjectPublicKey BIT STRING invalid or empty")
 	}
-	if length > uint64(len(data)-(1+numBytes)) {
-		return 0, 0, false
-	}
-	return int(length), 1 + numBytes, true
+	return spki.PublicKey.Bytes, nil
 }
 
 // parseDomainUser parses DOMAIN\user or user@domain format
@@ -422,8 +384,8 @@ func (c *Client) parseDomainUser() (domain, user string) {
 	username := c.username
 
 	// Check for DOMAIN\user format
-	if idx := strings.Index(username, "\\"); idx != -1 {
-		return username[:idx], username[idx+1:]
+	if d, u, ok := strings.Cut(username, "\\"); ok {
+		return d, u
 	}
 
 	// A user principal name, user@domain, goes whole as the user name
@@ -433,5 +395,8 @@ func (c *Client) parseDomainUser() (domain, user string) {
 	}
 
 	// No domain specified
-	return c.domain, username
+	c.mu.RLock()
+	domain = c.domain
+	c.mu.RUnlock()
+	return domain, username
 }

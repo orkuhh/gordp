@@ -1,63 +1,109 @@
 package rdp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"time"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/pdu"
 )
 
 // Connect performs the RDP connection sequence including negotiation,
 // TLS/NLA setup, licensing, and capabilities exchange.
 func (c *Client) Connect() error {
+	return c.ConnectContext(context.Background())
+}
+
+// ConnectContext dials the transport (when created with New and not yet dialed)
+// and performs the RDP connection sequence under ctx's deadline and
+// cancellation signal.
+func (c *Client) ConnectContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.initErr != nil {
+		return c.initErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := c.ensureDialed(ctx); err != nil {
+		return err
+	}
+
+	unbind := c.bindHandshakeContext(ctx)
+	defer unbind()
+
 	var err error
 	connectStart := time.Now()
-	timings := make(map[string]time.Duration)
 
 	phaseStart := time.Now()
 	if err = c.connectionInitiation(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("connection initiation: %w", ctx.Err())
+		}
 		return fmt.Errorf("connection initiation: %w", err)
 	}
-	timings["negotiation"] = time.Since(phaseStart)
+	negotiationDur := time.Since(phaseStart)
 
 	phaseStart = time.Now()
 	if err = c.basicSettingsExchange(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("basic settings exchange: %w", ctx.Err())
+		}
 		return fmt.Errorf("basic settings exchange: %w", err)
 	}
-	timings["settings"] = time.Since(phaseStart)
+	settingsDur := time.Since(phaseStart)
 
 	phaseStart = time.Now()
 	if err = c.channelConnection(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("channel connection: %w", ctx.Err())
+		}
 		return fmt.Errorf("channel connection: %w", err)
 	}
-	timings["channels"] = time.Since(phaseStart)
+	channelsDur := time.Since(phaseStart)
 
 	phaseStart = time.Now()
 	if err = c.secureSettingsExchange(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("secure settings exchange: %w", ctx.Err())
+		}
 		return fmt.Errorf("secure settings exchange: %w", err)
 	}
-	timings["secure"] = time.Since(phaseStart)
+	secureDur := time.Since(phaseStart)
 
 	phaseStart = time.Now()
 	if err = c.licensing(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("licensing: %w", ctx.Err())
+		}
 		return fmt.Errorf("licensing: %w", err)
 	}
-	timings["licensing"] = time.Since(phaseStart)
+	licensingDur := time.Since(phaseStart)
 
 	phaseStart = time.Now()
 	if err = c.capabilitiesExchange(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("capabilities exchange: %w", ctx.Err())
+		}
 		return fmt.Errorf("capabilities exchange: %w", err)
 	}
-	timings["capabilities"] = time.Since(phaseStart)
+	capabilitiesDur := time.Since(phaseStart)
 
 	phaseStart = time.Now()
 	if err = c.connectionFinalization(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("connection finalization: %w", ctx.Err())
+		}
 		return fmt.Errorf("connection finalization: %w", err)
 	}
-	timings["finalization"] = time.Since(phaseStart)
+	finalizationDur := time.Since(phaseStart)
 
 	// Initialize display control if enabled
 	c.mu.RLock()
@@ -65,22 +111,100 @@ func (c *Client) Connect() error {
 	channelID, hasDRDYNVC := c.channelIDMap["drdynvc"]
 	c.mu.RUnlock()
 	if dc != nil && hasDRDYNVC {
-		// The server opens the display control channel.
+		// The server opens dynamic channels over DRDYNVC.
 		dc.Initialize(channelID)
 	}
 
 	// Request a full screen refresh from the server
 	if err = c.sendRefreshRect(); err != nil {
-		logging.Warn("RDP: Failed to send refresh rect: %v", err)
+		c.logWarn("RDP: Failed to send refresh rect: %v", err)
 		// Don't fail the connection if refresh rect fails
 	}
 
 	totalTime := time.Since(connectStart)
-	logging.Info("Connection timing: total=%v negotiation=%v settings=%v channels=%v secure=%v licensing=%v capabilities=%v finalization=%v",
-		totalTime, timings["negotiation"], timings["settings"], timings["channels"],
-		timings["secure"], timings["licensing"], timings["capabilities"], timings["finalization"])
+	c.logInfo("Connection timing: total=%v negotiation=%v settings=%v channels=%v secure=%v licensing=%v capabilities=%v finalization=%v",
+		totalTime, negotiationDur, settingsDur, channelsDur,
+		secureDur, licensingDur, capabilitiesDur, finalizationDur)
 
 	return nil
+}
+
+func (c *Client) ensureDialed(ctx context.Context) error {
+	c.connMu.RLock()
+	conn := c.conn
+	closed := c.closed
+	c.connMu.RUnlock()
+	if closed {
+		return net.ErrClosed
+	}
+	if conn != nil {
+		return nil
+	}
+	addr := c.dialAddr
+	if addr == "" {
+		return errors.New("rdp: missing server address")
+	}
+	dial := c.dialContext
+	if dial == nil {
+		d := net.Dialer{Timeout: 10 * time.Second}
+		dial = d.DialContext
+	}
+	dialed, err := dial(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("tcp connect: %w", err)
+	}
+	if tc, ok := dialed.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	c.connMu.Lock()
+	if c.closed {
+		c.connMu.Unlock()
+		_ = dialed.Close()
+		return net.ErrClosed
+	}
+	c.conn = dialed
+	c.initProtocolLayers()
+	c.connMu.Unlock()
+	return nil
+}
+
+func (c *Client) bindHandshakeContext(ctx context.Context) func() {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline && ctx.Done() == nil {
+		return func() {}
+	}
+	c.connMu.Lock()
+	c.handshakeDeadline = deadline
+	conn := c.conn
+	closed := c.closed
+	c.connMu.Unlock()
+	if hasDeadline && !closed && conn != nil {
+		_ = conn.SetDeadline(deadline)
+	}
+	var stop func() bool
+	var done chan struct{}
+	if ctx.Done() != nil {
+		done = make(chan struct{})
+		stop = context.AfterFunc(ctx, func() {
+			defer close(done)
+			if conn, closed := c.currentConn(); !closed && conn != nil {
+				_ = conn.SetDeadline(time.Now().Add(-time.Second))
+			}
+		})
+	}
+	return func() {
+		if stop != nil && !stop() {
+			<-done
+		}
+		c.connMu.Lock()
+		c.handshakeDeadline = time.Time{}
+		conn := c.conn
+		closed := c.closed
+		c.connMu.Unlock()
+		if !closed && conn != nil {
+			_ = conn.SetDeadline(time.Time{})
+		}
+	}
 }
 
 // ValidateSelectedProtocol enforces INV-RDP-1: server X.224 SelectedProtocol
@@ -183,7 +307,7 @@ func (c *Client) connectionInitiation() error {
 	default:
 		protoName = fmt.Sprintf("unknown(0x%x)", uint32(selectedProto))
 	}
-	logging.Info("Security: protocol=%s", protoName)
+	c.logInfo("Security: protocol=%s", protoName)
 
 	// Handle Hybrid (NLA) protocol
 	if selectedProto.IsHybrid() {
@@ -214,7 +338,7 @@ func (c *Client) basicSettingsExchange() error {
 		core.ConnectionType = connectionTypeAutodetect
 		core.EarlyCapabilityFlags |= pdu.ECFSupportNetCharAutodetect
 	}
-	logging.Info("Connection: round trip %v, type %d", c.rtt, core.ConnectionType)
+	c.logInfo("Connection: round trip %v, type %d", c.rtt, core.ConnectionType)
 	if c.opts.console {
 		// REDIRECTION_SUPPORTED, REDIRECTED_SESSIONID_FIELD_VALID and
 		// redirection version 4, with session 0 (MS-RDPBCGR 2.2.1.3.5).
@@ -307,10 +431,7 @@ func (c *Client) channelConnection() error {
 	}
 	c.channelIDMap["user"] = userID
 	skipJoin := c.skipChannelJoin
-	chMap := make(map[string]uint16, len(c.channelIDMap))
-	for k, v := range c.channelIDMap {
-		chMap[k] = v
-	}
+	chMap := maps.Clone(c.channelIDMap)
 	c.mu.Unlock()
 
 	if skipJoin {

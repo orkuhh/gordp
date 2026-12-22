@@ -6,7 +6,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/pdu"
 )
 
@@ -46,9 +45,10 @@ func (c *Client) connectionFinalization() error {
 		return err
 	}
 
+	restoreDeadline := func() {}
 	if conn, closed := c.currentConn(); !closed && conn != nil {
-		_ = conn.SetReadDeadline(time.Now().Add(finalizationDeadline))
-		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+		restoreDeadline = c.applyPhaseDeadline(conn, finalizationDeadline)
+		defer restoreDeadline()
 	}
 
 	var (
@@ -77,19 +77,18 @@ func (c *Client) connectionFinalization() error {
 		}
 
 		pduType2 := dataPDU.ShareDataHeader.PDUType2
-		if logging.DebugEnabled() {
-			logging.Debug("Finalization: got pduType2=%d", pduType2)
+		if c.debugEnabled() {
+			c.logDebug("Finalization: got pduType2=%d", pduType2)
 		}
 
 		switch {
 		case pduType2.IsSynchronize():
 			serverSynchronizeReceived = true
 		case pduType2.IsControl():
-			if dataPDU.ControlPDUData.Action == pdu.ControlActionCooperate {
+			switch dataPDU.ControlPDUData.Action {
+			case pdu.ControlActionCooperate:
 				controlCooperateReceived = true
-			}
-
-			if dataPDU.ControlPDUData.Action == pdu.ControlActionGrantedControl {
+			case pdu.ControlActionGrantedControl:
 				grantedControlReceived = true
 			}
 		case pduType2.IsFontmap():
@@ -98,7 +97,7 @@ func (c *Client) connectionFinalization() error {
 			c.lastErrorInfo.Store(dataPDU.ErrorInfoPDUData.ErrorInfo)
 			return fmt.Errorf("server error info: %d", dataPDU.ErrorInfoPDUData.ErrorInfo)
 		default:
-			logging.Debug("Finalization: skipping server message with pduType2 = %d", pduType2)
+			c.logDebug("Finalization: skipping server message with pduType2 = %d", pduType2)
 		}
 	}
 

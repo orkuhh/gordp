@@ -81,6 +81,9 @@ func regionBlock(r regionSpec) []byte {
 		le16(len(r.tiles)), le32(len(tiles)), rects, quants, progs, tiles)
 }
 
+// subbandDiffing is RFX_SUBBAND_DIFFING, sent in TS_RFX_PROGRESSIVE_CONTEXT.
+const subbandDiffing = 0x01
+
 // message is a whole bitmapData: sync, context, frame, regions.
 func message(regions ...[]byte) []byte {
 	return cat(syncBlock(), contextBlock(subbandDiffing), frameBeginBlock(1, len(regions)), cat(regions...), frameEndBlock())

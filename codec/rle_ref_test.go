@@ -1,5 +1,31 @@
 package codec
 
+// writeFgBgImage writes a foreground/background image using the given pixel format.
+func writeFgBgImage[T uint8 | uint16 | uint32](pf PixelFormat[T], dest []byte, destIdx int, rowDelta int, bitmask byte, fgPel T, cBits int, firstLine bool) int {
+	bpp := pf.BytesPerPixel
+	for i := 0; i < cBits && i < 8; i++ {
+		if destIdx+bpp-1 >= len(dest) {
+			break
+		}
+		if firstLine {
+			if bitmask&fgBgBitmasks[i] != 0 {
+				pf.WritePixel(dest, destIdx, fgPel)
+			} else {
+				pf.WritePixel(dest, destIdx, 0)
+			}
+		} else {
+			xorPixel := pf.ReadPixel(dest, destIdx-rowDelta)
+			if bitmask&fgBgBitmasks[i] != 0 {
+				pf.WritePixel(dest, destIdx, xorPixel^fgPel)
+			} else {
+				pf.WritePixel(dest, destIdx, xorPixel)
+			}
+		}
+		destIdx += bpp
+	}
+	return destIdx
+}
+
 // rleDecompressRef is the generic decoder rleDecode replaced, kept to
 // check the new one against.
 // RLEDecompress decompresses RLE-encoded bitmap data using the specified pixel format.

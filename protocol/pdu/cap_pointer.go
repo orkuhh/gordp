@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -26,13 +25,12 @@ func NewPointerCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *PointerCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.ColorPointerFlag)
-	_ = binary.Write(buf, binary.LittleEndian, s.ColorPointerCacheSize)
-	_ = binary.Write(buf, binary.LittleEndian, s.PointerCacheSize)
-
-	return buf.Bytes()
+	var out [6]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], s.ColorPointerFlag)
+	le.PutUint16(out[2:4], s.ColorPointerCacheSize)
+	le.PutUint16(out[4:6], s.PointerCacheSize)
+	return out[:]
 }
 
 // LargePointerCapabilitySet advertises support for large cursors up to 384x384
@@ -42,8 +40,11 @@ type LargePointerCapabilitySet struct {
 	LargePointerSupportFlags uint16
 }
 
+// Large pointer capability flags (MS-RDPBCGR 2.2.7.2.7).
 const (
-	LargePointerFlag96x96   uint16 = 0x0001
+	// LargePointerFlag96x96 indicates support for 96x96 pixel cursors.
+	LargePointerFlag96x96 uint16 = 0x0001
+	// LargePointerFlag384x384 indicates support for 384x384 pixel cursors.
 	LargePointerFlag384x384 uint16 = 0x0002
 )
 

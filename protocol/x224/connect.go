@@ -7,16 +7,18 @@ import (
 	"io"
 )
 
+// ConnectionRequest represents an X.224 Connection Request (CR) TPDU.
 type ConnectionRequest struct {
 	li           uint8
 	CRCDT        uint8
 	DSTREF       uint16
 	SRCREF       uint16
 	ClassOption  uint8
-	VariablePart []byte // unsupported
+	VariablePart []byte // unused/unsupported; kept for backwards compatibility
 	UserData     []byte
 }
 
+// Serialize encodes the X.224 Connection Request TPDU to wire format.
 func (pdu *ConnectionRequest) Serialize() []byte {
 	const x224FixedPartLen = 6 // without length indicator (LI)
 
@@ -38,6 +40,7 @@ func (pdu *ConnectionRequest) Serialize() []byte {
 	return buf.Bytes()
 }
 
+// ConnectionConfirm represents an X.224 Connection Confirm (CC) TPDU.
 type ConnectionConfirm struct {
 	LI          uint8
 	CCCDT       uint8
@@ -46,6 +49,7 @@ type ConnectionConfirm struct {
 	ClassOption uint8
 }
 
+// Deserialize decodes the X.224 Connection Confirm TPDU from wire format.
 func (pdu *ConnectionConfirm) Deserialize(wire io.Reader) error {
 	const fixedPartLen uint8 = 0x06
 
@@ -85,6 +89,8 @@ func (pdu *ConnectionConfirm) Deserialize(wire io.Reader) error {
 	return nil
 }
 
+// Connect sends an X.224 Connection Request with userData and validates the
+// returned Connection Confirm TPDU.
 func (p *Protocol) Connect(userData []byte) (io.Reader, error) {
 	var (
 		wire io.Reader

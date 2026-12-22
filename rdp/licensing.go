@@ -16,9 +16,9 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"slices"
 	"time"
 
-	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/mcs"
 )
 
@@ -85,8 +85,8 @@ type licensingState struct {
 
 func (c *Client) licensing() error {
 	if conn, closed := c.currentConn(); !closed && conn != nil {
-		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+		restoreDeadline := c.applyPhaseDeadline(conn, 15*time.Second)
+		defer restoreDeadline()
 	}
 	var st licensingState
 	for i := 0; i < maxLicensingPDUs; i++ {
@@ -109,7 +109,7 @@ func (c *Client) licensing() error {
 		case licenseErrorAlert:
 			return licensingErrorAlert(body)
 		case licenseNewLicense, licenseUpgradeLicense:
-			logging.Info("Licensing: server issued a license")
+			c.logInfo("Licensing: server issued a license")
 			return nil
 		case licenseRequest:
 			req, err := st.newLicenseRequest(body, c.username, clientMachineName())
@@ -498,10 +498,8 @@ func rsaEncryptLE(pub *rsa.PublicKey, data []byte) []byte {
 }
 
 func reverse(b []byte) []byte {
-	out := make([]byte, len(b))
-	for i := range b {
-		out[len(b)-1-i] = b[i]
-	}
+	out := slices.Clone(b)
+	slices.Reverse(out)
 	return out
 }
 

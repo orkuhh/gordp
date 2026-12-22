@@ -408,7 +408,7 @@ func (z *Decompressor) segment(out, seg []byte, exactAlloc bool) ([]byte, error)
 				bitPos += skip
 				left -= skip
 			}
-			if left < 8*n || left < 0 || segLen+n > maxSegment {
+			if left < 8*n || segLen+n > maxSegment {
 				z.pos = pos
 				return nil, ErrCorrupt
 			}

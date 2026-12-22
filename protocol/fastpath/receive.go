@@ -5,28 +5,35 @@ import (
 	"io"
 )
 
+// UpdatePDUAction identifies the action bits in a Fast-Path header byte.
 type UpdatePDUAction uint8
 
 const (
+	// UpdatePDUActionFastPath indicates a Fast-Path output PDU.
 	UpdatePDUActionFastPath UpdatePDUAction = 0x0
-	UpdatePDUActionX224     UpdatePDUAction = 0x3
+	// UpdatePDUActionX224 indicates an X.224 (TPKT) packet instead of Fast-Path.
+	UpdatePDUActionX224 UpdatePDUAction = 0x3
 )
 
+// UpdatePDUFlag holds the security flags from a Fast-Path header byte.
 type UpdatePDUFlag uint8
 
 const (
+	// UpdatePDUFlagSecureChecksum indicates a salted MAC checksum is present.
 	UpdatePDUFlagSecureChecksum UpdatePDUFlag = 0x1
-	UpdatePDUFlagEncrypted      UpdatePDUFlag = 0x2
+	// UpdatePDUFlagEncrypted indicates the Fast-Path payload is encrypted.
+	UpdatePDUFlagEncrypted UpdatePDUFlag = 0x2
 )
 
+// UpdatePDU represents a decoded Fast-Path output PDU (MS-RDPBCGR 2.2.9.1.2).
 type UpdatePDU struct {
-	fpOutputHeader uint8
-	Action         UpdatePDUAction
-	Flags          UpdatePDUFlag
-	Data           []byte
+	Action UpdatePDUAction
+	Flags  UpdatePDUFlag
+	Data   []byte
 }
 
 var (
+	// ErrUnexpectedX224 is returned when an X.224/TPKT header is read on the Fast-Path stream.
 	ErrUnexpectedX224       = errors.New("unexpected x224")
 	errChecksumUnsupported  = errors.New("checksum not supported")
 	errEncryptedUnsupported = errors.New("encryption not supported")
@@ -45,9 +52,8 @@ func (pdu *UpdatePDU) deserializeWithHdr(wire io.Reader, hdr *[3]byte) error {
 	if err != nil {
 		return err
 	}
-	pdu.fpOutputHeader = hdr[0]
-	pdu.Action = UpdatePDUAction(pdu.fpOutputHeader & 0x3)
-	pdu.Flags = UpdatePDUFlag((pdu.fpOutputHeader >> 6) & 0x3)
+	pdu.Action = UpdatePDUAction(hdr[0] & 0x3)
+	pdu.Flags = UpdatePDUFlag((hdr[0] >> 6) & 0x3)
 
 	if pdu.Action == UpdatePDUActionX224 {
 		return ErrUnexpectedX224
@@ -102,6 +108,7 @@ func (pdu *UpdatePDU) deserializeWithHdr(wire io.Reader, hdr *[3]byte) error {
 	return err
 }
 
+// Deserialize reads a single Fast-Path Update PDU from wire.
 func (pdu *UpdatePDU) Deserialize(wire io.Reader) error {
 	var hdr [3]byte
 	return pdu.deserializeWithHdr(wire, &hdr)

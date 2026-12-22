@@ -7,8 +7,10 @@ import (
 	"github.com/orkuhh/gordp/protocol/encoding"
 )
 
+// ClientErectDomainRequest represents an MCS Erect Domain Request PDU (T.125).
 type ClientErectDomainRequest struct{}
 
+// Serialize encodes the erect domain request to wire format.
 func (pdu *ClientErectDomainRequest) Serialize() []byte {
 	buf := new(bytes.Buffer)
 
@@ -18,6 +20,7 @@ func (pdu *ClientErectDomainRequest) Serialize() []byte {
 	return buf.Bytes()
 }
 
+// ErectDomain sends an MCS Erect Domain Request PDU.
 func (p *Protocol) ErectDomain() error {
 	req := DomainPDU{
 		Application:              erectDomainRequest,

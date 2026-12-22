@@ -353,6 +353,32 @@ func TestPlanarRLEPlane(t *testing.T) {
 	}
 }
 
+// planarSkipPlaneRLE returns the number of bytes one RLE plane of w×h
+// occupies, checking that every scanline is exactly w pixels and that the
+// data is all there (FreeRDP planar_skip_plane_rle).
+func planarSkipPlaneRLE(src []byte, w, h int) (int, error) {
+	pos := 0
+	for range h {
+		for x := 0; x < w; {
+			if pos >= len(src) {
+				return 0, errPlanarShort
+			}
+			ctrl := planarCtrlLUT[src[pos]]
+			pos++
+			run, raw := int(ctrl.run), int(ctrl.raw)
+			x += raw + run
+			if x > w {
+				return 0, errPlanarTooMany
+			}
+			if len(src)-pos < raw {
+				return 0, errPlanarShort
+			}
+			pos += raw
+		}
+	}
+	return pos, nil
+}
+
 func TestPlanarRLEPlaneErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name string

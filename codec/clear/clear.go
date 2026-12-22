@@ -44,7 +44,8 @@ const (
 	subcodecRLEX         = 2
 )
 
-var errTruncated = errors.New("clear: truncated stream")
+// ErrTruncated is returned when a ClearCodec stream ends before a field completes.
+var ErrTruncated = errors.New("clear: truncated stream")
 
 // glyphEntry holds cached RGBA pixels for a glyph cache slot.
 // count is the number of pixels in use; the buffer only ever grows,
@@ -148,14 +149,14 @@ func (r *reader) runLength(first uint32) (uint32, error) {
 		return first, nil
 	}
 	if !r.has(2) {
-		return 0, errTruncated
+		return 0, ErrTruncated
 	}
 	n := r.u16()
 	if n < 0xFFFF {
 		return n, nil
 	}
 	if !r.has(4) {
-		return 0, errTruncated
+		return 0, ErrTruncated
 	}
 	return r.u32(), nil
 }
@@ -225,7 +226,7 @@ func (d *Decoder) Decode(src []byte, width, height int, dst []byte, dstStride in
 
 	// Header: glyphFlags and seqNumber (MS-RDPEGFX 2.2.4.1).
 	if !r.has(2) {
-		return errTruncated
+		return ErrTruncated
 	}
 	glyphFlags := r.u8()
 	seq := uint32(r.u8())
@@ -309,7 +310,7 @@ func (d *Decoder) glyph(r *reader, flags byte, out *surface) (*glyphEntry, error
 		return nil, fmt.Errorf("clear: glyph too large: %dx%d", out.w, out.h)
 	}
 	if !r.has(2) {
-		return nil, errTruncated
+		return nil, ErrTruncated
 	}
 	index := r.u16()
 	if index >= glyphCacheSize {
@@ -346,7 +347,7 @@ func (d *Decoder) glyph(r *reader, flags byte, out *surface) (*glyphEntry, error
 // one color covering the whole bitmap in row order.
 func (d *Decoder) residual(r *reader, byteCount uint32, out *surface) error {
 	if !r.has(uint64(byteCount)) {
-		return errTruncated
+		return ErrTruncated
 	}
 	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
 	r.p += int(byteCount)
@@ -356,7 +357,7 @@ func (d *Decoder) residual(r *reader, byteCount uint32, out *surface) error {
 	var pixelIndex uint64
 	for sub.remaining() > 0 {
 		if !sub.has(4) {
-			return errTruncated
+			return ErrTruncated
 		}
 		b, g, rr := sub.u8(), sub.u8(), sub.u8()
 		run, err := sub.runLength(uint32(sub.u8()))
@@ -424,7 +425,7 @@ func flushVBarBatch(pix []byte, stride, bx, yStart, count int, batch *[8]*vBar, 
 // short V-bar and the band's background color.
 func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 	if !r.has(uint64(byteCount)) {
-		return errTruncated
+		return ErrTruncated
 	}
 	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
 	r.p += int(byteCount)
@@ -435,7 +436,7 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 
 	for sub.remaining() > 0 {
 		if !sub.has(11) {
-			return errTruncated
+			return ErrTruncated
 		}
 		xStart, xEnd := int(sub.u16()), int(sub.u16())
 		yStart, yEnd := int(sub.u16()), int(sub.u16())
@@ -464,7 +465,7 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 				if nb > 0 {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 				}
-				return errTruncated
+				return ErrTruncated
 			}
 			header := sub.u16()
 
@@ -478,7 +479,7 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					if nb > 0 {
 						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					}
-					return errTruncated
+					return ErrTruncated
 				}
 				yOn = int(sub.u8())
 				shortCount = int(short.count)
@@ -503,7 +504,7 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					if nb > 0 {
 						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					}
-					return errTruncated
+					return ErrTruncated
 				}
 				short = &shortVBars[d.shortCursor&(shortVBarSize-1)]
 				src := sub.b[sub.p : sub.p+shortCount*3 : sub.p+shortCount*3]
@@ -631,20 +632,20 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 // rectangles each coded raw, with NSCodec or with RLEX.
 func (d *Decoder) subcodecs(r *reader, byteCount uint32, out *surface) error {
 	if !r.has(uint64(byteCount)) {
-		return errTruncated
+		return ErrTruncated
 	}
 	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
 	r.p += int(byteCount)
 	for sub.remaining() > 0 {
 		if !sub.has(subcodecHeaderLen) {
-			return errTruncated
+			return ErrTruncated
 		}
 		xStart, yStart := int(sub.u16()), int(sub.u16())
 		w, h := int(sub.u16()), int(sub.u16())
 		dataLen := sub.u32()
 		id := sub.u8()
 		if !sub.has(uint64(dataLen)) {
-			return errTruncated
+			return ErrTruncated
 		}
 		if xStart > out.w || yStart > out.h || xStart+w > out.w || yStart+h > out.h {
 			return fmt.Errorf("clear: subcodec rectangle %d,%d %dx%d outside %dx%d", xStart, yStart, w, h, out.w, out.h)
@@ -705,7 +706,7 @@ func (d *Decoder) subcodecs(r *reader, byteCount uint32, out *surface) error {
 // read until at least dataLen bytes are used.
 func rlex(r *reader, dataLen uint32, x0, y0, w, h int, out *surface) error {
 	if !r.has(1) {
-		return errTruncated
+		return ErrTruncated
 	}
 	paletteCount := int(r.u8())
 	offset := uint64(1 + paletteCount*3)
@@ -713,7 +714,7 @@ func rlex(r *reader, dataLen uint32, x0, y0, w, h int, out *surface) error {
 		return fmt.Errorf("clear: RLEX palette of %d colors", paletteCount)
 	}
 	if offset > uint64(dataLen) || !r.has(uint64(paletteCount)*3) {
-		return errTruncated
+		return ErrTruncated
 	}
 	var palette [128]uint32
 	palSrc := r.b[r.p : r.p+paletteCount*3 : r.p+paletteCount*3]
@@ -735,7 +736,7 @@ func rlex(r *reader, dataLen uint32, x0, y0, w, h int, out *surface) error {
 
 	for offset < uint64(dataLen) {
 		if !r.has(2) {
-			return errTruncated
+			return ErrTruncated
 		}
 		packed := int(r.u8())
 		first := uint32(r.u8())
@@ -817,12 +818,4 @@ func rlex(r *reader, dataLen uint32, x0, y0, w, h int, out *surface) error {
 		return fmt.Errorf("clear: RLEX covers %d of %d pixels", pixelIndex, pixelCount)
 	}
 	return nil
-}
-
-// log2Floor returns floor(log2(n)) for 0 < n < 256, and 0 for n = 0.
-func log2Floor(n int) int {
-	if n <= 1 {
-		return 0
-	}
-	return bits.Len(uint(n)) - 1
 }

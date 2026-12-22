@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -31,12 +30,11 @@ func NewVirtualChannelCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *VirtualChannelCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, s.Flags)
-	_ = binary.Write(buf, binary.LittleEndian, s.VCChunkSize)
-
-	return buf.Bytes()
+	var out [8]byte
+	le := binary.LittleEndian
+	le.PutUint32(out[0:4], s.Flags)
+	le.PutUint32(out[4:8], s.VCChunkSize)
+	return out[:]
 }
 
 // Deserialize decodes the VirtualChannelCapabilitySet (4-byte flags plus

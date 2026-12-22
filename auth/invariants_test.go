@@ -1,9 +1,39 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
+
+func parseTag(data []byte) (byte, []byte, error) {
+	tag, val, _, err := parseTagExact(data)
+	return tag, val, err
+}
+
+func tagLen(data []byte) int {
+	_, _, step, err := parseTagExact(data)
+	if err != nil {
+		return len(data)
+	}
+	return step
+}
+
+func parseInteger(data []byte) int {
+	v, err := parseIntegerStrict(data)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func parseNegoTokens(data []byte) []NegoToken {
+	tokens, err := parseNegoTokensStrict(data)
+	if err != nil {
+		return nil
+	}
+	return tokens
+}
 
 // Verifies INV-AUTH-2: DER parsing and CredSSP verification never panic or loop
 // on crafted lengths, high-bit length octets, or empty public keys.
@@ -34,6 +64,7 @@ func TestInvariantCredSSPDERBounds(t *testing.T) {
 				t.Errorf("case %d: negative tagLen %d", i, step)
 			}
 			_, _ = DecodeTSRequest(b)
+			_ = parseInteger(b)
 			_ = parseNegoTokens(b)
 		}(pkt)
 		select {
@@ -60,8 +91,8 @@ func TestInvariantNTLMAVBoundsAndUnicode(t *testing.T) {
 		}
 		_ = modifyTargetInfoForMIC(parsed.TargetInfo) // must not panic
 	}
-	if got := toUpper("józef"); got != "JÓZEF" {
-		t.Fatalf("Unicode toUpper failed: %q", got)
+	if got := strings.ToUpper("józef"); got != "JÓZEF" {
+		t.Fatalf("Unicode strings.ToUpper failed: %q", got)
 	}
 	// Multi-byte username must not leave NUL gaps or panic in NTOWFv2.
 	ctx := NewNTLMv2("CORP", "józef-żółć", "pass")

@@ -12,6 +12,7 @@ const (
 	headerLen = 4
 )
 
+// Protocol frames RFC 1006 TPKT packets over an io.ReadWriteCloser.
 type Protocol struct {
 	conn  io.ReadWriteCloser
 	rxHdr [headerLen]byte
@@ -22,6 +23,7 @@ type Protocol struct {
 	txBuf []byte
 }
 
+// New creates a new TPKT Protocol over conn.
 func New(conn io.ReadWriteCloser) *Protocol {
 	return &Protocol{
 		conn: conn,

@@ -1,7 +1,6 @@
 package pdu
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -9,13 +8,13 @@ import (
 type BrushSupportLevel uint32
 
 const (
-	// BrushSupportLevelDefault BRUSH_DEFAULT
+	// BrushSupportLevelDefault represents BRUSH_DEFAULT.
 	BrushSupportLevelDefault BrushSupportLevel = 0
 
-	// BrushSupportLevelColor8x8 BRUSH_COLOR_8x8
+	// BrushSupportLevelColor8x8 represents BRUSH_COLOR_8x8.
 	BrushSupportLevelColor8x8 BrushSupportLevel = 1
 
-	// BrushSupportLevelFull BRUSH_COLOR_FULL
+	// BrushSupportLevelFull represents BRUSH_COLOR_FULL.
 	BrushSupportLevelFull BrushSupportLevel = 2
 )
 
@@ -34,11 +33,9 @@ func NewBrushCapabilitySet() CapabilitySet {
 
 // Serialize encodes the BrushCapabilitySet to wire format.
 func (s *BrushCapabilitySet) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, uint32(s.BrushSupportLevel))
-
-	return buf.Bytes()
+	var out [4]byte
+	binary.LittleEndian.PutUint32(out[:], uint32(s.BrushSupportLevel))
+	return out[:]
 }
 
 // CacheDefinition describes a glyph cache entry as defined in MS-RDPBCGR section 2.2.7.1.8.
@@ -49,10 +46,9 @@ type CacheDefinition struct {
 
 // Serialize encodes the CacheDefinition to wire format.
 func (d *CacheDefinition) Serialize() []byte {
-	buf := new(bytes.Buffer)
-
-	_ = binary.Write(buf, binary.LittleEndian, d.CacheEntries)
-	_ = binary.Write(buf, binary.LittleEndian, d.CacheMaximumCellSize)
-
-	return buf.Bytes()
+	var out [4]byte
+	le := binary.LittleEndian
+	le.PutUint16(out[0:2], d.CacheEntries)
+	le.PutUint16(out[2:4], d.CacheMaximumCellSize)
+	return out[:]
 }

@@ -6,17 +6,49 @@ import (
 	"crypto/md5" // #nosec G501 -- MD5 is required by NTLMv2 authentication protocol
 	"crypto/rand"
 	"crypto/rc4" // #nosec G503 -- RC4 is required by NTLMv2 authentication protocol
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
 )
 
-// NTLM negotiate flags
+// NegotiateFlag represents an NTLM negotiate flag bit (MS-NLMP 2.2.2.5).
+type NegotiateFlag uint32
+
+// NTLM negotiate flags using idiomatic MixedCaps names.
+const (
+	FlagNegotiate56                      NegotiateFlag = 0x80000000
+	FlagNegotiateKeyExch                 NegotiateFlag = 0x40000000
+	FlagNegotiate128                     NegotiateFlag = 0x20000000
+	FlagNegotiateVersion                 NegotiateFlag = 0x02000000
+	FlagNegotiateTargetInfo              NegotiateFlag = 0x00800000
+	FlagRequestNonNTSessionKey           NegotiateFlag = 0x00400000
+	FlagNegotiateIdentify                NegotiateFlag = 0x00100000
+	FlagNegotiateExtendedSessionSecurity NegotiateFlag = 0x00080000
+	FlagTargetTypeServer                 NegotiateFlag = 0x00020000
+	FlagTargetTypeDomain                 NegotiateFlag = 0x00010000
+	FlagNegotiateAlwaysSign              NegotiateFlag = 0x00008000
+	FlagNegotiateOEMWorkstationSupplied  NegotiateFlag = 0x00002000
+	FlagNegotiateOEMDomainSupplied       NegotiateFlag = 0x00001000
+	FlagNegotiateNTLM                    NegotiateFlag = 0x00000200
+	FlagNegotiateLMKey                   NegotiateFlag = 0x00000080
+	FlagNegotiateDatagram                NegotiateFlag = 0x00000040
+	FlagNegotiateSeal                    NegotiateFlag = 0x00000020
+	FlagNegotiateSign                    NegotiateFlag = 0x00000010
+	FlagRequestTarget                    NegotiateFlag = 0x00000004
+	FlagNegotiateOEM                     NegotiateFlag = 0x00000002
+	FlagNegotiateUnicode                 NegotiateFlag = 0x00000001
+)
+
+// Deprecated: Use FlagNegotiate* constants of type NegotiateFlag instead.
 const (
 	NTLMSSP_NEGOTIATE_56                       = 0x80000000
 	NTLMSSP_NEGOTIATE_KEY_EXCH                 = 0x40000000
@@ -41,7 +73,23 @@ const (
 	NTLMSSP_NEGOTIATE_UNICODE                  = 0x00000001
 )
 
-// AV Pair IDs
+// AVPairID identifies an NTLM AV_PAIR attribute in TargetInfo (MS-NLMP 2.2.2.1).
+type AVPairID uint16
+
+// NTLM AV_PAIR attribute IDs using idiomatic MixedCaps names.
+const (
+	AVPairEOL             AVPairID = 0x0000
+	AVPairNbComputerName  AVPairID = 0x0001
+	AVPairNbDomainName    AVPairID = 0x0002
+	AVPairDnsComputerName AVPairID = 0x0003
+	AVPairDnsDomainName   AVPairID = 0x0004
+	AVPairDnsTreeName     AVPairID = 0x0005
+	AVPairFlags           AVPairID = 0x0006
+	AVPairTimestamp       AVPairID = 0x0007
+	AVPairChannelBindings AVPairID = 0x000A
+)
+
+// Deprecated: Use AVPair* constants of type AVPairID instead.
 const (
 	MsvAvEOL             = 0x0000
 	MsvAvNbComputerName  = 0x0001
@@ -53,22 +101,71 @@ const (
 	MsvAvTimestamp       = 0x0007
 )
 
+const (
+	avFlagMICProvided uint32 = 0x00000002
+
+	clientSignKeyMagic = "session key to client-to-server signing key magic constant\x00"
+	serverSignKeyMagic = "session key to server-to-client signing key magic constant\x00"
+	clientSealKeyMagic = "session key to client-to-server sealing key magic constant\x00"
+	serverSealKeyMagic = "session key to server-to-client sealing key magic constant\x00"
+)
+
 var ntlmSignature = []byte{'N', 'T', 'L', 'M', 'S', 'S', 'P', 0x00}
 
-// NTLMv2 handles NTLMv2 authentication
-type NTLMv2 struct {
-	domain        string
-	user          string
-	password      string
-	respKeyNT     []byte
-	respKeyLM     []byte
-	enableUnicode bool
-	negotiateMsg  []byte
-	challengeMsg  *ChallengeMessage
-	authMsg       []byte
+// ComputeTLSServerEndPointCBT computes the 16-byte NTLM MsvAvChannelBindings
+// token (MS-NLMP 3.1.5.1.2) from a DER-encoded TLS server certificate using
+// the RFC 5929 section 4.1 tls-server-end-point channel binding type.
+func ComputeTLSServerEndPointCBT(certDER []byte) ([]byte, error) {
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, fmt.Errorf("ntlm: parse server certificate: %w", err)
+	}
+
+	var certHash []byte
+	switch cert.SignatureAlgorithm {
+	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
+		sum := sha512.Sum384(certDER)
+		certHash = sum[:]
+	case x509.SHA512WithRSA, x509.ECDSAWithSHA512, x509.SHA512WithRSAPSS:
+		sum := sha512.Sum512(certDER)
+		certHash = sum[:]
+	default:
+		// Per RFC 5929 section 4.1, MD5, SHA-1, and SHA-256 (plus fallback algorithms) use SHA-256.
+		sum := sha256.Sum256(certDER)
+		certHash = sum[:]
+	}
+
+	const prefix = "tls-server-end-point:"
+	appDataLen := len(prefix) + len(certHash)
+	// gss_channel_bindings_struct (RFC 4121 section 4.1.1.2) with empty
+	// initiator and acceptor addresses: five little-endian uint32 fields
+	// followed by application_data.
+	var header [20]byte
+	binary.LittleEndian.PutUint32(header[16:20], uint32(appDataLen)) // #nosec G115 -- prefix + digest <= 85 bytes
+
+	h := md5.New() // #nosec G401 -- MD5 is required by MS-NLMP MsvAvChannelBindings
+	h.Write(header[:])
+	_, _ = io.WriteString(h, prefix)
+	h.Write(certHash)
+	return h.Sum(nil), nil
 }
 
-// NewNTLMv2 creates a new NTLMv2 authentication context
+// NTLMv2 handles NTLMv2 authentication.
+type NTLMv2 struct {
+	domain          string
+	user            string
+	password        string
+	workstation     string
+	channelBindings []byte
+	respKeyNT       []byte
+	respKeyLM       []byte
+	enableUnicode   bool
+	negotiateMsg    []byte
+	challengeMsg    *ChallengeMessage
+	authMsg         []byte
+}
+
+// NewNTLMv2 creates a new NTLMv2 authentication context.
 func NewNTLMv2(domain, user, password string) *NTLMv2 {
 	n := &NTLMv2{
 		domain:   domain,
@@ -80,32 +177,52 @@ func NewNTLMv2(domain, user, password string) *NTLMv2 {
 	return n
 }
 
-// GetNegotiateMessage returns the NTLM Type 1 (Negotiate) message
-func (n *NTLMv2) GetNegotiateMessage() []byte {
-	flags := uint32(
-		NTLMSSP_NEGOTIATE_KEY_EXCH |
-			NTLMSSP_NEGOTIATE_128 |
-			NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY |
-			NTLMSSP_NEGOTIATE_ALWAYS_SIGN |
-			NTLMSSP_NEGOTIATE_NTLM |
-			NTLMSSP_NEGOTIATE_SEAL |
-			NTLMSSP_NEGOTIATE_SIGN |
-			NTLMSSP_REQUEST_TARGET |
-			NTLMSSP_NEGOTIATE_UNICODE |
-			NTLMSSP_NEGOTIATE_VERSION)
+// SetChannelBindings configures the 16-byte MsvAvChannelBindings digest
+// included in the Authenticate message for Extended Protection for
+// Authentication (EPA). Passing a nil or empty slice clears any configured
+// channel bindings; slices of length other than 16 are ignored.
+func (n *NTLMv2) SetChannelBindings(cbt []byte) {
+	if len(cbt) == 16 {
+		n.channelBindings = slices.Clone(cbt)
+		return
+	}
+	if len(cbt) == 0 {
+		n.channelBindings = nil
+	}
+}
 
-	buf := &bytes.Buffer{}
+// SetWorkstation sets the client workstation name included in the NTLM
+// Authenticate message.
+func (n *NTLMv2) SetWorkstation(name string) {
+	n.workstation = name
+}
+
+// NegotiateMessage returns the NTLM Type 1 (Negotiate) message.
+func (n *NTLMv2) NegotiateMessage() []byte {
+	flags := uint32(
+		FlagNegotiateKeyExch |
+			FlagNegotiate128 |
+			FlagNegotiateExtendedSessionSecurity |
+			FlagNegotiateAlwaysSign |
+			FlagNegotiateNTLM |
+			FlagNegotiateSeal |
+			FlagNegotiateSign |
+			FlagRequestTarget |
+			FlagNegotiateUnicode |
+			FlagNegotiateVersion)
+
+	var buf bytes.Buffer
 	buf.Write(ntlmSignature)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(1)) // MessageType
-	_ = binary.Write(buf, binary.LittleEndian, flags)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1)) // MessageType
+	_ = binary.Write(&buf, binary.LittleEndian, flags)
 	// DomainNameFields (8 bytes - all zeros)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // DomainNameLen
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // DomainNameMaxLen
-	_ = binary.Write(buf, binary.LittleEndian, uint32(0)) // DomainNameBufferOffset
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // DomainNameLen
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // DomainNameMaxLen
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // DomainNameBufferOffset
 	// WorkstationFields (8 bytes - all zeros)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // WorkstationLen
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0)) // WorkstationMaxLen
-	_ = binary.Write(buf, binary.LittleEndian, uint32(0)) // WorkstationBufferOffset
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // WorkstationLen
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // WorkstationMaxLen
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // WorkstationBufferOffset
 	// Version (8 bytes)
 	buf.Write([]byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F}) // Windows Vista, NTLMSSP_REVISION_W2K3
 
@@ -113,7 +230,14 @@ func (n *NTLMv2) GetNegotiateMessage() []byte {
 	return n.negotiateMsg
 }
 
-// ChallengeMessage represents NTLM Type 2 message
+// GetNegotiateMessage returns the NTLM Type 1 (Negotiate) message.
+//
+// Deprecated: Use NegotiateMessage instead.
+func (n *NTLMv2) GetNegotiateMessage() []byte {
+	return n.NegotiateMessage()
+}
+
+// ChallengeMessage represents an NTLM Type 2 (Challenge) message.
 type ChallengeMessage struct {
 	NegotiateFlags  uint32
 	ServerChallenge [8]byte
@@ -122,7 +246,7 @@ type ChallengeMessage struct {
 	RawData         []byte // Original raw data for MIC computation
 }
 
-// ParseChallengeMessage parses an NTLM Type 2 (Challenge) message
+// ParseChallengeMessage parses an NTLM Type 2 (Challenge) message.
 func ParseChallengeMessage(data []byte) (*ChallengeMessage, error) {
 	if len(data) < 56 {
 		return nil, fmt.Errorf("ntlm: challenge message truncated (%d bytes): %w", len(data), io.ErrUnexpectedEOF)
@@ -134,21 +258,11 @@ func ParseChallengeMessage(data []byte) (*ChallengeMessage, error) {
 		return nil, fmt.Errorf("ntlm: unexpected message type %d, want 2", msgType)
 	}
 
-	// Store raw data for MIC computation
-	rawData := make([]byte, len(data))
-	copy(rawData, data)
+	// Store raw data for MIC computation.
+	rawData := slices.Clone(data)
 
-	// Skip signature (8) + messageType (4)
-	offset := 12
-
-	// TargetNameFields
-	targetNameLen := binary.LittleEndian.Uint16(rawData[offset:])
-	offset += 2
-	offset += 2 // MaxLen
-	targetNameOffset := binary.LittleEndian.Uint32(rawData[offset:])
-	offset += 4
-	_ = targetNameLen
-	_ = targetNameOffset
+	// Skip signature (8) + messageType (4) + TargetNameFields (8).
+	offset := 20
 
 	// NegotiateFlags
 	flags := binary.LittleEndian.Uint32(rawData[offset:])
@@ -189,17 +303,17 @@ func ParseChallengeMessage(data []byte) (*ChallengeMessage, error) {
 func extractTimestamp(targetInfo []byte) []byte {
 	offset := 0
 	for offset+4 <= len(targetInfo) {
-		avID := binary.LittleEndian.Uint16(targetInfo[offset:])
+		avID := AVPairID(binary.LittleEndian.Uint16(targetInfo[offset:]))
 		avLen := binary.LittleEndian.Uint16(targetInfo[offset+2:])
 		offset += 4
 
-		if avID == MsvAvEOL {
+		if avID == AVPairEOL {
 			break
 		}
 		if offset+int(avLen) > len(targetInfo) {
 			break
 		}
-		if avID == MsvAvTimestamp && avLen == 8 {
+		if avID == AVPairTimestamp && avLen == 8 {
 			return targetInfo[offset : offset+8]
 		}
 		offset += int(avLen)
@@ -207,57 +321,121 @@ func extractTimestamp(targetInfo []byte) []byte {
 	return nil
 }
 
-// modifyTargetInfoForMIC modifies TargetInfo to add MsvAvFlags with MIC_PROVIDED flag
-// Per MS-NLMP 3.1.5.1.2: When MIC is present, MsvAvFlags MUST have MIC_PROVIDED (0x02)
+// modifyTargetInfoForMIC modifies TargetInfo to include MsvAvFlags with the
+// MIC_PROVIDED flag (0x02) per MS-NLMP 3.1.5.1.2.
 func modifyTargetInfoForMIC(targetInfo []byte) []byte {
-	if len(targetInfo) == 0 {
+	return modifyTargetInfo(targetInfo, true, nil)
+}
+
+func modifyTargetInfo(targetInfo []byte, setMIC bool, channelBindings []byte) []byte {
+	hasCBT := len(channelBindings) == 16
+	if !setMIC && !hasCBT {
 		return targetInfo
 	}
 
-	// Find MsvAvFlags and MsvAvEOL positions
+	if len(targetInfo) == 0 {
+		if !hasCBT {
+			return targetInfo
+		}
+		var buf bytes.Buffer
+		if setMIC {
+			writeAVPairFlags(&buf, avFlagMICProvided)
+		}
+		writeAVPairChannelBindings(&buf, channelBindings)
+		writeAVPairEOL(&buf)
+		return buf.Bytes()
+	}
+
+	// Find MsvAvFlags, MsvAvChannelBindings, and MsvAvEOL positions.
 	flagsOffset := -1
+	cbOffset := -1
 	eolOffset := -1
 	offset := 0
 
 	for offset+4 <= len(targetInfo) {
-		avID := binary.LittleEndian.Uint16(targetInfo[offset:])
+		avID := AVPairID(binary.LittleEndian.Uint16(targetInfo[offset:]))
 		avLen := binary.LittleEndian.Uint16(targetInfo[offset+2:])
 		if offset+4+int(avLen) > len(targetInfo) {
 			break
 		}
 
-		if avID == MsvAvFlags && avLen >= 4 {
+		switch {
+		case avID == AVPairFlags && avLen >= 4:
 			flagsOffset = offset
-		}
-		if avID == MsvAvEOL {
+		case avID == AVPairChannelBindings && avLen == 16:
+			cbOffset = offset
+		case avID == AVPairEOL:
 			eolOffset = offset
+		}
+		if avID == AVPairEOL {
 			break
 		}
 		offset += 4 + int(avLen)
 	}
 
-	result := make([]byte, len(targetInfo))
-	copy(result, targetInfo)
-
-	if flagsOffset >= 0 {
-		// Update existing flags to include MIC_PROVIDED (0x02)
-		existingFlags := binary.LittleEndian.Uint32(result[flagsOffset+4:])
-		existingFlags |= 0x02 // MIC_PROVIDED
-		binary.LittleEndian.PutUint32(result[flagsOffset+4:], existingFlags)
-	} else if eolOffset >= 0 {
-		// Insert MsvAvFlags before MsvAvEOL
-		newPair := make([]byte, 8)
-		binary.LittleEndian.PutUint16(newPair[0:], MsvAvFlags) // AvId
-		binary.LittleEndian.PutUint16(newPair[2:], 4)          // AvLen
-		binary.LittleEndian.PutUint32(newPair[4:], 0x02)       // MIC_PROVIDED
-
-		result = append(result[:eolOffset], append(newPair, result[eolOffset:]...)...)
+	if eolOffset < 0 {
+		result := slices.Clone(targetInfo)
+		if setMIC && flagsOffset >= 0 {
+			existing := binary.LittleEndian.Uint32(result[flagsOffset+4:])
+			binary.LittleEndian.PutUint32(result[flagsOffset+4:], existing|avFlagMICProvided)
+		}
+		if hasCBT && cbOffset >= 0 {
+			copy(result[cbOffset+4:cbOffset+20], channelBindings)
+		}
+		var buf bytes.Buffer
+		buf.Write(result)
+		if setMIC && flagsOffset < 0 {
+			writeAVPairFlags(&buf, avFlagMICProvided)
+		}
+		if hasCBT && cbOffset < 0 {
+			writeAVPairChannelBindings(&buf, channelBindings)
+		}
+		writeAVPairEOL(&buf)
+		return buf.Bytes()
 	}
 
-	return result
+	prefix := slices.Clone(targetInfo[:eolOffset])
+	if setMIC && flagsOffset >= 0 {
+		existing := binary.LittleEndian.Uint32(prefix[flagsOffset+4:])
+		binary.LittleEndian.PutUint32(prefix[flagsOffset+4:], existing|avFlagMICProvided)
+	}
+	if hasCBT && cbOffset >= 0 {
+		copy(prefix[cbOffset+4:cbOffset+20], channelBindings)
+	}
+
+	var buf bytes.Buffer
+	buf.Write(prefix)
+	if setMIC && flagsOffset < 0 {
+		writeAVPairFlags(&buf, avFlagMICProvided)
+	}
+	if hasCBT && cbOffset < 0 {
+		writeAVPairChannelBindings(&buf, channelBindings)
+	}
+	buf.Write(targetInfo[eolOffset:])
+	return buf.Bytes()
 }
 
-// Security handles NTLM message encryption/decryption
+func writeAVPairFlags(buf *bytes.Buffer, flags uint32) {
+	var pair [8]byte
+	binary.LittleEndian.PutUint16(pair[0:2], uint16(AVPairFlags))
+	binary.LittleEndian.PutUint16(pair[2:4], 4)
+	binary.LittleEndian.PutUint32(pair[4:8], flags)
+	buf.Write(pair[:])
+}
+
+func writeAVPairChannelBindings(buf *bytes.Buffer, cbt []byte) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint16(hdr[0:2], uint16(AVPairChannelBindings))
+	binary.LittleEndian.PutUint16(hdr[2:4], 16)
+	buf.Write(hdr[:])
+	buf.Write(cbt)
+}
+
+func writeAVPairEOL(buf *bytes.Buffer) {
+	buf.Write([]byte{0x00, 0x00, 0x00, 0x00})
+}
+
+// Security handles NTLM message sealing and unsealing.
 type Security struct {
 	encryptRC4 *rc4.Cipher
 	decryptRC4 *rc4.Cipher
@@ -268,57 +446,62 @@ type Security struct {
 	recvFailed bool
 }
 
-// GetAuthenticateMessage processes challenge and returns Type 3 message and security context
-func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security) {
+// AuthenticateMessage processes an NTLM Type 2 (Challenge) message and returns
+// the Type 3 (Authenticate) message and the derived message security context.
+func (n *NTLMv2) AuthenticateMessage(challengeData []byte) ([]byte, *Security, error) {
 	challenge, err := ParseChallengeMessage(challengeData)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 	n.challengeMsg = challenge
 
-	if challenge.NegotiateFlags&NTLMSSP_NEGOTIATE_UNICODE != 0 {
-		n.enableUnicode = true
-	}
+	n.enableUnicode = challenge.NegotiateFlags&uint32(FlagNegotiateUnicode) != 0
 
-	// Get timestamp (use server's if available, else generate)
+	// Use server timestamp when present, otherwise generate current FILETIME.
 	var timestamp []byte
-	computeMIC := false
 	if challenge.Timestamp != nil {
 		timestamp = challenge.Timestamp
-		computeMIC = true
 	} else {
 		timestamp = makeTimestamp()
 	}
+	computeMIC := challenge.Timestamp != nil || len(n.channelBindings) == 16
 
-	// Generate client challenge
+	// Generate client challenge.
 	clientChallenge := make([]byte, 8)
 	if _, err := rand.Read(clientChallenge); err != nil {
-		return nil, nil
+		return nil, nil, fmt.Errorf("ntlm: generate client challenge: %w", err)
 	}
 
-	// Modify TargetInfo to include MIC_PROVIDED flag when MIC will be computed
-	targetInfo := challenge.TargetInfo
-	if computeMIC {
-		targetInfo = modifyTargetInfoForMIC(challenge.TargetInfo)
-	}
+	// Modify TargetInfo with MIC_PROVIDED and optional MsvAvChannelBindings.
+	targetInfo := modifyTargetInfo(challenge.TargetInfo, computeMIC, n.channelBindings)
 
-	// Compute responses
+	// Compute responses.
 	ntChallengeResponse, lmChallengeResponse, sessionBaseKey := n.computeResponseV2(
 		challenge.ServerChallenge[:], clientChallenge, timestamp, targetInfo)
 
-	// Key exchange
+	// Key exchange.
 	exportedSessionKey := make([]byte, 16)
 	if _, err := rand.Read(exportedSessionKey); err != nil {
-		return nil, nil
+		return nil, nil, fmt.Errorf("ntlm: generate session key: %w", err)
 	}
 
 	encryptedRandomSessionKey := make([]byte, 16)
-	rc, _ := rc4.NewCipher(sessionBaseKey) // #nosec G405 -- RC4 is required by NTLMv2 authentication protocol
+	rc, err := rc4.NewCipher(sessionBaseKey) // #nosec G405 -- RC4 is required by NTLMv2 authentication protocol
+	if err != nil {
+		return nil, nil, fmt.Errorf("ntlm: init key exchange cipher: %w", err)
+	}
 	rc.XORKeyStream(encryptedRandomSessionKey, exportedSessionKey)
 
-	// Build authenticate message
-	domain, user, _ := n.GetEncodedCredentials()
-	workstation := []byte{}
+	// Build authenticate message.
+	domain, user, _ := n.EncodedCredentials()
+	var workstation []byte
+	if n.workstation != "" {
+		if n.enableUnicode {
+			workstation = unicodeEncode(n.workstation)
+		} else {
+			workstation = []byte(n.workstation)
+		}
+	}
 
 	authMsg, err := n.buildAuthenticateMessage(
 		challenge.NegotiateFlags,
@@ -326,29 +509,32 @@ func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security
 		lmChallengeResponse, ntChallengeResponse,
 		encryptedRandomSessionKey)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 
-	// Compute MIC if needed
+	// Compute MIC if needed (offset 72..88 in the 88-byte fixed header).
 	if computeMIC {
 		mic := n.computeMIC(exportedSessionKey, authMsg)
-		// MIC is at offset 72 in the authenticate message
 		copy(authMsg[72:88], mic)
 	}
 
 	n.authMsg = authMsg
 
-	// Create security context
-	// Per MS-NLMP, with Extended Session Security, keys are derived using MD5
-	// SignKey = MD5(SessionBaseKey || MagicConstant)
-	// SealKey = MD5(SessionBaseKey || MagicConstant)
-	clientSigningKey := md5Hash(append(exportedSessionKey, append([]byte("session key to client-to-server signing key magic constant"), 0x00)...))
-	serverSigningKey := md5Hash(append(exportedSessionKey, append([]byte("session key to server-to-client signing key magic constant"), 0x00)...))
-	clientSealingKey := md5Hash(append(exportedSessionKey, append([]byte("session key to client-to-server sealing key magic constant"), 0x00)...))
-	serverSealingKey := md5Hash(append(exportedSessionKey, append([]byte("session key to server-to-client sealing key magic constant"), 0x00)...))
+	// Per MS-NLMP with Extended Session Security, signing and sealing keys are
+	// derived as MD5(ExportedSessionKey || MagicConstant).
+	clientSigningKey := deriveKey(exportedSessionKey, clientSignKeyMagic)
+	serverSigningKey := deriveKey(exportedSessionKey, serverSignKeyMagic)
+	clientSealingKey := deriveKey(exportedSessionKey, clientSealKeyMagic)
+	serverSealingKey := deriveKey(exportedSessionKey, serverSealKeyMagic)
 
-	encryptRC4, _ := rc4.NewCipher(clientSealingKey) // #nosec G405 -- RC4 is required by NTLMv2 authentication protocol
-	decryptRC4, _ := rc4.NewCipher(serverSealingKey) // #nosec G405 -- RC4 is required by NTLMv2 authentication protocol
+	encryptRC4, err := rc4.NewCipher(clientSealingKey) // #nosec G405 -- RC4 is required by NTLMv2 authentication protocol
+	if err != nil {
+		return nil, nil, fmt.Errorf("ntlm: init client seal cipher: %w", err)
+	}
+	decryptRC4, err := rc4.NewCipher(serverSealingKey) // #nosec G405 -- RC4 is required by NTLMv2 authentication protocol
+	if err != nil {
+		return nil, nil, fmt.Errorf("ntlm: init server seal cipher: %w", err)
+	}
 
 	return authMsg, &Security{
 		encryptRC4: encryptRC4,
@@ -357,12 +543,24 @@ func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security
 		verifyKey:  serverSigningKey,
 		seqNum:     0,
 		recvSeqNum: 0,
+	}, nil
+}
+
+// GetAuthenticateMessage processes challengeData and returns the Type 3 message
+// and security context, or (nil, nil) on error.
+//
+// Deprecated: Use AuthenticateMessage instead.
+func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security) {
+	msg, sec, err := n.AuthenticateMessage(challengeData)
+	if err != nil {
+		return nil, nil
 	}
+	return msg, sec
 }
 
 func (n *NTLMv2) computeResponseV2(serverChallenge, clientChallenge, timestamp, targetInfo []byte) ([]byte, []byte, []byte) {
-	// Build temp
-	temp := &bytes.Buffer{}
+	// Build temp.
+	var temp bytes.Buffer
 	temp.Write([]byte{0x01, 0x01})                         // RespType, HiRespType
 	temp.Write([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00}) // Reserved
 	temp.Write(timestamp)                                  // TimeStamp
@@ -370,17 +568,27 @@ func (n *NTLMv2) computeResponseV2(serverChallenge, clientChallenge, timestamp, 
 	temp.Write([]byte{0x00, 0x00, 0x00, 0x00})             // Reserved
 	temp.Write(targetInfo)                                 // AvPairs
 	temp.Write([]byte{0x00, 0x00, 0x00, 0x00})             // Reserved
+	tempBytes := temp.Bytes()
 
 	// NTProofStr = HMAC_MD5(ResponseKeyNT, ServerChallenge || temp)
-	ntBuf := append(serverChallenge, temp.Bytes()...)
-	ntProofStr := hmacMD5(n.respKeyNT, ntBuf)
+	ntH := hmac.New(md5.New, n.respKeyNT)
+	ntH.Write(serverChallenge)
+	ntH.Write(tempBytes)
+	ntProofStr := ntH.Sum(nil)
 
 	// NtChallengeResponse = NTProofStr || temp
-	ntChallengeResponse := append(ntProofStr, temp.Bytes()...)
+	ntChallengeResponse := make([]byte, 0, len(ntProofStr)+len(tempBytes))
+	ntChallengeResponse = append(ntChallengeResponse, ntProofStr...)
+	ntChallengeResponse = append(ntChallengeResponse, tempBytes...)
 
 	// LmChallengeResponse = HMAC_MD5(ResponseKeyLM, ServerChallenge || ClientChallenge) || ClientChallenge
-	lmBuf := append(serverChallenge, clientChallenge...)
-	lmChallengeResponse := append(hmacMD5(n.respKeyLM, lmBuf), clientChallenge...)
+	lmH := hmac.New(md5.New, n.respKeyLM)
+	lmH.Write(serverChallenge)
+	lmH.Write(clientChallenge)
+	lmProof := lmH.Sum(nil)
+	lmChallengeResponse := make([]byte, 0, len(lmProof)+len(clientChallenge))
+	lmChallengeResponse = append(lmChallengeResponse, lmProof...)
+	lmChallengeResponse = append(lmChallengeResponse, clientChallenge...)
 
 	// SessionBaseKey = HMAC_MD5(ResponseKeyNT, NTProofStr)
 	sessionBaseKey := hmacMD5(n.respKeyNT, ntProofStr)
@@ -396,30 +604,31 @@ func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstatio
 		}
 	}
 
-	// Calculate payload offset
-	payloadOffset := uint32(88) // Fixed header size including MIC
+	// Fixed header size including 8-byte Version and 16-byte MIC.
+	const payloadOffset = uint32(88)
 
-	buf := &bytes.Buffer{}
+	var buf bytes.Buffer
 	buf.Write(ntlmSignature)
-	_ = binary.Write(buf, binary.LittleEndian, uint32(3)) // MessageType
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(3)) // MessageType
 
 	currentOffset := payloadOffset
 	for _, f := range fields {
 		fieldLen := uint16(len(f)) // #nosec G115 -- checked <= math.MaxUint16 above
-		_ = binary.Write(buf, binary.LittleEndian, fieldLen)
-		_ = binary.Write(buf, binary.LittleEndian, fieldLen)
-		_ = binary.Write(buf, binary.LittleEndian, currentOffset)
+		_ = binary.Write(&buf, binary.LittleEndian, fieldLen)
+		_ = binary.Write(&buf, binary.LittleEndian, fieldLen)
+		_ = binary.Write(&buf, binary.LittleEndian, currentOffset)
 		currentOffset += uint32(fieldLen)
 	}
 
 	// NegotiateFlags
-	_ = binary.Write(buf, binary.LittleEndian, flags)
+	_ = binary.Write(&buf, binary.LittleEndian, flags)
 
 	// Version (8 bytes)
 	buf.Write([]byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F})
 
-	// MIC (16 bytes - zeros for now, filled in later if needed)
-	buf.Write(make([]byte, 16))
+	// MIC (16 bytes - zeroed for now, filled in later if needed)
+	var zeroMIC [16]byte
+	buf.Write(zeroMIC[:])
 
 	// Payload
 	for _, f := range fields {
@@ -430,115 +639,149 @@ func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstatio
 }
 
 func (n *NTLMv2) computeMIC(exportedSessionKey, authMsg []byte) []byte {
-	buf := &bytes.Buffer{}
-	buf.Write(n.negotiateMsg)
-	// Use raw challenge data for MIC computation
-	buf.Write(n.challengeMsg.RawData)
-	// Write authMsg with zeroed MIC field
-	micZeroed := make([]byte, len(authMsg))
-	copy(micZeroed, authMsg)
-	for i := 72; i < 88 && i < len(micZeroed); i++ {
-		micZeroed[i] = 0
+	h := hmac.New(md5.New, exportedSessionKey)
+	h.Write(n.negotiateMsg)
+	h.Write(n.challengeMsg.RawData)
+	if len(authMsg) >= 88 {
+		var zeroMIC [16]byte
+		h.Write(authMsg[:72])
+		h.Write(zeroMIC[:])
+		h.Write(authMsg[88:])
+	} else {
+		micZeroed := slices.Clone(authMsg)
+		for i := 72; i < len(micZeroed); i++ {
+			micZeroed[i] = 0
+		}
+		h.Write(micZeroed)
 	}
-	buf.Write(micZeroed)
-	return hmacMD5(exportedSessionKey, buf.Bytes())[:16]
+	return h.Sum(nil)[:16]
 }
 
-// GetEncodedCredentials returns domain, user, password encoded appropriately for NTLM
-func (n *NTLMv2) GetEncodedCredentials() ([]byte, []byte, []byte) {
+// EncodedCredentials returns domain, user, and password encoded according to
+// the negotiated Unicode or OEM mode for NTLM.
+func (n *NTLMv2) EncodedCredentials() (domain, user, password []byte) {
 	if n.enableUnicode {
 		return unicodeEncode(n.domain), unicodeEncode(n.user), unicodeEncode(n.password)
 	}
 	return []byte(n.domain), []byte(n.user), []byte(n.password)
 }
 
-// GetCredSSPCredentials returns domain, user, password as UTF-16LE for CredSSP TSCredentials
-// Per MS-CSSP, TSPasswordCreds MUST always use UTF-16LE encoding
-func (n *NTLMv2) GetCredSSPCredentials() ([]byte, []byte, []byte) {
+// GetEncodedCredentials returns domain, user, and password encoded for NTLM.
+//
+// Deprecated: Use EncodedCredentials instead.
+func (n *NTLMv2) GetEncodedCredentials() ([]byte, []byte, []byte) {
+	return n.EncodedCredentials()
+}
+
+// CredSSPCredentials returns domain, user, and password encoded as UTF-16LE for
+// CredSSP TSCredentials (MS-CSSP requires UTF-16LE for TSPasswordCreds).
+func (n *NTLMv2) CredSSPCredentials() (domain, user, password []byte) {
 	return unicodeEncode(n.domain), unicodeEncode(n.user), unicodeEncode(n.password)
 }
 
-// GssEncrypt encrypts data using NTLM seal
-// Per MS-NLMP: First encrypt data, THEN compute and encrypt signature
+// GetCredSSPCredentials returns domain, user, and password as UTF-16LE for
+// CredSSP TSCredentials.
+//
+// Deprecated: Use CredSSPCredentials instead.
+func (n *NTLMv2) GetCredSSPCredentials() ([]byte, []byte, []byte) {
+	return n.CredSSPCredentials()
+}
+
+// GssEncrypt encrypts data using NTLM seal.
+// Per MS-NLMP, data is encrypted first, then the signature checksum over the
+// original plaintext is computed and encrypted with the continuing RC4 stream.
 func (s *Security) GssEncrypt(data []byte) []byte {
-	// Step 1: Encrypt the data FIRST
+	// Step 1: Encrypt the data first.
 	encrypted := make([]byte, len(data))
 	s.encryptRC4.XORKeyStream(encrypted, data)
 
-	// Step 2: Compute signature over ORIGINAL plaintext (not encrypted)
-	seqBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(seqBuf, s.seqNum)
+	// Step 2: Compute signature over sequence number and original plaintext.
+	var seqBuf [4]byte
+	binary.LittleEndian.PutUint32(seqBuf[:], s.seqNum)
 
-	signBuf := &bytes.Buffer{}
-	signBuf.Write(seqBuf)
-	signBuf.Write(data) // Use original plaintext for signature
-	sig := hmacMD5(s.signingKey, signBuf.Bytes())[:8]
+	mac := hmac.New(md5.New, s.signingKey)
+	mac.Write(seqBuf[:])
+	mac.Write(data)
+	sig := mac.Sum(nil)[:8]
 
-	// Step 3: Encrypt the signature checksum (RC4 state continues from data encryption)
+	// Step 3: Encrypt the signature checksum (RC4 state continues from data encryption).
 	checksum := make([]byte, 8)
 	s.encryptRC4.XORKeyStream(checksum, sig)
 
-	// Build GSS token: Version(4) + Checksum(8) + SeqNum(4) + EncryptedData
-	result := &bytes.Buffer{}
-	_ = binary.Write(result, binary.LittleEndian, uint32(0x00000001)) // Version
-	result.Write(checksum)
-	_ = binary.Write(result, binary.LittleEndian, s.seqNum)
-	result.Write(encrypted)
+	// Build GSS token: Version(4) + Checksum(8) + SeqNum(4) + EncryptedData.
+	result := make([]byte, 16+len(encrypted))
+	binary.LittleEndian.PutUint32(result[0:4], 0x00000001)
+	copy(result[4:12], checksum)
+	binary.LittleEndian.PutUint32(result[12:16], s.seqNum)
+	copy(result[16:], encrypted)
 
 	s.seqNum++
-	return result.Bytes()
+	return result
 }
 
-// GssDecrypt decrypts data using NTLM unseal
-// Input format: Version(4) + Checksum(8) + SeqNum(4) + EncryptedData
-func (s *Security) GssDecrypt(data []byte) []byte {
+// Unseal decrypts and verifies a GSS-wrapped NTLM token of the form
+// Version(4) + Checksum(8) + SeqNum(4) + EncryptedData. It returns a non-nil
+// empty slice for valid empty plaintexts and an error on malformed, replayed,
+// or tampered input. Once a checksum mismatch advances the RC4 keystream, the
+// receive context is permanently poisoned and subsequent Unseal calls fail.
+func (s *Security) Unseal(data []byte) ([]byte, error) {
 	if s.recvFailed {
-		return nil
+		return nil, errors.New("ntlm: receive security context desynchronized after prior checksum failure")
 	}
 	if len(data) < 16 {
-		return nil
+		return nil, fmt.Errorf("ntlm: sealed message truncated (%d bytes): %w", len(data), io.ErrUnexpectedEOF)
 	}
 
-	// Parse signature
 	version := binary.LittleEndian.Uint32(data[0:4])
 	if version != 1 {
-		return nil // Invalid version
+		return nil, fmt.Errorf("ntlm: unsupported GSS seal version %d", version)
 	}
 	receivedChecksum := data[4:12]
 	receivedSeqNum := binary.LittleEndian.Uint32(data[12:16])
 	if receivedSeqNum != s.recvSeqNum {
-		return nil // Out-of-order or replayed message
+		return nil, fmt.Errorf("ntlm: unexpected sequence number %d, want %d", receivedSeqNum, s.recvSeqNum)
 	}
 	encrypted := data[16:]
 
-	// Decrypt the data
+	// Decrypt the data.
 	decrypted := make([]byte, len(encrypted))
 	s.decryptRC4.XORKeyStream(decrypted, encrypted)
 
-	// Verify checksum: compute expected checksum over decrypted plaintext
-	seqBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(seqBuf, receivedSeqNum)
+	// Verify checksum over sequence number and decrypted plaintext.
+	var seqBuf [4]byte
+	binary.LittleEndian.PutUint32(seqBuf[:], receivedSeqNum)
 
-	signBuf := &bytes.Buffer{}
-	signBuf.Write(seqBuf)
-	signBuf.Write(decrypted)
-	expectedSig := hmacMD5(s.verifyKey, signBuf.Bytes())[:8]
+	mac := hmac.New(md5.New, s.verifyKey)
+	mac.Write(seqBuf[:])
+	mac.Write(decrypted)
+	expectedSig := mac.Sum(nil)[:8]
 
-	// Encrypt the expected signature (RC4 state continues from data decryption)
+	// Encrypt the expected signature (RC4 state continues from data decryption).
 	expectedChecksum := make([]byte, 8)
 	s.decryptRC4.XORKeyStream(expectedChecksum, expectedSig)
 
-	// Compare checksums (constant-time comparison to prevent timing attacks)
+	// Compare checksums in constant time to prevent timing attacks.
 	if !hmac.Equal(receivedChecksum, expectedChecksum) {
 		s.recvFailed = true
-		return nil // Checksum verification failed; RC4 keystream is now desynchronized
+		return nil, errors.New("ntlm: invalid GSS checksum")
 	}
 
 	s.recvSeqNum++
+	return decrypted, nil
+}
+
+// GssDecrypt decrypts data using NTLM unseal, returning nil on failure.
+//
+// Deprecated: Use Unseal instead to distinguish errors from empty plaintext.
+func (s *Security) GssDecrypt(data []byte) []byte {
+	decrypted, err := s.Unseal(data)
+	if err != nil {
+		return nil
+	}
 	return decrypted
 }
 
-// Helper functions
+// Helper functions.
 
 func unicodeEncode(s string) []byte {
 	runes := utf16.Encode([]rune(s))
@@ -552,13 +795,20 @@ func unicodeEncode(s string) []byte {
 func ntowfv2(password, user, domain string) []byte {
 	// NTOWFv2 = HMAC_MD5(MD4(UNICODE(Password)), UNICODE(ConcatenationOf(Uppercase(User), Domain)))
 	passHash := md4(unicodeEncode(password))
-	concat := unicodeEncode(toUpper(user) + domain)
+	concat := unicodeEncode(strings.ToUpper(user) + domain)
 	return hmacMD5(passHash, concat)
 }
 
 func lmowfv2(password, user, domain string) []byte {
-	// LMOWFv2 = NTOWFv2 (same computation)
+	// LMOWFv2 = NTOWFv2 (same computation).
 	return ntowfv2(password, user, domain)
+}
+
+func deriveKey(sessionKey []byte, magic string) []byte {
+	h := md5.New() // #nosec G401 -- MD5 is required by NTLMv2 authentication protocol
+	h.Write(sessionKey)
+	_, _ = io.WriteString(h, magic)
+	return h.Sum(nil)
 }
 
 func hmacMD5(key, data []byte) []byte {
@@ -583,8 +833,4 @@ func makeTimestamp() []byte {
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint64(buf, ft)
 	return buf
-}
-
-func toUpper(s string) string {
-	return strings.ToUpper(s)
 }

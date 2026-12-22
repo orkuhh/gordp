@@ -75,7 +75,7 @@ func buildBenchRFXFrame(mode uint8, numTiles int, sparse bool, seed int64) []byt
 	for i := range numTiles {
 		comp := encoded[i&3]
 		tl := uint32(19 + len(comp[0]) + len(comp[1]) + len(comp[2]))
-		tilesBuf = le.AppendUint16(tilesBuf, CBT_TILE)
+		tilesBuf = le.AppendUint16(tilesBuf, BlockTile)
 		tilesBuf = le.AppendUint32(tilesBuf, tl)
 		tilesBuf = append(tilesBuf, 0, 0, 0) // quantIdxY, Cb, Cr
 		tilesBuf = le.AppendUint16(tilesBuf, uint16(i%30))
@@ -88,16 +88,16 @@ func buildBenchRFXFrame(mode uint8, numTiles int, sparse bool, seed int64) []byt
 		tilesBuf = append(tilesBuf, comp[2]...)
 	}
 
-	// WBT_FRAME_BEGIN (6 hdr + 2 chan + 6 body = 14)
+	// BlockFrameBegin (6 hdr + 2 chan + 6 body = 14)
 	var out []byte
-	out = le.AppendUint16(out, WBT_FRAME_BEGIN)
+	out = le.AppendUint16(out, BlockFrameBegin)
 	out = le.AppendUint32(out, 14)
 	out = append(out, 1, 0)
 	out = le.AppendUint32(out, 1) // frameIdx
 	out = le.AppendUint16(out, 1) // numRegions
 
-	// WBT_REGION (6 hdr + 2 chan + 3 + 8 + 4 = 23)
-	out = le.AppendUint16(out, WBT_REGION)
+	// BlockRegion (6 hdr + 2 chan + 3 + 8 + 4 = 23)
+	out = le.AppendUint16(out, BlockRegion)
 	out = le.AppendUint32(out, 23)
 	out = append(out, 1, 0)
 	out = append(out, 1) // regionFlags
@@ -106,20 +106,20 @@ func buildBenchRFXFrame(mode uint8, numTiles int, sparse bool, seed int64) []byt
 	out = le.AppendUint16(out, 0)
 	out = le.AppendUint16(out, 1920)
 	out = le.AppendUint16(out, 1080)
-	out = le.AppendUint16(out, CBT_REGION)
+	out = le.AppendUint16(out, BlockRegionType)
 	out = le.AppendUint16(out, 1)
 
-	// WBT_EXTENSION / CBT_TILESET
-	entFlag := CLW_ENTROPY_RLGR3
+	// BlockExtension / BlockTileset
+	entFlag := EntropyRLGR3
 	if mode == RLGR1 {
-		entFlag = CLW_ENTROPY_RLGR1
+		entFlag = EntropyRLGR1
 	}
 	props := uint16(entFlag) << 10
 	tsLen := uint32(6 + 2 + 14 + len(qPacked) + len(tilesBuf))
-	out = le.AppendUint16(out, WBT_EXTENSION)
+	out = le.AppendUint16(out, BlockExtension)
 	out = le.AppendUint32(out, tsLen)
 	out = append(out, 1, 0)
-	out = le.AppendUint16(out, CBT_TILESET)
+	out = le.AppendUint16(out, BlockTileset)
 	out = le.AppendUint16(out, 0)
 	out = le.AppendUint16(out, props)
 	out = append(out, 1, 64) // numQuant=1, tileSize=64
@@ -128,8 +128,8 @@ func buildBenchRFXFrame(mode uint8, numTiles int, sparse bool, seed int64) []byt
 	out = append(out, qPacked...)
 	out = append(out, tilesBuf...)
 
-	// WBT_FRAME_END (6 hdr + 2 chan = 8)
-	out = le.AppendUint16(out, WBT_FRAME_END)
+	// BlockFrameEnd (6 hdr + 2 chan = 8)
+	out = le.AppendUint16(out, BlockFrameEnd)
 	out = le.AppendUint32(out, 8)
 	out = append(out, 1, 0)
 	return out

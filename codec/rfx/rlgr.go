@@ -760,11 +760,3 @@ func rlgr3Decode(data []byte, out []int16) error {
 	}
 	return nil
 }
-
-// unmapSign turns code = 2*|v| - (v<0) back into v.
-func unmapSign(code uint32) (int16, bool) {
-	if code >= 0xFFFF {
-		return 0, false
-	}
-	return int16((code >> 1) ^ -(code & 1)), true
-}

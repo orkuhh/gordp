@@ -39,9 +39,8 @@ var paletteMu sync.RWMutex
 // currentPalette holds the active 256-color palette (set by server via palette update)
 var currentPalette [256][4]byte // RGBA format
 
-// SetPalette updates the current palette from server data
-// RDP palette format: array of RGB entries (R, G, B - 3 bytes each)
-// Thread-safe: uses mutex for concurrent access.
+// SetPalette updates the current palette from server data (3 bytes per RGB entry).
+// It is safe for concurrent use.
 func SetPalette(data []byte, numColors int) {
 	paletteMu.Lock()
 	defer paletteMu.Unlock()
@@ -61,8 +60,8 @@ func SetPalette(data []byte, numColors int) {
 // Palette is a 256-colour palette, RGBA.
 type Palette [256][4]byte
 
-// Palette8ToRGBA converts 8-bit paletted data to 32-bit RGBA using current palette
-// Thread-safe: uses mutex for concurrent access.
+// Palette8ToRGBA converts 8-bit paletted data to 32-bit RGBA using the current palette.
+// It is safe for concurrent use.
 func Palette8ToRGBA(src []byte, dst []byte) {
 	paletteMu.RLock()
 	pal := Palette(currentPalette)
@@ -187,7 +186,7 @@ var defaultPalette = [256][3]byte{
 	{0xFF, 0xFF, 0xFF}, // 255: White
 }
 
-// RGB555ToRGBA converts 15-bit RGB555 to 32-bit RGBA
+// RGB555ToRGBA converts 15-bit RGB555 pixels to 32-bit RGBA.
 func RGB555ToRGBA(src []byte, dst []byte) {
 	n := min(len(src)/2, len(dst)/4)
 	if n == 0 {
@@ -240,7 +239,7 @@ func init() {
 	}
 }
 
-// RGB565ToRGBA converts 16-bit RGB565 to 32-bit RGBA
+// RGB565ToRGBA converts 16-bit RGB565 pixels to 32-bit RGBA.
 func RGB565ToRGBA(src []byte, dst []byte) {
 	n := min(len(src)/2, len(dst)/4)
 	if n == 0 {
@@ -271,7 +270,7 @@ func RGB565ToRGBA(src []byte, dst []byte) {
 	}
 }
 
-// BGR24ToRGBA converts 24-bit BGR to 32-bit RGBA
+// BGR24ToRGBA converts 24-bit BGR pixels to 32-bit RGBA.
 func BGR24ToRGBA(src []byte, dst []byte) {
 	n := min(len(src)/3, len(dst)/4)
 	if n == 0 {
@@ -307,7 +306,7 @@ func BGR24ToRGBA(src []byte, dst []byte) {
 	}
 }
 
-// BGRA32ToRGBA converts 32-bit BGRA to 32-bit RGBA
+// BGRA32ToRGBA converts 32-bit BGRA pixels to 32-bit RGBA.
 func BGRA32ToRGBA(src []byte, dst []byte) {
 	npix := min(len(src)/4, len(dst)/4)
 	if npix == 0 {

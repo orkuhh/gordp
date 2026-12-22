@@ -6,6 +6,7 @@ import (
 	"io"
 )
 
+// Data represents an X.224 Data (DT) TPDU.
 type Data struct {
 	LI       uint8
 	DTROA    uint8
@@ -13,6 +14,7 @@ type Data struct {
 	UserData []byte
 }
 
+// Serialize encodes the X.224 Data TPDU to wire format.
 func (pdu *Data) Serialize() []byte {
 	out := make([]byte, 3+len(pdu.UserData))
 	out[0] = pdu.LI
@@ -22,6 +24,7 @@ func (pdu *Data) Serialize() []byte {
 	return out
 }
 
+// Deserialize reads and validates the 3-byte X.224 Data TPDU header from wire.
 func (pdu *Data) Deserialize(wire io.Reader) error {
 	if b, ok := wire.(*bytes.Buffer); ok {
 		if b.Len() < 3 {
@@ -55,6 +58,7 @@ type fixedHeaderSender interface {
 	SendFixedHeaders(h1 [3]byte, h1Len int, h2 [8]byte, h2Len int, h3 [18]byte, h3Len int, payload []byte) error
 }
 
+// Send transmits userData wrapped in an X.224 Data TPDU.
 func (p *Protocol) Send(userData []byte) error {
 	return p.SendChunks(nil, userData)
 }
