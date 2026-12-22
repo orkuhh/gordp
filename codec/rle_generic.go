@@ -371,9 +371,9 @@ func rleDecodeTo(src, dest []byte, rowDelta, bpp int, white uint32) (int, bool) 
 	}
 }
 
-// rleCopyPrevRowShort copies rem bytes (1..16) from dest[d-rowDelta:] to
+// rleCopyPrevRowShort copies rem bytes (0..16) from dest[d-rowDelta:] to
 // dest[d:] with no overlap and no runtime.memmove overhead.
-// Caller guarantees !first, rem > 0, rem <= rowDelta, rem <= 16, and d+rem <= len(dest).
+// Caller guarantees !first, 0 <= rem <= rowDelta, rem <= 16, and d+rem <= len(dest).
 func rleCopyPrevRowShort(dest []byte, d, rowDelta, rem int) int {
 	s := d - rowDelta
 	db := dest[d : d+rem : d+rem]

@@ -543,11 +543,16 @@ func ApplyPCMVolumeInto(dst, data []byte, bitsPerSample, channels uint16, vol ui
 // ApplyPCMVolume applies RDPSND per-channel linear gain (0x0000 muted .. 0xFFFF unity)
 // to 8-bit unsigned or 16-bit signed little-endian PCM bytes.
 func ApplyPCMVolume(data []byte, channels, bitsPerSample int, volumeLeft, volumeRight uint16) []byte {
+	if bitsPerSample != 8 && bitsPerSample != 16 {
+		return data
+	}
 	if channels < 0 {
 		channels = 0
+	} else if channels > 2 {
+		channels = 2
 	}
 	vol := uint32(volumeLeft) | uint32(volumeRight)<<16
-	return ApplyPCMVolumeInto(nil, data, uint16(bitsPerSample), uint16(channels), vol) // #nosec G115 -- valid bitsPerSample are 8 or 16; channels clamped >= 0
+	return ApplyPCMVolumeInto(nil, data, uint16(bitsPerSample), uint16(channels), vol) // #nosec G115 -- bitsPerSample is 8 or 16; channels clamped to [0, 2]
 }
 
 // deliver gives the callback audio in the client's format formatNo.
@@ -599,8 +604,6 @@ func (h *AudioHandler) deliverWithBuf(data []byte, formatNo, timestamp uint16, u
 		out = ApplyPCMVolumeInto(dst, data, format.BitsPerSample, format.Channels, vol)
 		if useVolBuf && cap(out) > 0 && cap(out) <= 64<<10 && (len(data) == 0 || &out[0] != &data[0]) {
 			h.volBuf = out[:0]
-		} else if useVolBuf && cap(out) > 64<<10 && (len(data) == 0 || &out[0] != &data[0]) {
-			h.volBuf = nil
 		}
 	}
 	cb(out, &format, timestamp)

@@ -19,8 +19,8 @@ import (
 var updateCounter atomic.Int64
 
 // GetUpdate reads the next screen update from the RDP server.
-// The returned *Update (and, for fast-path updates, its Data slice) may be
-// reused by the next call to GetUpdate; callers retaining it must copy it.
+// The returned *Update and its Data slice may be reused by the next call to
+// GetUpdate; callers retaining either must copy them.
 func (c *Client) GetUpdate() (*Update, error) {
 	for {
 		c.connMu.RLock()

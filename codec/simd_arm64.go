@@ -6,7 +6,8 @@ package codec
 const useSIMD = true
 
 // All assembly entry points treat non-positive counts as no-ops (or return 0/error
-// for planarDecodeDeltaRowsSIMD). Callers must supply suitably sized buffers.
+// for planarDecodeDeltaRowsSIMD). Callers must supply suitably sized buffers,
+// and yCoCg* callers guarantee 8 <= shift8 <= 15.
 
 //go:noescape
 func yCoCg420RowOpaqueSIMD(yRow, coRow, cgRow, out *byte, n16 int, shift8 uint64, swapRB int)

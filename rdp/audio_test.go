@@ -601,3 +601,22 @@ func (c *captureWireConn) Write(p []byte) (int, error) {
 	c.writes = append(c.writes, append([]byte(nil), p...))
 	return len(p), nil
 }
+
+func TestApplyPCMVolumeOutOfRangeArgs(t *testing.T) {
+	in := []byte{0x00, 0x40, 0x00, 0x40}
+	// bitsPerSample values that would wrap uint16 to 8 or 16 must leave data untouched.
+	for _, bps := range []int{0, 24, 32, -16, 65544, 65552} {
+		out := ApplyPCMVolume(in, 2, bps, 0, 0)
+		if !bytes.Equal(out, in) {
+			t.Fatalf("ApplyPCMVolume(bps=%d) mutated data: %x", bps, out)
+		}
+	}
+	// channels values > 2 (including uint16-wrapping 65536/65537) must clamp to stereo, not mono.
+	wantStereo := ApplyPCMVolume(in, 2, 16, 0xFFFF, 0x0000)
+	for _, ch := range []int{6, 65536, 65537} {
+		got := ApplyPCMVolume(in, ch, 16, 0xFFFF, 0x0000)
+		if !bytes.Equal(got, wantStereo) {
+			t.Fatalf("ApplyPCMVolume(channels=%d) = %x, want stereo %x", ch, got, wantStereo)
+		}
+	}
+}
