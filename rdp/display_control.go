@@ -168,9 +168,35 @@ func (h *DisplayControlHandler) handleCaps(data []byte) error {
 	return h.sendDRDYNVC(response.Serialize())
 }
 
+// evictChannelIDLocked clears any prior owner of channelID across display
+// control, graphics pipeline, and custom dynamic channel slots.
+// Caller must hold h.mu.
+func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
+	if h.dispChannelID == channelID {
+		h.dispChannelID = 0
+		h.ready = false
+		h.caps = nil
+		h.hasPending = false
+	}
+	if h.gfxChannelID == channelID {
+		h.gfxChannelID = 0
+		h.gfxActive = false
+		h.gfxTotal = 0
+		h.gfxReasm = h.gfxReasm[:0]
+	}
+	if prevName, ok := h.customByID[channelID]; ok {
+		delete(h.customByID, channelID)
+		if h.customByName[prevName] == channelID {
+			delete(h.customByName, prevName)
+		}
+	}
+	delete(h.partial, channelID)
+}
+
 // handleCreateRequest answers the server opening a dynamic channel
 // (DYNVC_CREATE_REQ, MS-RDPEDYC 2.2.2.1): the client takes the display
-// control channel and refuses the others.
+// control channel, graphics pipeline channel, and registered custom channels,
+// refusing channel ID 0 and unregistered channels.
 func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) error {
 	h.dataMu.Lock()
 	defer h.dataMu.Unlock()
@@ -187,43 +213,43 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 	gfx := h.client.getGraphics()
 	var (
 		needReset    bool
+		gfxOpened    func()
 		customOpened func(uint32)
 	)
-	switch {
-	case name == rdpedisp.ChannelName:
-		status = drdynvc.CreateResultOK
-		h.mu.Lock()
-		h.dispChannelID = channelID
-		delete(h.partial, channelID)
-		h.mu.Unlock()
-	case name == GraphicsChannelName && gfx != nil:
-		status = drdynvc.CreateResultOK
-		h.mu.Lock()
-		h.gfxChannelID = channelID
-		delete(h.partial, channelID)
-		needReset = h.gfxOpenedOnce
-		h.gfxOpenedOnce = true
-		h.gfxActive = false
-		h.gfxTotal = 0
-		h.gfxReasm = h.gfxReasm[:0]
-		h.mu.Unlock()
-		if needReset {
-			gfx.reset()
-		}
-	default:
-		if channelID != 0 {
+	if channelID != 0 {
+		switch {
+		case name == rdpedisp.ChannelName:
+			status = drdynvc.CreateResultOK
+			h.mu.Lock()
+			h.evictChannelIDLocked(channelID)
+			h.dispChannelID = channelID
+			h.mu.Unlock()
+		case name == GraphicsChannelName && gfx != nil:
+			status = drdynvc.CreateResultOK
+			gfxOpened = gfx.h.Opened
+			h.mu.Lock()
+			h.evictChannelIDLocked(channelID)
+			h.gfxChannelID = channelID
+			needReset = h.gfxOpenedOnce
+			h.gfxOpenedOnce = true
+			h.gfxActive = false
+			h.gfxTotal = 0
+			h.gfxReasm = h.gfxReasm[:0]
+			h.mu.Unlock()
+			if needReset {
+				gfx.reset()
+			}
+		default:
 			if custom, ok := h.client.getDynamicChannel(name); ok {
 				status = drdynvc.CreateResultOK
 				customOpened = custom.Opened
 				h.mu.Lock()
+				h.evictChannelIDLocked(channelID)
 				if h.customByID == nil {
 					h.customByID = make(map[uint32]string)
 				}
 				if h.customByName == nil {
 					h.customByName = make(map[string]uint32)
-				}
-				if prevName, exists := h.customByID[channelID]; exists && prevName != name {
-					delete(h.customByName, prevName)
 				}
 				if oldID, exists := h.customByName[name]; exists && oldID != channelID {
 					delete(h.customByID, oldID)
@@ -231,7 +257,6 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 				}
 				h.customByID[channelID] = name
 				h.customByName[name] = channelID
-				delete(h.partial, channelID)
 				h.mu.Unlock()
 			}
 		}
@@ -240,8 +265,8 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 	if err := h.sendDRDYNVC(resp.Serialize(cbChID)); err != nil {
 		return err
 	}
-	if name == GraphicsChannelName && gfx != nil && gfx.h.Opened != nil {
-		gfx.h.Opened()
+	if gfxOpened != nil {
+		gfxOpened()
 	}
 	if customOpened != nil {
 		customOpened(channelID)

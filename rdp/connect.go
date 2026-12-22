@@ -21,7 +21,7 @@ func (c *Client) Connect() error {
 // ConnectContext dials the transport (when created with New and not yet dialed)
 // and performs the RDP connection sequence under ctx's deadline and
 // cancellation signal.
-func (c *Client) ConnectContext(ctx context.Context) error {
+func (c *Client) ConnectContext(ctx context.Context) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -32,16 +32,31 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 		return err
 	}
 
+	c.connMu.Lock()
+	if c.closed {
+		c.connMu.Unlock()
+		return net.ErrClosed
+	}
+	if c.connectStarted {
+		c.connMu.Unlock()
+		return errors.New("rdp: Connect already called")
+	}
+	c.connectStarted = true
+	c.connMu.Unlock()
+
 	if err := c.ensureDialed(ctx); err != nil {
 		return err
 	}
 
 	unbind := c.bindHandshakeContext(ctx)
-	defer unbind()
+	defer func() { unbind(retErr == nil) }()
 
 	var err error
 	connectStart := time.Now()
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart := time.Now()
 	if err = c.connectionInitiation(); err != nil {
 		if ctx.Err() != nil {
@@ -51,6 +66,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 	}
 	negotiationDur := time.Since(phaseStart)
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart = time.Now()
 	if err = c.basicSettingsExchange(); err != nil {
 		if ctx.Err() != nil {
@@ -60,6 +78,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 	}
 	settingsDur := time.Since(phaseStart)
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart = time.Now()
 	if err = c.channelConnection(); err != nil {
 		if ctx.Err() != nil {
@@ -69,6 +90,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 	}
 	channelsDur := time.Since(phaseStart)
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart = time.Now()
 	if err = c.secureSettingsExchange(); err != nil {
 		if ctx.Err() != nil {
@@ -78,6 +102,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 	}
 	secureDur := time.Since(phaseStart)
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart = time.Now()
 	if err = c.licensing(); err != nil {
 		if ctx.Err() != nil {
@@ -87,6 +114,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 	}
 	licensingDur := time.Since(phaseStart)
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart = time.Now()
 	if err = c.capabilitiesExchange(); err != nil {
 		if ctx.Err() != nil {
@@ -96,6 +126,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 	}
 	capabilitiesDur := time.Since(phaseStart)
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	phaseStart = time.Now()
 	if err = c.connectionFinalization(); err != nil {
 		if ctx.Err() != nil {
@@ -104,6 +137,10 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 		return fmt.Errorf("connection finalization: %w", err)
 	}
 	finalizationDur := time.Since(phaseStart)
+
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 
 	// Initialize display control if enabled
 	c.mu.RLock()
@@ -117,6 +154,9 @@ func (c *Client) ConnectContext(ctx context.Context) error {
 
 	// Request a full screen refresh from the server
 	if err = c.sendRefreshRect(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("refresh rect: %w", ctx.Err())
+		}
 		c.logWarn("RDP: Failed to send refresh rect: %v", err)
 		// Don't fail the connection if refresh rect fails
 	}
@@ -162,48 +202,65 @@ func (c *Client) ensureDialed(ctx context.Context) error {
 		_ = dialed.Close()
 		return net.ErrClosed
 	}
+	if c.conn != nil {
+		c.connMu.Unlock()
+		_ = dialed.Close()
+		return errors.New("rdp: connection already established")
+	}
 	c.conn = dialed
 	c.initProtocolLayers()
 	c.connMu.Unlock()
 	return nil
 }
 
-func (c *Client) bindHandshakeContext(ctx context.Context) func() {
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline && ctx.Done() == nil {
-		return func() {}
-	}
+func (c *Client) bindHandshakeContext(ctx context.Context) func(succeeded bool) {
 	c.connMu.Lock()
-	c.handshakeDeadline = deadline
-	conn := c.conn
-	closed := c.closed
+	c.handshakeActive = true
+	c.handshakeCanceled = false
 	c.connMu.Unlock()
-	if hasDeadline && !closed && conn != nil {
-		_ = conn.SetDeadline(deadline)
-	}
-	var stop func() bool
-	var done chan struct{}
-	if ctx.Done() != nil {
-		done = make(chan struct{})
-		stop = context.AfterFunc(ctx, func() {
-			defer close(done)
-			if conn, closed := c.currentConn(); !closed && conn != nil {
-				_ = conn.SetDeadline(time.Now().Add(-time.Second))
+
+	if ctx.Done() == nil {
+		return func(bool) {
+			c.connMu.Lock()
+			c.handshakeActive = false
+			c.handshakeCanceled = false
+			conn := c.conn
+			closed := c.closed
+			if !closed && conn != nil {
+				_ = conn.SetDeadline(time.Time{})
 			}
-		})
+			c.connMu.Unlock()
+		}
 	}
-	return func() {
-		if stop != nil && !stop() {
+
+	// Rely solely on context.AfterFunc (never conn.SetDeadline(ctxDeadline))
+	// so ctx.Err() is guaranteed non-nil before blocked I/O unblocks.
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		c.connMu.Lock()
+		c.handshakeCanceled = true
+		conn := c.conn
+		closed := c.closed
+		if !closed && conn != nil {
+			_ = conn.SetDeadline(time.Unix(1, 0))
+		}
+		c.connMu.Unlock()
+	})
+	return func(succeeded bool) {
+		if !stop() {
 			<-done
 		}
 		c.connMu.Lock()
-		c.handshakeDeadline = time.Time{}
+		canceled := c.handshakeCanceled
+		c.handshakeActive = false
+		c.handshakeCanceled = false
 		conn := c.conn
 		closed := c.closed
-		c.connMu.Unlock()
-		if !closed && conn != nil {
+		if (succeeded || !canceled) && !closed && conn != nil {
 			_ = conn.SetDeadline(time.Time{})
 		}
+		c.connMu.Unlock()
 	}
 }
 

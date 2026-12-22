@@ -48,27 +48,43 @@ func (c *Client) Disconnect(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			sendErr = err
 		} else {
-			deadline, ok := ctx.Deadline()
-			if !ok {
-				deadline = time.Now().Add(defaultDisconnectWait)
+			_, hasDeadline := ctx.Deadline()
+			if !hasDeadline {
+				c.connMu.Lock()
+				if !c.closed && c.conn != nil {
+					_ = c.conn.SetWriteDeadline(time.Now().Add(defaultDisconnectWait))
+				}
+				c.connMu.Unlock()
 			}
-			_ = conn.SetWriteDeadline(deadline)
-			stop := func() {}
+			// Rely solely on context.AfterFunc for ctx deadlines (never
+			// conn.SetWriteDeadline(ctxDeadline)) so ctx.Err() is guaranteed
+			// non-nil before a blocked write unblocks.
+			stop := func() {
+				c.connMu.Lock()
+				if !c.closed && c.conn != nil {
+					_ = c.conn.SetWriteDeadline(time.Time{})
+				}
+				c.connMu.Unlock()
+			}
 			if ctx.Done() != nil {
 				done := make(chan struct{})
 				s := context.AfterFunc(ctx, func() {
 					defer close(done)
-					_ = conn.SetWriteDeadline(time.Now().Add(-time.Second))
+					c.connMu.Lock()
+					if !c.closed && c.conn != nil {
+						_ = c.conn.SetWriteDeadline(time.Unix(1, 0))
+					}
+					c.connMu.Unlock()
 				})
 				stop = func() {
 					if !s() {
 						<-done
 					}
-					_ = conn.SetWriteDeadline(time.Time{})
-				}
-			} else {
-				stop = func() {
-					_ = conn.SetWriteDeadline(time.Time{})
+					c.connMu.Lock()
+					if !c.closed && c.conn != nil {
+						_ = c.conn.SetWriteDeadline(time.Time{})
+					}
+					c.connMu.Unlock()
 				}
 			}
 			dataHdr, err := buildShareDataHeaderChecked(shareID, pduType2ShutdownRequest, nil)

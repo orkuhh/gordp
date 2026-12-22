@@ -31,8 +31,12 @@ const (
 type MouseFlags uint16
 
 const (
-	// MouseWheelMask masks the signed wheel rotation value (low 8 bits).
-	MouseWheelMask MouseFlags = 0x00FF
+	// MouseWheelMask masks the 9-bit signed two's-complement wheel rotation
+	// value (bits 0..8, including MouseWheelNegative at 0x0100; MS-RDPBCGR
+	// 2.2.8.1.1.3.1.1.3 WheelRotationMask). For example, combining MouseWheel
+	// with MouseFlags(delta)&MouseWheelMask for delta = -120 produces 0x0388
+	// (scroll down).
+	MouseWheelMask MouseFlags = 0x01FF
 	// MouseWheelNegative indicates negative (down/left) wheel rotation
 	// (PTRFLAGS_WHEEL_NEGATIVE).
 	MouseWheelNegative MouseFlags = 0x0100

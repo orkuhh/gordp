@@ -123,6 +123,12 @@ func ComputeTLSServerEndPointCBT(certDER []byte) ([]byte, error) {
 
 	var certHash []byte
 	switch cert.SignatureAlgorithm {
+	case x509.MD2WithRSA, x509.MD5WithRSA, x509.SHA1WithRSA,
+		x509.DSAWithSHA1, x509.ECDSAWithSHA1,
+		x509.SHA256WithRSA, x509.DSAWithSHA256, x509.ECDSAWithSHA256, x509.SHA256WithRSAPSS:
+		// Per RFC 5929 section 4.1, MD2/MD5/SHA-1 and SHA-256 use SHA-256.
+		sum := sha256.Sum256(certDER)
+		certHash = sum[:]
 	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
 		sum := sha512.Sum384(certDER)
 		certHash = sum[:]
@@ -130,9 +136,7 @@ func ComputeTLSServerEndPointCBT(certDER []byte) ([]byte, error) {
 		sum := sha512.Sum512(certDER)
 		certHash = sum[:]
 	default:
-		// Per RFC 5929 section 4.1, MD5, SHA-1, and SHA-256 (plus fallback algorithms) use SHA-256.
-		sum := sha256.Sum256(certDER)
-		certHash = sum[:]
+		return nil, fmt.Errorf("ntlm: unsupported certificate signature algorithm %s for tls-server-end-point", cert.SignatureAlgorithm)
 	}
 
 	const prefix = "tls-server-end-point:"
@@ -374,7 +378,7 @@ func modifyTargetInfo(targetInfo []byte, setMIC bool, channelBindings []byte) []
 	}
 
 	if eolOffset < 0 {
-		result := slices.Clone(targetInfo)
+		result := slices.Clone(targetInfo[:offset])
 		if setMIC && flagsOffset >= 0 {
 			existing := binary.LittleEndian.Uint32(result[flagsOffset+4:])
 			binary.LittleEndian.PutUint32(result[flagsOffset+4:], existing|avFlagMICProvided)
@@ -623,8 +627,13 @@ func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstatio
 	// NegotiateFlags
 	_ = binary.Write(&buf, binary.LittleEndian, flags)
 
-	// Version (8 bytes)
-	buf.Write([]byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F})
+	// Version (8 bytes): per MS-NLMP 2.2.1.3, zeroed unless NEGOTIATE_VERSION is set.
+	if flags&uint32(FlagNegotiateVersion) != 0 {
+		buf.Write([]byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F})
+	} else {
+		var zeroVersion [8]byte
+		buf.Write(zeroVersion[:])
+	}
 
 	// MIC (16 bytes - zeroed for now, filled in later if needed)
 	var zeroMIC [16]byte

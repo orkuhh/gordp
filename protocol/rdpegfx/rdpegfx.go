@@ -300,10 +300,10 @@ func ParseResetGraphics(payload []byte) (ResetGraphicsPDU, error) {
 		for i := range monitors {
 			off := i * 20
 			monitors[i] = MonitorDef{
-				Left:   int32(le.Uint32(rem[off : off+4])),    // #nosec G115
-				Top:    int32(le.Uint32(rem[off+4 : off+8])),  // #nosec G115
-				Right:  int32(le.Uint32(rem[off+8 : off+12])), // #nosec G115
-				Bottom: int32(le.Uint32(rem[off+12 : off+16])),
+				Left:   int32(le.Uint32(rem[off : off+4])),     // #nosec G115
+				Top:    int32(le.Uint32(rem[off+4 : off+8])),   // #nosec G115
+				Right:  int32(le.Uint32(rem[off+8 : off+12])),  // #nosec G115
+				Bottom: int32(le.Uint32(rem[off+12 : off+16])), // #nosec G115
 				Flags:  le.Uint32(rem[off+16 : off+20]),
 			}
 		}

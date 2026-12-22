@@ -107,7 +107,7 @@ func (c *Client) StartNLA() error {
 	}
 
 	// Step 1: Send NTLM Negotiate message with client nonce
-	negoMsg := ntlmCtx.GetNegotiateMessage()
+	negoMsg := ntlmCtx.NegotiateMessage()
 	tsReq := auth.EncodeTSRequestWithNonce([][]byte{negoMsg}, nil, nil, clientNonce)
 
 	if _, err := conn.Write(tsReq); err != nil {
@@ -145,7 +145,10 @@ func (c *Client) StartNLA() error {
 	}
 
 	// Step 3: Process challenge and get authenticate message
-	authMsg, ntlmSec := ntlmCtx.GetAuthenticateMessage(tsResp.NegoTokens[0].Data)
+	authMsg, ntlmSec, err := ntlmCtx.AuthenticateMessage(tsResp.NegoTokens[0].Data)
+	if err != nil {
+		return fmt.Errorf("NLA: failed to generate authenticate message: %w", err)
+	}
 	if authMsg == nil || ntlmSec == nil {
 		return errors.New("NLA: failed to generate authenticate message")
 	}
@@ -218,7 +221,7 @@ func (c *Client) StartNLA() error {
 
 	// Step 5: Send credentials
 	// Per MS-CSSP, TSPasswordCreds MUST be UTF-16LE encoded
-	domainBytes, userBytes, passBytes := ntlmCtx.GetCredSSPCredentials()
+	domainBytes, userBytes, passBytes := ntlmCtx.CredSSPCredentials()
 	credentials := auth.EncodeCredentials(domainBytes, userBytes, passBytes)
 	encryptedCreds := ntlmSec.GssEncrypt(credentials)
 	c.logDebug("NLA: Sending encrypted credentials")

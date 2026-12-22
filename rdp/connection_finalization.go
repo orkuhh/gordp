@@ -47,7 +47,7 @@ func (c *Client) connectionFinalization() error {
 
 	restoreDeadline := func() {}
 	if conn, closed := c.currentConn(); !closed && conn != nil {
-		restoreDeadline = c.applyPhaseDeadline(conn, finalizationDeadline)
+		restoreDeadline = c.applyFinalizationDeadline(conn, finalizationDeadline)
 		defer restoreDeadline()
 	}
 

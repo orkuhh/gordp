@@ -21,7 +21,9 @@ var updateCounter atomic.Int64
 
 // ReadUpdate reads the next screen update from the RDP server, honoring ctx
 // cancellation and deadline via SetReadDeadline without affecting concurrent
-// writers. The returned *Update (and, for fast-path updates, its Data slice)
+// writers. If ctx is canceled or expires after partial bytes of a PDU have been
+// read, the stream framing is desynchronized and the caller should close the
+// client. The returned *Update (and, for fast-path updates, its Data slice)
 // may be reused by the next call; callers retaining it must copy it.
 func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 	if ctx == nil {
@@ -34,25 +36,35 @@ func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 		return c.GetUpdate()
 	}
 
-	if d, ok := ctx.Deadline(); ok {
-		if conn, closed := c.currentConn(); !closed && conn != nil {
-			_ = conn.SetReadDeadline(d)
-		}
-	}
+	c.connMu.Lock()
+	c.readCtxActive = true
+	c.connMu.Unlock()
+
+	// Rely solely on context.AfterFunc (never conn.SetReadDeadline(ctxDeadline))
+	// so ctx.Err() is guaranteed non-nil before blocked reads unblock.
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
-		if conn, closed := c.currentConn(); !closed && conn != nil {
-			_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
+		c.connMu.Lock()
+		conn := c.conn
+		closed := c.closed
+		if !closed && conn != nil {
+			_ = conn.SetReadDeadline(time.Unix(1, 0))
 		}
+		c.connMu.Unlock()
 	})
 	defer func() {
 		if !stop() {
 			<-done
 		}
-		if conn, closed := c.currentConn(); !closed && conn != nil {
+		c.connMu.Lock()
+		c.readCtxActive = false
+		conn := c.conn
+		closed := c.closed
+		if !closed && conn != nil {
 			_ = conn.SetReadDeadline(time.Time{})
 		}
+		c.connMu.Unlock()
 	}()
 
 	u, err := c.GetUpdate()

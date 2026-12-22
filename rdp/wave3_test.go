@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/orkuhh/gordp/protocol/audio"
 	"github.com/orkuhh/gordp/protocol/drdynvc"
+	"github.com/orkuhh/gordp/protocol/rdpedisp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,7 +161,9 @@ func TestReadUpdateContextCancellationAndDelivery(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Less(t, time.Since(start), time.Second)
 
-	// Deadline must be cleared after cancellation so a subsequent read succeeds.
+	// Clean between-PDU cancellation clears the read deadline so a subsequent
+	// read succeeds. (Mid-PDU cancellation after partial bytes desynchronizes
+	// stream framing and requires closing the client.)
 	payload := []byte{0x01, 0x02, 0x00, 0x01, 0x00} // bitmap update header
 	fpFrame := append([]byte{0x00, byte(2 + len(payload))}, payload...)
 	go func() {
@@ -169,6 +173,194 @@ func TestReadUpdateContextCancellationAndDelivery(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, u)
 	assert.Equal(t, payload, u.Data)
+}
+
+func TestReadUpdateContextDeadline(t *testing.T) {
+	cliConn, srvConn := net.Pipe()
+	defer srvConn.Close()
+
+	c := &Client{conn: cliConn}
+	c.initProtocolLayers()
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	u, err := c.ReadUpdate(ctx)
+	assert.Nil(t, u)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+func TestConnectContextRepeatAndConcurrent(t *testing.T) {
+	var dials atomic.Int32
+	var closedConns atomic.Int32
+	cliConn, srvConn := net.Pipe()
+	defer srvConn.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, srvConn)
+	}()
+
+	gate := make(chan struct{})
+	c := New("example.com", "u", "p", 800, 600, 32, WithDialContext(func(_ context.Context, _, _ string) (net.Conn, error) {
+		n := dials.Add(1)
+		if n == 1 {
+			<-gate
+			return &onCloseConn{Conn: cliConn, onClose: func() { closedConns.Add(1) }}, nil
+		}
+		p1, p2 := net.Pipe()
+		_ = p2.Close()
+		return &onCloseConn{Conn: p1, onClose: func() { closedConns.Add(1) }}, nil
+	}))
+
+	const callers = 6
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			defer cancel()
+			errs <- c.ConnectContext(ctx)
+		}()
+	}
+	close(gate)
+
+	var alreadyCalled, deadlineErr int
+	for range callers {
+		err := <-errs
+		require.Error(t, err)
+		switch {
+		case strings.Contains(err.Error(), "already called"):
+			alreadyCalled++
+		case errors.Is(err, context.DeadlineExceeded):
+			deadlineErr++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	assert.Equal(t, int32(1), dials.Load())
+	assert.Equal(t, 1, deadlineErr)
+	assert.Equal(t, callers-1, alreadyCalled)
+
+	// Repeat sequential call is also rejected without dialing again.
+	err := c.ConnectContext(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already called")
+	assert.Equal(t, int32(1), dials.Load())
+
+	require.NoError(t, c.Close())
+	assert.Equal(t, int32(1), closedConns.Load())
+
+	// Defensive ensureDialed path closes newly dialed conn if c.conn was set concurrently.
+	var extraClosed atomic.Bool
+	existingCli, existingSrv := net.Pipe()
+	defer existingSrv.Close()
+	c2 := New("example.com", "u", "p", 800, 600, 32)
+	c2.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		c2.connMu.Lock()
+		c2.conn = existingCli
+		c2.connMu.Unlock()
+		p1, p2 := net.Pipe()
+		_ = p2.Close()
+		return &onCloseConn{Conn: p1, onClose: func() { extraClosed.Store(true) }}, nil
+	}
+	err = c2.ensureDialed(context.Background())
+	require.Error(t, err)
+	assert.True(t, extraClosed.Load())
+	require.NoError(t, c2.Close())
+}
+
+type onCloseConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *onCloseConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.Conn.Close()
+}
+
+type recordingDeadlineConn struct {
+	net.Conn
+	mu             sync.Mutex
+	deadlines      []time.Time
+	readDeadlines  []time.Time
+	writeDeadlines []time.Time
+}
+
+func (r *recordingDeadlineConn) SetDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.deadlines = append(r.deadlines, t)
+	r.mu.Unlock()
+	return r.Conn.SetDeadline(t)
+}
+
+func (r *recordingDeadlineConn) SetReadDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.readDeadlines = append(r.readDeadlines, t)
+	r.mu.Unlock()
+	return r.Conn.SetReadDeadline(t)
+}
+
+func (r *recordingDeadlineConn) SetWriteDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.writeDeadlines = append(r.writeDeadlines, t)
+	r.mu.Unlock()
+	return r.Conn.SetWriteDeadline(t)
+}
+
+func TestPhaseAndFinalizationDeadlineSafety(t *testing.T) {
+	cli, srv := net.Pipe()
+	defer srv.Close()
+	rc := &recordingDeadlineConn{Conn: cli}
+	c := &Client{conn: rc}
+	defer c.Close()
+
+	// Post-connect reactivation with no ReadUpdate(ctx) sets SetReadDeadline only.
+	restore := c.applyFinalizationDeadline(rc, 5*time.Second)
+	restore()
+	rc.mu.Lock()
+	assert.Empty(t, rc.deadlines)
+	assert.Empty(t, rc.writeDeadlines)
+	require.Len(t, rc.readDeadlines, 2)
+	assert.False(t, rc.readDeadlines[0].IsZero())
+	assert.True(t, rc.readDeadlines[1].IsZero())
+	rc.mu.Unlock()
+
+	// Post-connect reactivation while ReadUpdate(ctx) is active touches no deadlines.
+	rc.mu.Lock()
+	rc.deadlines, rc.readDeadlines, rc.writeDeadlines = nil, nil, nil
+	rc.mu.Unlock()
+	c.connMu.Lock()
+	c.readCtxActive = true
+	c.connMu.Unlock()
+	restore = c.applyFinalizationDeadline(rc, 5*time.Second)
+	restore()
+	c.connMu.Lock()
+	c.readCtxActive = false
+	c.connMu.Unlock()
+	rc.mu.Lock()
+	assert.Empty(t, rc.deadlines)
+	assert.Empty(t, rc.readDeadlines)
+	assert.Empty(t, rc.writeDeadlines)
+	rc.mu.Unlock()
+
+	// Canceled handshake never extends or clears the expired deadline.
+	rc.mu.Lock()
+	rc.deadlines, rc.readDeadlines, rc.writeDeadlines = nil, nil, nil
+	rc.mu.Unlock()
+	c.connMu.Lock()
+	c.handshakeActive = true
+	c.handshakeCanceled = true
+	c.connMu.Unlock()
+	restore = c.applyPhaseDeadline(rc, 30*time.Second)
+	restore()
+	rc.mu.Lock()
+	require.Len(t, rc.deadlines, 2)
+	assert.Equal(t, time.Unix(1, 0), rc.deadlines[0])
+	assert.Equal(t, time.Unix(1, 0), rc.deadlines[1])
+	rc.mu.Unlock()
 }
 
 type countingCloseConn struct {
@@ -221,6 +413,59 @@ func TestCloseIdempotentAndDisconnect(t *testing.T) {
 	assert.Equal(t, pduType2ShutdownRequest, sent[14])
 	assert.True(t, c2.closed)
 	assert.NoError(t, c2.Close())
+}
+
+func TestDisconnectContextDeadlineAndCancel(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		dCli, dSrv := net.Pipe()
+		defer dSrv.Close()
+		c := &Client{
+			conn:         dCli,
+			userID:       1001,
+			shareID:      0x12345,
+			channelIDMap: map[string]uint16{"global": 1003},
+			mcsLayer: &MockMCSLayer{
+				SendFunc: func(_, _ uint16, data []byte) error {
+					_, err := dCli.Write(data)
+					return err
+				},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := c.Disconnect(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(start), time.Second)
+		assert.True(t, c.closed)
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		dCli, dSrv := net.Pipe()
+		defer dSrv.Close()
+		c := &Client{
+			conn:         dCli,
+			userID:       1001,
+			shareID:      0x12345,
+			channelIDMap: map[string]uint16{"global": 1003},
+			mcsLayer: &MockMCSLayer{
+				SendFunc: func(_, _ uint16, data []byte) error {
+					_, err := dCli.Write(data)
+					return err
+				},
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		err := c.Disconnect(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, time.Since(start), time.Second)
+		assert.True(t, c.closed)
+	})
 }
 
 func TestDynamicChannelLifecycleAndAutoEnable(t *testing.T) {
@@ -319,6 +564,131 @@ func TestEnableGraphicsAutoEnablesDRDYNVC(t *testing.T) {
 	req = append(req, 0)
 	require.NoError(t, c.displayControl.HandleDRDYNVC(req))
 	assert.True(t, opened)
+}
+
+func TestDynamicChannelZeroIDAndCollision(t *testing.T) {
+	c := &Client{
+		userID:       1001,
+		channelIDMap: map[string]uint16{"drdynvc": 1005},
+	}
+	var sent [][]byte
+	c.mcsLayer = &MockMCSLayer{
+		SendFunc: func(_, ch uint16, data []byte) error {
+			assert.Equal(t, uint16(1005), ch)
+			sent = append(sent, slices.Clone(data))
+			return nil
+		},
+	}
+	var gfxOpened int
+	var gfxData [][]byte
+	c.EnableGraphics(GraphicsHandler{
+		Opened: func() { gfxOpened++ },
+		Data:   func(d []byte) { gfxData = append(gfxData, slices.Clone(d)) },
+	})
+	var customAOpened, customBOpened, customCOpened int
+	var customAData, customBData, customCData [][]byte
+	require.NoError(t, c.AddDynamicChannel("custom::a", DynamicChannelHandler{
+		Opened: func(uint32) { customAOpened++ },
+		Data:   func(d []byte) { customAData = append(customAData, slices.Clone(d)) },
+	}))
+	require.NoError(t, c.AddDynamicChannel("custom::b", DynamicChannelHandler{
+		Opened: func(uint32) { customBOpened++ },
+		Data:   func(d []byte) { customBData = append(customBData, slices.Clone(d)) },
+	}))
+	require.NoError(t, c.AddDynamicChannel("custom::c", DynamicChannelHandler{
+		Opened: func(uint32) { customCOpened++ },
+		Data:   func(d []byte) { customCData = append(customCData, slices.Clone(d)) },
+	}))
+	dc := c.displayControl
+	dc.Initialize(1005)
+	c.rebuildStaticByID()
+
+	createHdrVal := drdynvc.Header{CbChID: 0, Cmd: drdynvc.CmdCreate}
+	createHdr := createHdrVal.Serialize()
+	dataHdrVal := drdynvc.Header{CbChID: 0, Cmd: drdynvc.CmdData}
+	dataHdr := dataHdrVal.Serialize()
+	firstHdrVal := drdynvc.Header{CbChID: 0, Sp: 1, Cmd: drdynvc.CmdDataFirst}
+	firstHdr := firstHdrVal.Serialize()
+
+	makeCreate := func(id byte, name string) []byte {
+		p := append([]byte{createHdr, id}, []byte(name)...)
+		return append(p, 0)
+	}
+	lastCreateCode := func() uint32 {
+		require.NotEmpty(t, sent)
+		return binary.LittleEndian.Uint32(sent[len(sent)-1][10:14])
+	}
+
+	// channelID == 0 must be rejected across all three branches without invoking Opened.
+	for _, name := range []string{rdpedisp.ChannelName, GraphicsChannelName, "custom::a"} {
+		require.NoError(t, dc.HandleDRDYNVC(makeCreate(0, name)))
+		assert.Equal(t, uint32(drdynvc.CreateResultNoListener), lastCreateCode(), name)
+	}
+	assert.Equal(t, 0, gfxOpened)
+	assert.Equal(t, 0, customAOpened)
+	assert.Equal(t, uint32(0), dc.dispChannelID)
+	assert.Equal(t, uint32(0), dc.gfxChannelID)
+
+	// custom::a on ID 5 -> rdpedisp reuses ID 5 (evicts custom::a).
+	require.NoError(t, dc.HandleDRDYNVC(makeCreate(5, "custom::a")))
+	assert.Equal(t, uint32(drdynvc.CreateResultOK), lastCreateCode())
+	assert.Equal(t, 1, customAOpened)
+	require.NoError(t, dc.HandleDRDYNVC(makeCreate(5, rdpedisp.ChannelName)))
+	assert.Equal(t, uint32(drdynvc.CreateResultOK), lastCreateCode())
+	assert.Equal(t, uint32(5), dc.dispChannelID)
+	assert.Error(t, c.SendDynamicChannel("custom::a", []byte{1}))
+	var capsPayload [20]byte
+	binary.LittleEndian.PutUint32(capsPayload[0:4], rdpedisp.PDUTypeCaps)
+	binary.LittleEndian.PutUint32(capsPayload[4:8], 20)
+	binary.LittleEndian.PutUint32(capsPayload[8:12], 1)
+	binary.LittleEndian.PutUint32(capsPayload[12:16], 8192)
+	binary.LittleEndian.PutUint32(capsPayload[16:20], 8192)
+	require.NoError(t, dc.HandleDRDYNVC(append([]byte{dataHdr, 5}, capsPayload[:]...)))
+	assert.Empty(t, customAData)
+	assert.True(t, dc.ready)
+
+	// rdpedisp on ID 5 -> Graphics reuses ID 5 (evicts rdpedisp).
+	require.NoError(t, dc.HandleDRDYNVC(makeCreate(5, GraphicsChannelName)))
+	assert.Equal(t, uint32(drdynvc.CreateResultOK), lastCreateCode())
+	assert.Equal(t, 1, gfxOpened)
+	assert.Equal(t, uint32(0), dc.dispChannelID)
+	assert.False(t, dc.ready)
+	assert.Equal(t, uint32(5), dc.gfxChannelID)
+
+	// Start a partial gfx message on ID 5, then custom::b reuses ID 5 (evicts gfx and reassembly state).
+	require.NoError(t, dc.HandleDRDYNVC(append([]byte{firstHdr, 5, 20, 0}, []byte("part")...)))
+	assert.True(t, dc.gfxActive)
+	require.NoError(t, dc.HandleDRDYNVC(makeCreate(5, "custom::b")))
+	assert.Equal(t, uint32(drdynvc.CreateResultOK), lastCreateCode())
+	assert.Equal(t, 1, customBOpened)
+	assert.Equal(t, uint32(0), dc.gfxChannelID)
+	assert.False(t, dc.gfxActive)
+	assert.Equal(t, 0, dc.gfxTotal)
+	require.NoError(t, dc.HandleDRDYNVC(append([]byte{dataHdr, 5}, []byte("to-b")...)))
+	assert.Empty(t, gfxData)
+	assert.Equal(t, [][]byte{[]byte("to-b")}, customBData)
+
+	// custom::b on ID 5 -> custom::c reuses ID 5 (evicts custom::b).
+	require.NoError(t, dc.HandleDRDYNVC(makeCreate(5, "custom::c")))
+	assert.Equal(t, uint32(drdynvc.CreateResultOK), lastCreateCode())
+	assert.Equal(t, 1, customCOpened)
+	assert.Error(t, c.SendDynamicChannel("custom::b", []byte{1}))
+	require.NoError(t, dc.HandleDRDYNVC(append([]byte{dataHdr, 5}, []byte("to-c")...)))
+	assert.Equal(t, [][]byte{[]byte("to-b")}, customBData)
+	assert.Equal(t, [][]byte{[]byte("to-c")}, customCData)
+}
+
+func TestMouseWheelMaskNegativeDelta(t *testing.T) {
+	assert.Equal(t, MouseFlags(0x01FF), MouseWheelMask)
+
+	down := -120
+	downFlags := MouseWheel | (MouseFlags(down) & MouseWheelMask)
+	assert.Equal(t, MouseFlags(0x0388), downFlags)
+	assert.Equal(t, []byte{0x20, 0x88, 0x03, 0x0A, 0x00, 0x14, 0x00}, MouseEvent(downFlags, 10, 20))
+
+	up := 120
+	upFlags := MouseWheel | (MouseFlags(up) & MouseWheelMask)
+	assert.Equal(t, MouseFlags(0x0278), upFlags)
 }
 
 func TestFastPathInputBuildersAndZeroAllocSend(t *testing.T) {
@@ -458,4 +828,53 @@ func TestDeprecatedGettersAndNLAError(t *testing.T) {
 	assert.Equal(t, "", d)
 	assert.Equal(t, "bob@example.com", u)
 	assert.False(t, strings.Contains(d, "\\"))
+}
+
+func TestBindHandshakeContextLateCancelClearsDeadlineOnSuccess(t *testing.T) {
+	cliConn, srvConn := net.Pipe()
+	defer cliConn.Close()
+	defer srvConn.Close()
+
+	c := &Client{conn: cliConn}
+	ctx, cancel := context.WithCancel(context.Background())
+	unbind := c.bindHandshakeContext(ctx)
+
+	// Simulate ctx canceling right after finalization/refresh-rect completes,
+	// right before ConnectContext returns nil.
+	cancel()
+	require.Eventually(t, func() bool {
+		c.connMu.RLock()
+		defer c.connMu.RUnlock()
+		return c.handshakeCanceled
+	}, time.Second, time.Millisecond)
+
+	// On success (retErr == nil), unbind must clear the expired deadline so
+	// post-connect I/O is not permanently poisoned.
+	unbind(true)
+
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4)
+		_, err := srvConn.Read(buf)
+		done <- err
+	}()
+	_, err := cliConn.Write([]byte("ping"))
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+
+	// On failure (retErr != nil) with cancellation, unbind keeps the expired
+	// deadline intact.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	unbind2 := c.bindHandshakeContext(ctx2)
+	cancel2()
+	require.Eventually(t, func() bool {
+		c.connMu.RLock()
+		defer c.connMu.RUnlock()
+		return c.handshakeCanceled
+	}, time.Second, time.Millisecond)
+	unbind2(false)
+
+	_, err = cliConn.Write([]byte("fail"))
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, os.ErrDeadlineExceeded))
 }

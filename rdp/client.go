@@ -30,7 +30,10 @@ type Client struct {
 	writeMu           sync.Mutex
 	chanWriteMu       sync.Mutex
 	closed            bool
-	handshakeDeadline time.Time
+	connectStarted    bool
+	handshakeActive   bool
+	handshakeCanceled bool
+	readCtxActive     bool
 
 	conn       net.Conn
 	buffReader *bufio.Reader
@@ -242,19 +245,59 @@ func (c *Client) initProtocolLayers() {
 }
 
 func (c *Client) applyPhaseDeadline(conn net.Conn, timeout time.Duration) func() {
-	d := time.Now().Add(timeout)
-	c.connMu.RLock()
-	parent := c.handshakeDeadline
-	c.connMu.RUnlock()
-	if !parent.IsZero() && parent.Before(d) {
-		d = parent
+	c.connMu.Lock()
+	if c.closed || conn == nil {
+		c.connMu.Unlock()
+		return func() {}
 	}
-	_ = conn.SetDeadline(d)
+	if c.handshakeCanceled {
+		_ = conn.SetDeadline(time.Unix(1, 0))
+		c.connMu.Unlock()
+		return func() {
+			c.connMu.Lock()
+			if !c.closed && c.handshakeCanceled {
+				_ = conn.SetDeadline(time.Unix(1, 0))
+			}
+			c.connMu.Unlock()
+		}
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	c.connMu.Unlock()
 	return func() {
-		c.connMu.RLock()
-		restore := c.handshakeDeadline
-		c.connMu.RUnlock()
-		_ = conn.SetDeadline(restore)
+		c.connMu.Lock()
+		if !c.closed {
+			if c.handshakeCanceled {
+				_ = conn.SetDeadline(time.Unix(1, 0))
+			} else {
+				_ = conn.SetDeadline(time.Time{})
+			}
+		}
+		c.connMu.Unlock()
+	}
+}
+
+func (c *Client) applyFinalizationDeadline(conn net.Conn, timeout time.Duration) func() {
+	c.connMu.Lock()
+	if c.closed || conn == nil {
+		c.connMu.Unlock()
+		return func() {}
+	}
+	if c.handshakeActive {
+		c.connMu.Unlock()
+		return c.applyPhaseDeadline(conn, timeout)
+	}
+	if c.readCtxActive {
+		c.connMu.Unlock()
+		return func() {}
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	c.connMu.Unlock()
+	return func() {
+		c.connMu.Lock()
+		if !c.closed && !c.readCtxActive {
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+		c.connMu.Unlock()
 	}
 }
 

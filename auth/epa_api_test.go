@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/md5"
@@ -29,6 +30,8 @@ func selfSignedCertDER(t *testing.T, key any, sigAlg x509.SignatureAlgorithm) []
 		pub = &k.PublicKey
 	case *ecdsa.PrivateKey:
 		pub = &k.PublicKey
+	case ed25519.PrivateKey:
+		pub = k.Public()
 	default:
 		t.Fatalf("unsupported key type %T", key)
 	}
@@ -113,6 +116,15 @@ func TestComputeTLSServerEndPointCBT(t *testing.T) {
 
 	if _, err := ComputeTLSServerEndPointCBT([]byte("not-a-cert")); err == nil {
 		t.Fatal("ComputeTLSServerEndPointCBT accepted invalid DER")
+	}
+
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	edCertDER := selfSignedCertDER(t, edKey, x509.PureEd25519)
+	if _, err := ComputeTLSServerEndPointCBT(edCertDER); err == nil {
+		t.Fatal("ComputeTLSServerEndPointCBT accepted PureEd25519 certificate")
 	}
 }
 
@@ -257,6 +269,96 @@ func TestModifyTargetInfoReplacesExistingPairs(t *testing.T) {
 	}
 	if !bytes.Equal(pairs[AVPairChannelBindings], newCBT) {
 		t.Fatalf("MsvAvChannelBindings = %x, want %x", pairs[AVPairChannelBindings], newCBT)
+	}
+}
+
+func TestModifyTargetInfoTruncatedTrailingBytesWithoutEOL(t *testing.T) {
+	cbt := bytes.Repeat([]byte{0xAB}, 16)
+	nbDom := unicodeEncode("CORP")
+
+	var base bytes.Buffer
+	_ = binary.Write(&base, binary.LittleEndian, uint16(AVPairNbDomainName))
+	_ = binary.Write(&base, binary.LittleEndian, uint16(len(nbDom)))
+	base.Write(nbDom)
+
+	cases := []struct {
+		name  string
+		extra []byte
+	}{
+		{
+			name:  "trailing partial header",
+			extra: []byte{0x03, 0x00, 0x08},
+		},
+		{
+			name:  "trailing truncated av pair value",
+			extra: []byte{0x03, 0x00, 0x10, 0x00, 0xAA, 0xBB},
+		},
+		{
+			name:  "trailing single garbage byte",
+			extra: []byte{0xFF},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ti := append(append([]byte(nil), base.Bytes()...), tc.extra...)
+			orig := append([]byte(nil), ti...)
+
+			got := modifyTargetInfo(ti, true, cbt)
+			if !bytes.Equal(ti, orig) {
+				t.Fatal("modifyTargetInfo mutated input TargetInfo")
+			}
+
+			pairs := parseAVPairs(t, got)
+			if !bytes.Equal(pairs[AVPairNbDomainName], nbDom) {
+				t.Fatalf("MsvAvNbDomainName = %x, want %x", pairs[AVPairNbDomainName], nbDom)
+			}
+			if gotFlags := binary.LittleEndian.Uint32(pairs[AVPairFlags]); gotFlags != avFlagMICProvided {
+				t.Fatalf("MsvAvFlags = 0x%x, want 0x%x", gotFlags, avFlagMICProvided)
+			}
+			if !bytes.Equal(pairs[AVPairChannelBindings], cbt) {
+				t.Fatalf("MsvAvChannelBindings = %x, want %x", pairs[AVPairChannelBindings], cbt)
+			}
+		})
+	}
+}
+
+func TestAuthenticateMessageVersionField(t *testing.T) {
+	cases := []struct {
+		name        string
+		flags       uint32
+		wantVersion []byte
+	}{
+		{
+			name:        "version flag clear zeros version field",
+			flags:       uint32(FlagNegotiateUnicode),
+			wantVersion: make([]byte, 8),
+		},
+		{
+			name:        "version flag set writes version field",
+			flags:       uint32(FlagNegotiateUnicode | FlagNegotiateVersion),
+			wantVersion: []byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			challenge := buildValidChallenge(nil, 56)
+			binary.LittleEndian.PutUint32(challenge[20:24], tc.flags)
+
+			n := NewNTLMv2("CORP", "alice", "SecretPass1!")
+			_ = n.NegotiateMessage()
+			authMsg, _, err := n.AuthenticateMessage(challenge)
+			if err != nil {
+				t.Fatalf("AuthenticateMessage: %v", err)
+			}
+			if payloadOff := binary.LittleEndian.Uint32(authMsg[16:20]); payloadOff != 88 {
+				t.Fatalf("LmChallengeResponseBufferOffset = %d, want 88", payloadOff)
+			}
+			if !bytes.Equal(authMsg[64:72], tc.wantVersion) {
+				t.Fatalf("Version = %x, want %x", authMsg[64:72], tc.wantVersion)
+			}
+		})
 	}
 }
 
