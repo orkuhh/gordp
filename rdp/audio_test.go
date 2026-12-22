@@ -1,6 +1,8 @@
 package rdp
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/orkuhh/gordp/protocol/audio"
@@ -479,4 +481,123 @@ func TestAudioHandler_HandleChannelData_ServerFormats_NoSupportedFormats(t *test
 	if handler.IsEnabled() {
 		t.Error("Expected audio to be disabled when no supported formats available")
 	}
+}
+
+func TestApplyPCMVolumeBitExactParity(t *testing.T) {
+	vols := []uint16{0, 1, 0x1234, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF}
+
+	// Build buffer holding all 65,536 int16 samples (-32768..32767).
+	pcm16 := make([]byte, 65536*2)
+	for i := range 65536 {
+		binary.LittleEndian.PutUint16(pcm16[i*2:], uint16(int16(i-32768)))
+	}
+	dst := make([]byte, len(pcm16))
+
+	for _, vol := range vols {
+		// Mono 16-bit
+		got := ApplyPCMVolumeInto(dst[:0], pcm16, 16, 1, uint32(vol)|uint32(0x1234)<<16)
+		for i := range 65536 {
+			s := int16(i - 32768)
+			want := int16((int64(s) * int64(vol)) / 0xFFFF)
+			if g := int16(binary.LittleEndian.Uint16(got[i*2:])); g != want {
+				t.Fatalf("mono 16-bit vol=%#x s=%d: got %d, want %d", vol, s, g, want)
+			}
+		}
+		// Stereo 16-bit with distinct right gain
+		rvol := uint16(0xFFFF - vol)
+		got = ApplyPCMVolume(pcm16, 2, 16, vol, rvol)
+		for i := range 65536 {
+			s := int16(i - 32768)
+			gvol := vol
+			if (i & 1) == 1 {
+				gvol = rvol
+			}
+			want := int16((int64(s) * int64(gvol)) / 0xFFFF)
+			if g := int16(binary.LittleEndian.Uint16(got[i*2:])); g != want {
+				t.Fatalf("stereo 16-bit vol=(%#x,%#x) i=%d s=%d: got %d, want %d", vol, rvol, i, s, g, want)
+			}
+		}
+	}
+
+	// Verify all 256 uint8 samples for 8-bit PCM (mono & stereo).
+	pcm8 := make([]byte, 256)
+	for i := range 256 {
+		pcm8[i] = byte(i)
+	}
+	for _, vol := range vols {
+		rvol := uint16(0xFFFF - vol)
+		got := ApplyPCMVolume(pcm8, 2, 8, vol, rvol)
+		for i := range 256 {
+			gvol := vol
+			if (i & 1) == 1 {
+				gvol = rvol
+			}
+			var want byte
+			if gvol == 0 {
+				want = 128
+			} else {
+				want = byte(((int64(i)-128)*int64(gvol))/0xFFFF + 128)
+			}
+			if got[i] != want {
+				t.Fatalf("stereo 8-bit vol=(%#x,%#x) i=%d: got %d, want %d", vol, rvol, i, got[i], want)
+			}
+		}
+	}
+}
+
+func TestAudioHandlerWaveAndConfirmWire(t *testing.T) {
+	conn := &captureWireConn{}
+	c := newBenchRDPClient(conn)
+	c.channelIDMap[audio.ChannelRDPSND] = 1006
+	c.rdpsndCh.Store(1006)
+	h := NewAudioHandler(c)
+	h.Enable()
+	h.clientFormats = []audio.AudioFormat{
+		{FormatTag: audio.WAVE_FORMAT_PCM, Channels: 1, SamplesPerSec: 44100, BitsPerSample: 16},
+	}
+	var got []byte
+	var gotTS uint16
+	h.SetCallback(func(data []byte, _ *audio.AudioFormat, ts uint16) {
+		got = append([]byte(nil), data...)
+		gotTS = ts
+	})
+
+	// SNDC_WAVE (12-byte WaveInfoPDU: ts=0x1234, fmt=0, block=7, pad=0, init=11 22 33 44)
+	waveInfo := audio.BuildChannelPDU(audio.SND_WAVE, []byte{
+		0x34, 0x12, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
+	})
+	if err := h.HandleChannelData(waveInfo); err != nil {
+		t.Fatalf("HandleChannelData(waveInfo): %v", err)
+	}
+	// Continuation Wave PDU (4 bytes padding + 4 bytes PCM).
+	waveData := audio.BuildChannelData([]byte{0, 0, 0, 0, 0x55, 0x66, 0x77, 0x88})
+	if err := h.HandleChannelData(waveData); err != nil {
+		t.Fatalf("HandleChannelData(waveData): %v", err)
+	}
+	if gotTS != 0x1234 || !bytes.Equal(got, []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}) {
+		t.Fatalf("wave got ts=%#x data=%x", gotTS, got)
+	}
+	if len(conn.writes) != 1 {
+		t.Fatalf("expected 1 confirm write, got %d", len(conn.writes))
+	}
+	// Last 16 bytes of TPKT/X224/MCS packet must match the SVC+RDPSND WaveConfirm wire bytes.
+	wantTail := []byte{
+		8, 0, 0, 0, 3, 0, 0, 0,
+		audio.SND_WAVE_CONFIRM, 0, 4, 0,
+		0x34, 0x12, 7, 0,
+	}
+	w := conn.writes[0]
+	if len(w) < len(wantTail) || !bytes.Equal(w[len(w)-len(wantTail):], wantTail) {
+		t.Fatalf("confirm tail = % x, want % x", w, wantTail)
+	}
+}
+
+type captureWireConn struct {
+	benchLoopConn
+	writes [][]byte
+}
+
+func (c *captureWireConn) Write(p []byte) (int, error) {
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	return len(p), nil
 }

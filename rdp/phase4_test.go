@@ -268,15 +268,27 @@ func TestChannelDataSingleAndMultiChunkReuse(t *testing.T) {
 	require.GreaterOrEqual(t, cap(ch.buf), 6)
 	require.Empty(t, ch.buf)
 
-	// Huge multi-chunk PDU (>64 KB) releases ch.buf after completion.
-	bigHalf := bytes.Repeat([]byte{0x77}, 40<<10)
-	handled, err = c.channelData(1005, mkChunk(80<<10, ChannelFlagFirst, bigHalf))
+	// Multi-chunk PDU within 256 KiB retention cap retains ch.buf.
+	medHalf := bytes.Repeat([]byte{0x55}, 40<<10)
+	handled, err = c.channelData(1005, mkChunk(80<<10, ChannelFlagFirst, medHalf))
 	require.NoError(t, err)
 	require.True(t, handled)
-	handled, err = c.channelData(1005, mkChunk(80<<10, ChannelFlagLast, bigHalf))
+	handled, err = c.channelData(1005, mkChunk(80<<10, ChannelFlagLast, medHalf))
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Len(t, got[2], 80<<10)
+	require.GreaterOrEqual(t, cap(ch.buf), 80<<10)
+	require.Empty(t, ch.buf)
+
+	// Huge multi-chunk PDU (>256 KiB) releases ch.buf after completion.
+	bigHalf := bytes.Repeat([]byte{0x77}, 150<<10)
+	handled, err = c.channelData(1005, mkChunk(300<<10, ChannelFlagFirst, bigHalf))
+	require.NoError(t, err)
+	require.True(t, handled)
+	handled, err = c.channelData(1005, mkChunk(300<<10, ChannelFlagLast, bigHalf))
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Len(t, got[3], 300<<10)
 	require.Nil(t, ch.buf)
 
 	// Unknown channel ID returns handled=false.

@@ -37,11 +37,11 @@ DATA ·permENext+24(SB)/4, $7
 DATA ·permENext+28(SB)/4, $7
 GLOBL ·permENext(SB), RODATA|NOPTR, $32
 
-// func idwtVerticalExMidAVX2(l, h, out *int16, nH, step, vecCols int)
+// func idwtVerticalExMidSIMD(l, h, out *int16, nH, step, vecCols int)
 // Performs row 0 and middle rows j=0..nH-2 of idwtVerticalExtrapolate for
 // columns [0, vecCols) where vecCols is a positive multiple of 16, preserving
 // exact C truncating-toward-zero division by 2 and int16 saturation.
-TEXT ·idwtVerticalExMidAVX2(SB), NOSPLIT, $0-48
+TEXT ·idwtVerticalExMidSIMD(SB), NOSPLIT, $0-48
 	MOVQ l+0(FP), SI
 	MOVQ h+8(FP), DX
 	MOVQ out+16(FP), DI
@@ -155,14 +155,14 @@ done:
 idwtVExDone:
 	RET
 
-// func idwtHorizExAVX2(low, high, dst *int16, rows, nL, nH int)
+// func idwtHorizExSIMD(low, high, dst *int16, rows, nL, nH int)
 // Exact horizontal reduce-extrapolate IDWT over rows rows for:
 //   Level 3: (nL=9,  nH=8,  step=17)
 //   Level 2: (nL=17, nH=16, step=33)
 //   Level 1: (nL=33, nH=31, step=64)
 // Preserves exact C truncating-toward-zero division by 2 and int16 clamping,
 // with zero out-of-bounds reads or writes.
-TEXT ·idwtHorizExAVX2(SB), NOSPLIT, $0-48
+TEXT ·idwtHorizExSIMD(SB), NOSPLIT, $0-48
 	MOVQ low+0(FP), SI
 	MOVQ high+8(FP), DX
 	MOVQ dst+16(FP), DI
@@ -508,10 +508,10 @@ exHoriz31Loop:
 exHorizDone:
 	RET
 
-// func extractSignsAVX2(src *int16, dst *byte, n int)
+// func extractSignsSIMD(src *int16, dst *byte, n int)
 // Encodes n int16 values (n must be a positive multiple of 32) into compact
 // sign bytes: 0 -> 0, >0 -> 1, <0 -> 2.
-TEXT ·extractSignsAVX2(SB), NOSPLIT, $0-24
+TEXT ·extractSignsSIMD(SB), NOSPLIT, $0-24
 	MOVQ src+0(FP), SI
 	MOVQ dst+8(FP), DI
 	MOVQ n+16(FP), CX
@@ -548,9 +548,9 @@ loopSigns:
 signsDone:
 	RET
 
-// func shlInt16AVX2(buf *int16, n16 int, shift uint64)
+// func shlInt16SIMD(buf *int16, n16 int, shift uint64)
 // Shifts n16*16 int16 elements left by shift in place.
-TEXT ·shlInt16AVX2(SB), NOSPLIT, $0-24
+TEXT ·shlInt16SIMD(SB), NOSPLIT, $0-24
 	MOVQ  buf+0(FP), DI
 	MOVQ  n16+8(FP), CX
 	TESTQ CX, CX
@@ -594,10 +594,10 @@ shlDone:
 shlRet:
 	RET
 
-// func addSaturateInt16AVX2(buf, cur *int16, n int)
+// func addSaturateInt16SIMD(buf, cur *int16, n int)
 // Computes v = clamp16(int(buf[i]) + int(cur[i])); buf[i], cur[i] = v, v
 // for n int16 elements (n must be a positive multiple of 64) using VPADDSW.
-TEXT ·addSaturateInt16AVX2(SB), NOSPLIT, $0-24
+TEXT ·addSaturateInt16SIMD(SB), NOSPLIT, $0-24
 	MOVQ buf+0(FP), SI
 	MOVQ cur+8(FP), DI
 	MOVQ n+16(FP), CX

@@ -19,15 +19,9 @@ func (a ProtocolCode) IsX224() bool {
 }
 
 func receiveProtocol(bufReader *bufio.Reader) (ProtocolCode, error) {
-	action, err := bufReader.ReadByte()
+	b, err := bufReader.Peek(1)
 	if err != nil {
 		return 0, err
 	}
-
-	err = bufReader.UnreadByte()
-	if err != nil {
-		return 0, err
-	}
-
-	return ProtocolCode(action), nil
+	return ProtocolCode(b[0]), nil
 }

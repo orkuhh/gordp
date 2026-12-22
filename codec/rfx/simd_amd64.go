@@ -4,7 +4,7 @@ package rfx
 
 import "golang.org/x/sys/cpu"
 
-var useAVX2 = cpu.X86.HasAVX2
+var useSIMD = cpu.X86.HasAVX2
 
 // Preconditions:
 //   - yCbCrToRGBAAVX2: y, cb, cr hold at least TilePixels int16 values; out holds at least TileRGBASize bytes.
@@ -23,3 +23,19 @@ func idwtVerticalAVX2(lDst, hDst, out *int16, sw int)
 
 //go:noescape
 func idwtHorizRowsAVX2(low, high, dst *int16, sw int)
+
+func yCbCrToRGBASIMD(y, cb, cr *int16, out *byte) {
+	yCbCrToRGBAAVX2(y, cb, cr, out)
+}
+
+func shlInt16SIMD(buf *int16, n int, shift uint64) {
+	shlInt16AVX2(buf, n, shift)
+}
+
+func idwtVerticalSIMD(lDst, hDst, out *int16, sw int) {
+	idwtVerticalAVX2(lDst, hDst, out, sw)
+}
+
+func idwtHorizRowsSIMD(low, high, dst *int16, sw int) {
+	idwtHorizRowsAVX2(low, high, dst, sw)
+}

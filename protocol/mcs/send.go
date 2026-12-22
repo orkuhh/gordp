@@ -93,6 +93,11 @@ func (p *Protocol) Send(userID, channelID uint16, pduData []byte) error {
 		return nil
 	}
 
+	return p.sendFallback(hdr, n, pduData)
+}
+
+//go:noinline
+func (p *Protocol) sendFallback(hdr [8]byte, n int, pduData []byte) error {
 	if cs, ok := p.x224Conn.(chunkSender); ok {
 		if err := cs.SendChunks(hdr[:n], pduData); err != nil {
 			return fmt.Errorf("client MCS send data request: %w", err)
@@ -108,6 +113,32 @@ func (p *Protocol) Send(userID, channelID uint16, pduData []byte) error {
 	}
 
 	return nil
+}
+
+// SendFixed sends up to 18 bytes of stack-value payload (such as autodetect
+// responses) without heap-escaping the payload slice on the fast path.
+func (p *Protocol) SendFixed(userID, channelID uint16, data [18]byte, dataLen int) error {
+	if userID < 1001 {
+		return fmt.Errorf("client MCS send data request: invalid user ID %d", userID)
+	}
+	if dataLen < 0 || dataLen > len(data) {
+		return fmt.Errorf("client MCS send data request: invalid data length %d", dataLen)
+	}
+	var mcsHdr [8]byte
+	mcsHdr[0] = uint8(SendDataRequest << 2)
+	n := 1 + encodeSendDataHeader(mcsHdr[1:], userID, channelID, dataLen)
+	if fs, ok := p.x224Conn.(fixedHeaderSender); ok {
+		if err := fs.SendFixedHeaders(mcsHdr, n, data, dataLen, nil); err != nil {
+			return fmt.Errorf("client MCS send data request: %w", err)
+		}
+		return nil
+	}
+	return p.sendFixedFallback(mcsHdr, n, data, dataLen)
+}
+
+//go:noinline
+func (p *Protocol) sendFixedFallback(mcsHdr [8]byte, n int, data [18]byte, dataLen int) error {
+	return p.sendFallback(mcsHdr, n, data[:dataLen])
 }
 
 // SendSVCChunk sends a static virtual channel chunk (8-byte SVC header + optional

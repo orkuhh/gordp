@@ -85,6 +85,11 @@ func (p *Protocol) SendChunks(header, payload []byte) error {
 		copy(mcsHdr[:], header)
 		return fs.SendFixedHeaders([3]byte{dataFixedPartLen, 0xF0, 0x80}, 3, mcsHdr, len(header), [18]byte{}, 0, payload)
 	}
+	return p.sendChunksFallback(header, payload)
+}
+
+//go:noinline
+func (p *Protocol) sendChunksFallback(header, payload []byte) error {
 	if cs, ok := p.tpktConn.(chunkSender); ok && len(header) <= 29 {
 		var hdr [32]byte
 		hdr[0] = dataFixedPartLen

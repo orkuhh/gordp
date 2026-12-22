@@ -8,6 +8,7 @@ import (
 
 	"github.com/orkuhh/gordp/protocol/drdynvc"
 	"github.com/orkuhh/gordp/protocol/mcs"
+	"github.com/orkuhh/gordp/protocol/pdu"
 	"github.com/orkuhh/gordp/protocol/rdpedisp"
 )
 
@@ -434,11 +435,16 @@ func (h *DisplayControlHandler) sendDRDYNVCLocked(data []byte) error {
 		return fmt.Errorf("DRDYNVC channel not initialized")
 	}
 
-	chunkLen := client.vcChunkSize()
+	client.mu.RLock()
+	chunkLen := client.serverVCChunkSize
+	userID := client.userID
+	client.mu.RUnlock()
+	if chunkLen < channelChunkLength {
+		chunkLen = channelChunkLength
+	} else if chunkLen > pdu.MaxVCChunkSize {
+		chunkLen = pdu.MaxVCChunkSize
+	}
 	if mp, ok := client.mcsLayer.(*mcs.Protocol); ok {
-		client.mu.RLock()
-		userID := client.userID
-		client.mu.RUnlock()
 		var zeroPrefix [10]byte
 		for off := 0; off == 0 || off < len(data); off += chunkLen {
 			end := min(off+chunkLen, len(data))

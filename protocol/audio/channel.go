@@ -148,25 +148,22 @@ func ParseChannelData(data []byte) (*ChannelChunk, error) {
 
 // BuildChannelData creates a channel PDU with the given data
 func BuildChannelData(data []byte) []byte {
-	header := ChannelPDUHeader{
-		Length: uint32(len(data)), // #nosec G115
-		Flags:  ChannelFlagFirst | ChannelFlagLast,
-	}
-
 	buf := make([]byte, 8+len(data))
-	copy(buf[0:8], header.Serialize())
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(data))) // #nosec G115
+	binary.LittleEndian.PutUint32(buf[4:8], ChannelFlagFirst|ChannelFlagLast)
 	copy(buf[8:], data)
 	return buf
 }
 
 // BuildChannelPDU creates a complete RDPSND PDU
 func BuildChannelPDU(msgType uint8, body []byte) []byte {
-	header := PDUHeader{
-		MsgType:  msgType,
-		Reserved: 0,
-		BodySize: uint16(len(body)), // #nosec G115
-	}
-
-	pdu := append(header.Serialize(), body...)
-	return BuildChannelData(pdu)
+	pduLen := 4 + len(body)
+	buf := make([]byte, 8+pduLen)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(pduLen)) // #nosec G115
+	binary.LittleEndian.PutUint32(buf[4:8], ChannelFlagFirst|ChannelFlagLast)
+	buf[8] = msgType
+	buf[9] = 0
+	binary.LittleEndian.PutUint16(buf[10:12], uint16(len(body))) // #nosec G115
+	copy(buf[12:], body)
+	return buf
 }

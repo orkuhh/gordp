@@ -126,6 +126,18 @@ func NewDecompressor() *Decompressor {
 	return &Decompressor{history: make([]byte, historySize)}
 }
 
+// Reset clears the sliding history and position in place without reallocating
+// the 2.5 MiB history buffer. Safe to call on a nil or zero-value Decompressor.
+func (z *Decompressor) Reset() {
+	if z == nil {
+		return
+	}
+	if len(z.history) >= historySize {
+		clear(z.history[:historySize])
+	}
+	z.pos = 0
+}
+
 func (z *Decompressor) ensureHistory() {
 	if len(z.history) < historySize {
 		z.history = make([]byte, historySize)
@@ -257,6 +269,9 @@ func (z *Decompressor) segment(out, seg []byte, exactAlloc bool) ([]byte, error)
 
 	h := z.history[:historySize]
 	pos := z.pos
+	if uint(pos) >= historySize {
+		pos = 0
+	}
 	segStart := pos
 	segLen := 0
 

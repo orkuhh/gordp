@@ -1,7 +1,6 @@
 package rdp
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -122,27 +121,16 @@ func buildShareDataHeaderChecked(shareID uint32, pduType2 uint8, data []byte) ([
 	if 4+len(data) > math.MaxUint16 {
 		return nil, fmt.Errorf("share data PDU too large: %d bytes", len(data))
 	}
-	buf := new(bytes.Buffer)
-
-	// shareID (4 bytes)
-	_ = binary.Write(buf, binary.LittleEndian, shareID)
-	// pad1 (1 byte)
-	_ = binary.Write(buf, binary.LittleEndian, uint8(0))
-	// streamId (1 byte) - STREAM_LOW = 1
-	_ = binary.Write(buf, binary.LittleEndian, uint8(1))
-	// uncompressedLength (2 bytes) - includes pduType2, compressedType, compressedLength
-	uncompressedLen := uint16(4 + len(data)) // #nosec G115 -- checked above
-	_ = binary.Write(buf, binary.LittleEndian, uncompressedLen)
-	// pduType2 (1 byte)
-	_ = binary.Write(buf, binary.LittleEndian, pduType2)
-	// compressedType (1 byte)
-	_ = binary.Write(buf, binary.LittleEndian, uint8(0))
-	// compressedLength (2 bytes)
-	_ = binary.Write(buf, binary.LittleEndian, uint16(0))
-	// data
-	buf.Write(data)
-
-	return buf.Bytes(), nil
+	buf := make([]byte, 12+len(data))
+	binary.LittleEndian.PutUint32(buf[0:4], shareID)
+	buf[4] = 0                                                   // pad1
+	buf[5] = 1                                                   // streamId = STREAM_LOW
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(4+len(data))) // #nosec G115 -- checked above
+	buf[8] = pduType2
+	buf[9] = 0 // compressedType
+	// compressedLength = 0 (buf[10:12])
+	copy(buf[12:], data)
+	return buf, nil
 }
 
 // buildShareDataHeader creates a Share Data Header for a PDU
@@ -158,20 +146,12 @@ func buildShareControlHeaderChecked(pduType uint16, pduSource uint16, data []byt
 	if 6+len(data) > math.MaxUint16 {
 		return nil, fmt.Errorf("share control PDU too large: %d bytes", len(data))
 	}
-	buf := new(bytes.Buffer)
-
-	// totalLength (2 bytes) - includes this header
-	totalLen := uint16(6 + len(data)) // #nosec G115 -- checked above
-	_ = binary.Write(buf, binary.LittleEndian, totalLen)
-	// pduType (2 bytes) - low 4 bits = pduType, high 12 bits = version (1)
-	pduTypeWithVersion := pduType | (1 << 4) // version 1
-	_ = binary.Write(buf, binary.LittleEndian, pduTypeWithVersion)
-	// pduSource (2 bytes)
-	_ = binary.Write(buf, binary.LittleEndian, pduSource)
-	// data
-	buf.Write(data)
-
-	return buf.Bytes(), nil
+	buf := make([]byte, 6+len(data))
+	binary.LittleEndian.PutUint16(buf[0:2], uint16(6+len(data))) // #nosec G115 -- checked above
+	binary.LittleEndian.PutUint16(buf[2:4], pduType|(1<<4))      // version 1
+	binary.LittleEndian.PutUint16(buf[4:6], pduSource)
+	copy(buf[6:], data)
+	return buf, nil
 }
 
 // buildShareControlHeader creates a Share Control Header wrapping a Share Data Header

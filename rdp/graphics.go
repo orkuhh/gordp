@@ -23,13 +23,17 @@ type GraphicsHandler struct {
 	// advertises its capabilities then (SendGraphics).
 	Opened func()
 	// Data takes the PDUs the server sent, decompressed: one or more
-	// RDPGFX PDUs, each with its header. When PoolData is nil, the slice
-	// backing array may be reused on the next receive call.
+	// RDPGFX PDUs, each with its header. When PoolData and PoolDataPtr are
+	// nil, the slice backing array may be reused on the next receive call.
 	Data func(pdus []byte)
 	// PoolData, when set, receives a pooled decompressed slice owned by the
 	// handler until returned via PutGraphicsBuf (zero steady-state allocs
 	// across async decode goroutines).
 	PoolData func(pdus []byte)
+	// PoolDataPtr, when set, receives a pooled *[]byte owned by the handler
+	// until returned via PutGraphicsBufPtr (0 B/op, 0 allocs/op handoff).
+	// Takes precedence over PoolData when both are set.
+	PoolDataPtr func(pdus *[]byte)
 }
 
 var zgfxBufPool = sync.Pool{
@@ -48,6 +52,18 @@ func PutGraphicsBuf(b []byte) {
 	}
 	b = b[:0]
 	zgfxBufPool.Put(&b)
+}
+
+// PutGraphicsBufPtr returns a *[]byte received from
+// GraphicsHandler.PoolDataPtr back to the decompression buffer pool with zero
+// heap allocations. Buffers over 4 MiB are dropped so transient bursts do not
+// pin memory.
+func PutGraphicsBufPtr(bp *[]byte) {
+	if bp == nil || cap(*bp) == 0 || cap(*bp) > 4<<20 {
+		return
+	}
+	*bp = (*bp)[:0]
+	zgfxBufPool.Put(bp)
 }
 
 func (c *Client) getGraphics() *graphics {
@@ -77,7 +93,7 @@ func (c *Client) SendGraphics(pdus []byte) error {
 	if dc == nil || g == nil {
 		return errors.New("no graphics pipeline")
 	}
-	return dc.sendDynamic(dc.graphicsChannel(), pdus)
+	return dc.sendGraphics(pdus)
 }
 
 // maxDynamicMessage is the most a dynamic channel's message may be: a
@@ -94,23 +110,24 @@ type graphics struct {
 // reset clears ZGFX history when the server reopens the EGFX dynamic channel
 // (e.g. after session reactivation or desktop switch).
 func (g *graphics) reset() {
-	g.zgfx = zgfx.NewDecompressor()
+	if g.zgfx == nil {
+		g.zgfx = zgfx.NewDecompressor()
+	} else {
+		g.zgfx.Reset()
+	}
 	g.outBuf = g.outBuf[:0]
 }
 
 // receive takes a whole message of the channel: RDP_SEGMENTED_DATA.
 func (g *graphics) receive(data []byte) error {
-	if g.h.PoolData != nil {
+	if g.h.PoolDataPtr != nil || g.h.PoolData != nil {
 		bp := zgfxBufPool.Get().(*[]byte)
 		pdus, err := g.zgfx.DecompressAppend((*bp)[:0], data)
 		if err != nil {
 			if cap(pdus) > 0 && cap(pdus) <= 4<<20 {
-				*bp = pdus[:0]
-				zgfxBufPool.Put(bp)
-			} else if cap(*bp) > 0 && cap(*bp) <= 4<<20 {
-				*bp = (*bp)[:0]
-				zgfxBufPool.Put(bp)
+				*bp = pdus
 			}
+			PutGraphicsBufPtr(bp)
 			// What follows refers to a history this message didn't fill: the
 			// pictures go wrong from here, which is for the log to say.
 			logging.Warn("Graphics pipeline: %d bytes: %v", len(data), err)
@@ -118,12 +135,14 @@ func (g *graphics) receive(data []byte) error {
 		}
 		if len(pdus) == 0 {
 			if cap(pdus) > 0 && cap(pdus) <= 4<<20 {
-				*bp = pdus[:0]
-				zgfxBufPool.Put(bp)
-			} else if cap(*bp) > 0 && cap(*bp) <= 4<<20 {
-				*bp = (*bp)[:0]
-				zgfxBufPool.Put(bp)
+				*bp = pdus
 			}
+			PutGraphicsBufPtr(bp)
+			return nil
+		}
+		if g.h.PoolDataPtr != nil {
+			*bp = pdus
+			g.h.PoolDataPtr(bp)
 			return nil
 		}
 		g.h.PoolData(pdus)
@@ -157,6 +176,24 @@ func (c *Client) earlyGraphicsFlag() uint16 {
 	return pdu.ECFSupportDynvcGFXProtocol
 }
 
+func (h *DisplayControlHandler) sendGraphics(data []byte) error {
+	h.sendMu.Lock()
+	defer h.sendMu.Unlock()
+
+	h.mu.Lock()
+	channelID := h.gfxChannelID
+	drdynvcCh := h.drdynvcChannelID
+	client := h.client
+	h.mu.Unlock()
+	if channelID == 0 {
+		return errors.New("the channel isn't open")
+	}
+	if drdynvcCh == 0 {
+		return errors.New("DRDYNVC channel not initialized")
+	}
+	return h.sendDynamicLocked(channelID, drdynvcCh, client, data)
+}
+
 // sendDynamic sends data on a dynamic channel, in DYNVC_DATA PDUs that
 // fit a static channel's chunk, the first a DYNVC_DATA_FIRST giving the
 // whole length when it takes more than one.
@@ -174,13 +211,21 @@ func (h *DisplayControlHandler) sendDynamic(channelID uint32, data []byte) error
 	if drdynvcCh == 0 {
 		return errors.New("DRDYNVC channel not initialized")
 	}
+	return h.sendDynamicLocked(channelID, drdynvcCh, client, data)
+}
 
-	room := client.vcChunkSize() - 8
+func (h *DisplayControlHandler) sendDynamicLocked(channelID uint32, drdynvcCh uint16, client *Client, data []byte) error {
+	client.mu.RLock()
+	vcChunk := client.serverVCChunkSize
+	userID := client.userID
+	client.mu.RUnlock()
+	if vcChunk < channelChunkLength {
+		vcChunk = channelChunkLength
+	} else if vcChunk > pdu.MaxVCChunkSize {
+		vcChunk = pdu.MaxVCChunkSize
+	}
+	room := vcChunk - 8
 	if mp, ok := client.mcsLayer.(*mcs.Protocol); ok {
-		client.mu.RLock()
-		userID := client.userID
-		client.mu.RUnlock()
-
 		var dynHdr [10]byte
 		if len(data) <= room {
 			hn := drdynvc.EncodeDataHeader(&dynHdr, channelID)

@@ -371,27 +371,27 @@ func rleDecodeTo(src, dest []byte, rowDelta, bpp int, white uint32) (int, bool) 
 	}
 }
 
-// rleCopyPrevRow copies rem bytes from dest[d-rowDelta:] to dest[d:], avoiding
-// runtime.memmove overhead for short runs and handling multi-row overlaps cleanly.
-// Caller guarantees !first, rowDelta > 0, and d+rem <= len(dest).
-func rleCopyPrevRow(dest []byte, d, rowDelta, rem int) int {
+// rleCopyPrevRowShort copies rem bytes (1..16) from dest[d-rowDelta:] to
+// dest[d:] with no overlap and no runtime.memmove overhead.
+// Caller guarantees !first, rem > 0, rem <= rowDelta, rem <= 16, and d+rem <= len(dest).
+func rleCopyPrevRowShort(dest []byte, d, rowDelta, rem int) int {
+	s := d - rowDelta
+	db := dest[d : d+rem : d+rem]
+	sb := dest[s : s+rem : s+rem]
+	if rem >= 8 {
+		binary.LittleEndian.PutUint64(db[0:], binary.LittleEndian.Uint64(sb[0:]))
+		binary.LittleEndian.PutUint64(db[rem-8:], binary.LittleEndian.Uint64(sb[rem-8:]))
+		return d + rem
+	}
+	for i := range rem {
+		db[i] = sb[i]
+	}
+	return d + rem
+}
+
+//go:noinline
+func rleCopyPrevRowSlow(dest []byte, d, rowDelta, rem int) int {
 	if rem <= rowDelta {
-		if rem <= 16 {
-			s := d - rowDelta
-			for rem >= 8 {
-				binary.LittleEndian.PutUint64(dest[d:], binary.LittleEndian.Uint64(dest[s:]))
-				d += 8
-				s += 8
-				rem -= 8
-			}
-			for rem > 0 {
-				dest[d] = dest[s]
-				d++
-				s++
-				rem--
-			}
-			return d
-		}
 		copy(dest[d:d+rem], dest[d-rowDelta:d-rowDelta+rem])
 		return d + rem
 	}
@@ -415,16 +415,16 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 
 	fgbg1 := func(d int, mask byte, n int, first bool) int {
 		if n >= 8 && d+8 <= destLimit {
+			db := dest[d : d+8 : d+8]
 			if first {
-				binary.LittleEndian.PutUint32(dest[d:], fgBgMask8[mask&0xF]&fg32)
-				binary.LittleEndian.PutUint32(dest[d+4:], fgBgMask8[mask>>4]&fg32)
+				binary.LittleEndian.PutUint32(db[0:], fgBgMask8[mask&0xF]&fg32)
+				binary.LittleEndian.PutUint32(db[4:], fgBgMask8[mask>>4]&fg32)
 				return d + 8
 			}
 			if rowDelta >= 4 {
-				p0 := binary.LittleEndian.Uint32(dest[d-rowDelta:])
-				binary.LittleEndian.PutUint32(dest[d:], p0^(fgBgMask8[mask&0xF]&fg32))
-				p1 := binary.LittleEndian.Uint32(dest[d+4-rowDelta:])
-				binary.LittleEndian.PutUint32(dest[d+4:], p1^(fgBgMask8[mask>>4]&fg32))
+				pb := dest[d-rowDelta : d-rowDelta+8 : d-rowDelta+8]
+				binary.LittleEndian.PutUint32(db[0:], binary.LittleEndian.Uint32(pb[0:])^(fgBgMask8[mask&0xF]&fg32))
+				binary.LittleEndian.PutUint32(db[4:], binary.LittleEndian.Uint32(pb[4:])^(fgBgMask8[mask>>4]&fg32))
 				return d + 8
 			}
 		}
@@ -461,19 +461,23 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 			first, insertFg = false, false
 		}
 		e := rleOrderTable[src[s]]
-		if s+int(e.hdrLen) > len(src) {
-			return d, false
-		}
 		var n int
 		switch e.hdrLen {
 		case 1:
 			n = int(e.val)
 			s++
 		case 2:
+			if s+1 >= len(src) {
+				return d, false
+			}
 			n = int(src[s+1]) + int(e.val)
 			s += 2
 		default:
-			n = int(src[s+1]) | int(src[s+2])<<8
+			if s+2 >= len(src) {
+				return d, false
+			}
+			sb := src[s+1 : s+3 : s+3]
+			n = int(sb[0]) | int(sb[1])<<8
 			s += 3
 		}
 
@@ -495,8 +499,10 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 					d += rem
 				} else if rowDelta == 0 {
 					d += rem
+				} else if rem <= rowDelta && rem <= 16 {
+					d = rleCopyPrevRowShort(dest, d, rowDelta, rem)
 				} else {
-					d = rleCopyPrevRow(dest, d, rowDelta, rem)
+					d = rleCopyPrevRowSlow(dest, d, rowDelta, rem)
 				}
 			}
 			insertFg = true
@@ -552,7 +558,8 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 			if s+2 > len(src) {
 				return d, false
 			}
-			a, b := src[s], src[s+1]
+			sb := src[s : s+2 : s+2]
+			a, b := sb[0], sb[1]
 			s += 2
 			pairs := min(n, (destLimit-d)>>1)
 			if pairs >= 4 {
@@ -564,12 +571,14 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 					d += 8
 				}
 				for d < end {
-					dest[d], dest[d+1] = a, b
+					db := dest[d : d+2 : d+2]
+					db[0], db[1] = a, b
 					d += 2
 				}
 			} else {
 				for range pairs {
-					dest[d], dest[d+1] = a, b
+					db := dest[d : d+2 : d+2]
+					db[0], db[1] = a, b
 					d += 2
 				}
 			}
@@ -605,8 +614,10 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 			}
 			m := min(n, destLimit-d)
 			if m <= 8 {
-				for i := 0; i < m; i++ {
-					dest[d+i] = src[s+i]
+				db := dest[d : d+m : d+m]
+				sb := src[s : s+m : s+m]
+				for i := range m {
+					db[i] = sb[i]
 				}
 			} else {
 				copy(dest[d:d+m], src[s:s+m])
@@ -665,16 +676,16 @@ func rleDecode2(src, dest []byte, rowDelta int, white uint16) (int, bool) {
 
 	fgbg2 := func(d int, mask byte, n int, first bool) int {
 		if n >= 8 && d+16 <= destLimit {
+			db := dest[d : d+16 : d+16]
 			if first {
-				binary.LittleEndian.PutUint64(dest[d:], fgBgMask16[mask&0xF]&fg64)
-				binary.LittleEndian.PutUint64(dest[d+8:], fgBgMask16[mask>>4]&fg64)
+				binary.LittleEndian.PutUint64(db[0:], fgBgMask16[mask&0xF]&fg64)
+				binary.LittleEndian.PutUint64(db[8:], fgBgMask16[mask>>4]&fg64)
 				return d + 16
 			}
 			if rowDelta >= 8 {
-				p0 := binary.LittleEndian.Uint64(dest[d-rowDelta:])
-				binary.LittleEndian.PutUint64(dest[d:], p0^(fgBgMask16[mask&0xF]&fg64))
-				p1 := binary.LittleEndian.Uint64(dest[d+8-rowDelta:])
-				binary.LittleEndian.PutUint64(dest[d+8:], p1^(fgBgMask16[mask>>4]&fg64))
+				pb := dest[d-rowDelta : d-rowDelta+16 : d-rowDelta+16]
+				binary.LittleEndian.PutUint64(db[0:], binary.LittleEndian.Uint64(pb[0:])^(fgBgMask16[mask&0xF]&fg64))
+				binary.LittleEndian.PutUint64(db[8:], binary.LittleEndian.Uint64(pb[8:])^(fgBgMask16[mask>>4]&fg64))
 				return d + 16
 			}
 		}
@@ -711,19 +722,23 @@ func rleDecode2(src, dest []byte, rowDelta int, white uint16) (int, bool) {
 			first, insertFg = false, false
 		}
 		e := rleOrderTable[src[s]]
-		if s+int(e.hdrLen) > len(src) {
-			return d, false
-		}
 		var n int
 		switch e.hdrLen {
 		case 1:
 			n = int(e.val)
 			s++
 		case 2:
+			if s+1 >= len(src) {
+				return d, false
+			}
 			n = int(src[s+1]) + int(e.val)
 			s += 2
 		default:
-			n = int(src[s+1]) | int(src[s+2])<<8
+			if s+2 >= len(src) {
+				return d, false
+			}
+			sb := src[s+1 : s+3 : s+3]
+			n = int(sb[0]) | int(sb[1])<<8
 			s += 3
 		}
 
@@ -758,7 +773,11 @@ func rleDecode2(src, dest []byte, rowDelta int, white uint16) (int, bool) {
 				} else if rowDelta == 0 {
 					d += rem
 				} else if rowDelta >= 2 {
-					d = rleCopyPrevRow(dest, d, rowDelta, rem)
+					if rem <= rowDelta && rem <= 16 {
+						d = rleCopyPrevRowShort(dest, d, rowDelta, rem)
+					} else {
+						d = rleCopyPrevRowSlow(dest, d, rowDelta, rem)
+					}
 				} else {
 					for end := d + rem; d < end; d += 2 {
 						dest[d], dest[d+1] = dest[d-rowDelta], dest[d-rowDelta+1]
@@ -936,16 +955,18 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			x0 := fgBgMask24_0[mask&7] & fgW0
 			x1 := fgBgMask24_1[(mask>>2)&15] & fgW1
 			x2 := fgBgMask24_2[mask>>5] & fgW2
+			db := dest[d : d+24 : d+24]
 			if first {
-				binary.LittleEndian.PutUint64(dest[d:], x0)
-				binary.LittleEndian.PutUint64(dest[d+8:], x1)
-				binary.LittleEndian.PutUint64(dest[d+16:], x2)
+				binary.LittleEndian.PutUint64(db[0:], x0)
+				binary.LittleEndian.PutUint64(db[8:], x1)
+				binary.LittleEndian.PutUint64(db[16:], x2)
 				return d + 24
 			}
 			if rowDelta >= 8 {
-				binary.LittleEndian.PutUint64(dest[d:], binary.LittleEndian.Uint64(dest[d-rowDelta:])^x0)
-				binary.LittleEndian.PutUint64(dest[d+8:], binary.LittleEndian.Uint64(dest[d+8-rowDelta:])^x1)
-				binary.LittleEndian.PutUint64(dest[d+16:], binary.LittleEndian.Uint64(dest[d+16-rowDelta:])^x2)
+				pb := dest[d-rowDelta : d-rowDelta+24 : d-rowDelta+24]
+				binary.LittleEndian.PutUint64(db[0:], binary.LittleEndian.Uint64(pb[0:])^x0)
+				binary.LittleEndian.PutUint64(db[8:], binary.LittleEndian.Uint64(pb[8:])^x1)
+				binary.LittleEndian.PutUint64(db[16:], binary.LittleEndian.Uint64(pb[16:])^x2)
 				return d + 24
 			}
 		}
@@ -982,19 +1003,23 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			first, insertFg = false, false
 		}
 		e := rleOrderTable[src[s]]
-		if s+int(e.hdrLen) > len(src) {
-			return d, false
-		}
 		var n int
 		switch e.hdrLen {
 		case 1:
 			n = int(e.val)
 			s++
 		case 2:
+			if s+1 >= len(src) {
+				return d, false
+			}
 			n = int(src[s+1]) + int(e.val)
 			s += 2
 		default:
-			n = int(src[s+1]) | int(src[s+2])<<8
+			if s+2 >= len(src) {
+				return d, false
+			}
+			sb := src[s+1 : s+3 : s+3]
+			n = int(sb[0]) | int(sb[1])<<8
 			s += 3
 		}
 
@@ -1031,7 +1056,11 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 				} else if rowDelta == 0 {
 					d += rem
 				} else if rowDelta >= 3 {
-					d = rleCopyPrevRow(dest, d, rowDelta, rem)
+					if rem <= rowDelta && rem <= 16 {
+						d = rleCopyPrevRowShort(dest, d, rowDelta, rem)
+					} else {
+						d = rleCopyPrevRowSlow(dest, d, rowDelta, rem)
+					}
 				} else {
 					for end := d + rem; d < end; d += 3 {
 						dest[d], dest[d+1], dest[d+2] = dest[d-rowDelta], dest[d-rowDelta+1], dest[d-rowDelta+2]
@@ -1088,12 +1117,27 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			if s+6 > len(src) {
 				return d, false
 			}
-			a0, a1, a2 := src[s], src[s+1], src[s+2]
-			b0, b1, b2 := src[s+3], src[s+4], src[s+5]
+			sb := src[s : s+6 : s+6]
+			a0, a1, a2 := sb[0], sb[1], sb[2]
+			b0, b1, b2 := sb[3], sb[4], sb[5]
 			s += 6
+			if n >= 4 && d+24 <= destLimit {
+				ab := uint64(a0) | uint64(a1)<<8 | uint64(a2)<<16 | uint64(b0)<<24 | uint64(b1)<<32 | uint64(b2)<<40
+				w0 := ab | (ab << 48)
+				w1 := (ab >> 16) | (ab << 32)
+				w2 := (ab >> 32) | (ab << 16)
+				for ; n >= 4 && d+24 <= destLimit; n -= 4 {
+					db := dest[d : d+24 : d+24]
+					binary.LittleEndian.PutUint64(db[0:], w0)
+					binary.LittleEndian.PutUint64(db[8:], w1)
+					binary.LittleEndian.PutUint64(db[16:], w2)
+					d += 24
+				}
+			}
 			for ; n > 0 && d+6 <= destLimit; n-- {
-				dest[d], dest[d+1], dest[d+2] = a0, a1, a2
-				dest[d+3], dest[d+4], dest[d+5] = b0, b1, b2
+				db := dest[d : d+6 : d+6]
+				db[0], db[1], db[2] = a0, a1, a2
+				db[3], db[4], db[5] = b0, b1, b2
 				d += 6
 			}
 
@@ -1101,21 +1145,24 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			if s+3 > len(src) {
 				return d, false
 			}
-			b0, b1, b2 := src[s], src[s+1], src[s+2]
+			sb := src[s : s+3 : s+3]
+			b0, b1, b2 := sb[0], sb[1], sb[2]
 			s += 3
 			rem := min(n*3, destLimit-d)
 			end := d + rem
 			if rem >= 24 {
 				w0, w1, w2 := pack24x8(uint32(b0) | uint32(b1)<<8 | uint32(b2)<<16)
 				for d+24 <= end {
-					binary.LittleEndian.PutUint64(dest[d:], w0)
-					binary.LittleEndian.PutUint64(dest[d+8:], w1)
-					binary.LittleEndian.PutUint64(dest[d+16:], w2)
+					db := dest[d : d+24 : d+24]
+					binary.LittleEndian.PutUint64(db[0:], w0)
+					binary.LittleEndian.PutUint64(db[8:], w1)
+					binary.LittleEndian.PutUint64(db[16:], w2)
 					d += 24
 				}
 			}
 			for d < end {
-				dest[d], dest[d+1], dest[d+2] = b0, b1, b2
+				db := dest[d : d+3 : d+3]
+				db[0], db[1], db[2] = b0, b1, b2
 				d += 3
 			}
 
@@ -1195,18 +1242,20 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 
 	fgbg4 := func(d int, mask byte, n int, first bool) int {
 		if n >= 8 && d+32 <= destLimit {
+			db := dest[d : d+32 : d+32]
 			if first {
-				binary.LittleEndian.PutUint64(dest[d:], fgBgMask32[mask&3]&fg64)
-				binary.LittleEndian.PutUint64(dest[d+8:], fgBgMask32[(mask>>2)&3]&fg64)
-				binary.LittleEndian.PutUint64(dest[d+16:], fgBgMask32[(mask>>4)&3]&fg64)
-				binary.LittleEndian.PutUint64(dest[d+24:], fgBgMask32[mask>>6]&fg64)
+				binary.LittleEndian.PutUint64(db[0:], fgBgMask32[mask&3]&fg64)
+				binary.LittleEndian.PutUint64(db[8:], fgBgMask32[(mask>>2)&3]&fg64)
+				binary.LittleEndian.PutUint64(db[16:], fgBgMask32[(mask>>4)&3]&fg64)
+				binary.LittleEndian.PutUint64(db[24:], fgBgMask32[mask>>6]&fg64)
 				return d + 32
 			}
 			if rowDelta >= 8 {
-				binary.LittleEndian.PutUint64(dest[d:], binary.LittleEndian.Uint64(dest[d-rowDelta:])^(fgBgMask32[mask&3]&fg64))
-				binary.LittleEndian.PutUint64(dest[d+8:], binary.LittleEndian.Uint64(dest[d+8-rowDelta:])^(fgBgMask32[(mask>>2)&3]&fg64))
-				binary.LittleEndian.PutUint64(dest[d+16:], binary.LittleEndian.Uint64(dest[d+16-rowDelta:])^(fgBgMask32[(mask>>4)&3]&fg64))
-				binary.LittleEndian.PutUint64(dest[d+24:], binary.LittleEndian.Uint64(dest[d+24-rowDelta:])^(fgBgMask32[mask>>6]&fg64))
+				pb := dest[d-rowDelta : d-rowDelta+32 : d-rowDelta+32]
+				binary.LittleEndian.PutUint64(db[0:], binary.LittleEndian.Uint64(pb[0:])^(fgBgMask32[mask&3]&fg64))
+				binary.LittleEndian.PutUint64(db[8:], binary.LittleEndian.Uint64(pb[8:])^(fgBgMask32[(mask>>2)&3]&fg64))
+				binary.LittleEndian.PutUint64(db[16:], binary.LittleEndian.Uint64(pb[16:])^(fgBgMask32[(mask>>4)&3]&fg64))
+				binary.LittleEndian.PutUint64(db[24:], binary.LittleEndian.Uint64(pb[24:])^(fgBgMask32[mask>>6]&fg64))
 				return d + 32
 			}
 		}
@@ -1243,19 +1292,23 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			first, insertFg = false, false
 		}
 		e := rleOrderTable[src[s]]
-		if s+int(e.hdrLen) > len(src) {
-			return d, false
-		}
 		var n int
 		switch e.hdrLen {
 		case 1:
 			n = int(e.val)
 			s++
 		case 2:
+			if s+1 >= len(src) {
+				return d, false
+			}
 			n = int(src[s+1]) + int(e.val)
 			s += 2
 		default:
-			n = int(src[s+1]) | int(src[s+2])<<8
+			if s+2 >= len(src) {
+				return d, false
+			}
+			sb := src[s+1 : s+3 : s+3]
+			n = int(sb[0]) | int(sb[1])<<8
 			s += 3
 		}
 
@@ -1286,7 +1339,11 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 				} else if rowDelta == 0 {
 					d += rem
 				} else if rowDelta >= 4 {
-					d = rleCopyPrevRow(dest, d, rowDelta, rem)
+					if rem <= rowDelta && rem <= 16 {
+						d = rleCopyPrevRowShort(dest, d, rowDelta, rem)
+					} else {
+						d = rleCopyPrevRowSlow(dest, d, rowDelta, rem)
+					}
 				} else {
 					for end := d + rem; d < end; d += 4 {
 						binary.LittleEndian.PutUint32(dest[d:], binary.LittleEndian.Uint32(dest[d-rowDelta:]))

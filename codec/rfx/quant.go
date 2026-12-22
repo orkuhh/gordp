@@ -45,10 +45,10 @@ func dequantize(buf []int16, q *quantValues) error {
 		return ErrInvalidQuantValues
 	}
 	buf = buf[:TilePixels]
-	if useAVX2 {
+	if useSIMD {
 		for _, b := range dequantBands {
 			if sh := q[b.qIdx] - 1; sh != 0 {
-				shlInt16AVX2(&buf[b.off], b.n, uint64(sh))
+				shlInt16SIMD(&buf[b.off], b.n, uint64(sh))
 			}
 		}
 		return nil

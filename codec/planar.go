@@ -220,13 +220,16 @@ func decodePlanarInto(out []byte, stride int, src []byte, width, height int, vFl
 				}
 			} else {
 				x := 0
-				if useAVX2 && n16 > 0 {
-					planarRGBRowOpaqueAVX2(&p0Row[0], &p1Row[0], &p2Row[0], &outRow[0], n16)
+				if useSIMD && n16 > 0 {
+					planarRGBRowOpaqueSIMD(&p0Row[0], &p1Row[0], &p2Row[0], &outRow[0], n16)
 					x = vecEnd
 				}
 				for ; x+1 < width; x += 2 {
-					v0 := uint64(p0Row[x]) | uint64(p1Row[x])<<8 | uint64(p2Row[x])<<16 | 0xFF000000
-					v1 := uint64(p0Row[x+1]) | uint64(p1Row[x+1])<<8 | uint64(p2Row[x+1])<<16 | 0xFF000000
+					p0b := p0Row[x : x+2 : x+2]
+					p1b := p1Row[x : x+2 : x+2]
+					p2b := p2Row[x : x+2 : x+2]
+					v0 := uint64(p0b[0]) | uint64(p1b[0])<<8 | uint64(p2b[0])<<16 | 0xFF000000
+					v1 := uint64(p0b[1]) | uint64(p1b[1])<<8 | uint64(p2b[1])<<16 | 0xFF000000
 					binary.LittleEndian.PutUint64(outRow[x*4:], v0|v1<<32)
 				}
 				if x < width {
@@ -258,9 +261,11 @@ func decodePlanarInto(out []byte, stride int, src []byte, width, height int, vFl
 					co := int(int8(coRow[cx] << shift))
 					cg := int(int8(cgRow[cx] << shift))
 					rb, gb, bb := 512+co-cg, 512+cg, 512-co-cg
-					y0, y1 := int(yRow[x]), int(yRow[x+1])
-					p0v := uint64(nsClampLUT[uint(y0+rb)&1023]) | uint64(nsClampLUT[uint(y0+gb)&1023])<<8 | uint64(nsClampLUT[uint(y0+bb)&1023])<<16 | uint64(aRow[x])<<24
-					p1v := uint64(nsClampLUT[uint(y1+rb)&1023]) | uint64(nsClampLUT[uint(y1+gb)&1023])<<8 | uint64(nsClampLUT[uint(y1+bb)&1023])<<16 | uint64(aRow[x+1])<<24
+					yb := yRow[x : x+2 : x+2]
+					ab := aRow[x : x+2 : x+2]
+					y0, y1 := int(yb[0]), int(yb[1])
+					p0v := uint64(nsClampLUT[uint(y0+rb)&1023]) | uint64(nsClampLUT[uint(y0+gb)&1023])<<8 | uint64(nsClampLUT[uint(y0+bb)&1023])<<16 | uint64(ab[0])<<24
+					p1v := uint64(nsClampLUT[uint(y1+rb)&1023]) | uint64(nsClampLUT[uint(y1+gb)&1023])<<8 | uint64(nsClampLUT[uint(y1+bb)&1023])<<16 | uint64(ab[1])<<24
 					binary.LittleEndian.PutUint64(outRow[x*4:], p0v|p1v<<32)
 				}
 				if x < width {
@@ -318,8 +323,8 @@ func ycocgPlanesToRGBAOpaque(yPlane, coPlane, cgPlane []byte, yStride, cStride, 
 			out1 := dst[dstY1*dstStride : dstY1*dstStride+width*4]
 
 			x := 0
-			if useAVX2 && n16 > 0 {
-				yCoCg420Row2OpaqueAVX2(&yRow0[0], &yRow1[0], &coRow[0], &cgRow[0], &out0[0], &out1[0], n16, shift8, swapFlag)
+			if useSIMD && n16 > 0 {
+				yCoCg420Row2OpaqueSIMD(&yRow0[0], &yRow1[0], &coRow[0], &cgRow[0], &out0[0], &out1[0], n16, shift8, swapFlag)
 				x = vecEnd
 			}
 			if swapRB {
@@ -386,8 +391,8 @@ func ycocgPlanesToRGBAOpaque(yPlane, coPlane, cgPlane []byte, yStride, cStride, 
 			cgRow := cgPlane[cOff : cOff+(width+1)>>1]
 			outRow := dst[dstY*dstStride : dstY*dstStride+width*4]
 			x := 0
-			if useAVX2 && n16 > 0 {
-				yCoCg420RowOpaqueAVX2(&yRow[0], &coRow[0], &cgRow[0], &outRow[0], n16, shift8, swapFlag)
+			if useSIMD && n16 > 0 {
+				yCoCg420RowOpaqueSIMD(&yRow[0], &coRow[0], &cgRow[0], &outRow[0], n16, shift8, swapFlag)
 				x = vecEnd
 			}
 			for ; x < width; x++ {
@@ -418,8 +423,8 @@ func ycocgPlanesToRGBAOpaque(yPlane, coPlane, cgPlane []byte, yStride, cStride, 
 		cgRow := cgPlane[cOff : cOff+width]
 		outRow := dst[dstY*dstStride : dstY*dstStride+width*4]
 		x := 0
-		if useAVX2 && n16 > 0 {
-			yCoCg444RowOpaqueAVX2(&yRow[0], &coRow[0], &cgRow[0], &outRow[0], n16, shift8, swapFlag)
+		if useSIMD && n16 > 0 {
+			yCoCg444RowOpaqueSIMD(&yRow[0], &coRow[0], &cgRow[0], &outRow[0], n16, shift8, swapFlag)
 			x = vecEnd
 		}
 		if swapRB {
@@ -546,11 +551,11 @@ func planarDecodePlaneRLE(src, dst []byte, w, h int) (int, error) {
 	}
 
 	// Rows 1..h-1: modulo-256 deltas to the scanline above.
-	if h > 1 && useAVX2 {
+	if h > 1 && useSIMD {
 		if pos >= srcLen {
 			return 0, errPlanarShort
 		}
-		n := planarDecodeDeltaRowsAVX2(&src[pos], srcLen-pos, &dst[0], w, h-1, &planarCtrlLUT[0].run, &planarZigZagLUT[0])
+		n := planarDecodeDeltaRowsSIMD(&src[pos], srcLen-pos, &dst[0], w, h-1, &planarCtrlLUT[0].run, &planarZigZagLUT[0])
 		if n >= 0 {
 			return pos + n, nil
 		}

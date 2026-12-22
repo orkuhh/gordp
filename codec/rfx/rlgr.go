@@ -18,11 +18,13 @@ const (
 // rlRunSum[kp][vk] is the cumulative zero-run length for vk leading '0' bits
 // starting from parameter kp (0..80), up to vk=18 (after which kp is guaranteed
 // to be kpMax=80 and k=10 for every starting kp >= 8).
-var rlRunSum [kpMax + 1][19]uint16
+// Padded to 128 rows so kp&127 proves in-bounds access without a runtime check.
+var rlRunSum [128][19]uint16
 
 // krpNext[krp][gvk] gives the updated krp (clamped to [0, kpMax]) for gvk < 16,
 // eliminating unpredictable per-coefficient branches in GR parameter adaptation.
-var krpNext [kpMax + 1][16]uint8
+// Padded to 128 rows so krp&127 proves in-bounds access without a runtime check.
+var krpNext [128][16]uint8
 
 func init() {
 	for startKP := 0; startKP <= kpMax; startKP++ {
@@ -72,14 +74,14 @@ func rlgrDecode(mode uint8, data []byte, out []int16) error {
 
 // refillRLGR tops up the 64-bit MSB-aligned bit accumulator to at least 56 valid
 // bits when 8 bytes remain in data, or loads remaining bytes zero-padded.
-func refillRLGR(data []byte, i int, acc uint64, n uint) (int, uint64, uint) {
-	if i+8 <= len(data) {
-		acc |= binary.BigEndian.Uint64(data[i:]) >> n
-		i += int((63 - n) >> 3)
+func refillRLGR(data []byte, i uint, acc uint64, n uint) (uint, uint64, uint) {
+	if len(data) >= 8 && i <= uint(len(data)-8) {
+		acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+		i += (63 - n) >> 3
 		n |= 56
 		return i, acc, n
 	}
-	for n <= 56 && i < len(data) {
+	for n <= 56 && i < uint(len(data)) {
 		acc |= uint64(data[i]) << (56 - n)
 		i++
 		n += 8
@@ -90,7 +92,7 @@ func refillRLGR(data []byte, i int, acc uint64, n uint) (int, uint64, uint) {
 // runSlow counts a run of identical bits (bit=0 or bit=1) when the run spans
 // past the currently buffered bits or reaches EOF, returning the run count and
 // updated bit-reader state (without consuming the terminating opposite bit).
-func runSlow(data []byte, i int, acc uint64, n, left uint, bit uint64) (uint, int, uint64, uint, uint) {
+func runSlow(data []byte, i uint, acc uint64, n, left uint, bit uint64) (uint, uint, uint64, uint, uint) {
 	var total uint
 	inv := 0 - bit
 	for left > 0 {
@@ -115,24 +117,29 @@ func runSlow(data []byte, i int, acc uint64, n, left uint, bit uint64) (uint, in
 
 func rlgr1Decode(data []byte, out []int16) error {
 	out = out[:TilePixels]
-	dataLen := len(data)
+	dataLen := uint(len(data))
 	var (
-		i    int
+		has8 = dataLen >= 8
+		lim  uint
+		i    uint
 		acc  uint64
 		n    uint
-		left = uint(dataLen) * 8
+		left = dataLen * 8
 		k    = uint32(1)
 		kp   = uint32(1 << lsGR)
 		kr   = uint32(1)
 		krp  = uint32(1 << lsGR)
-		o    = 0
+		o    uint
 	)
+	if has8 {
+		lim = dataLen - 8
+	}
 
 	for left > 0 && o < TilePixels {
 		if n < 32 {
-			if i+8 <= dataLen {
-				acc |= binary.BigEndian.Uint64(data[i:]) >> n
-				i += int((63 - n) >> 3)
+			if has8 && i <= lim {
+				acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+				i += (63 - n) >> 3
 				n |= 56
 			} else {
 				i, acc, n = refillRLGR(data, i, acc, n)
@@ -159,10 +166,10 @@ func rlgr1Decode(data []byte, out []int16) error {
 				left--
 			}
 
-			run := 0
+			var run uint
 			if vk > 0 {
 				if vk <= 18 {
-					run = int(rlRunSum[kp][vk])
+					run = uint(rlRunSum[kp&127][vk])
 					kp += uint32(vk) * upGR
 					if kp > kpMax {
 						kp = kpMax
@@ -172,7 +179,7 @@ func rlgr1Decode(data []byte, out []int16) error {
 					if extra > TilePixels {
 						extra = TilePixels
 					}
-					run = int(rlRunSum[kp][18]) + int(extra)<<(kpMax>>lsGR)
+					run = uint(rlRunSum[kp&127][18]) + extra<<(kpMax>>lsGR)
 					kp = kpMax
 				}
 				k = kp >> lsGR
@@ -183,9 +190,9 @@ func rlgr1Decode(data []byte, out []int16) error {
 				break
 			}
 			if n < need {
-				if i+8 <= dataLen {
-					acc |= binary.BigEndian.Uint64(data[i:]) >> n
-					i += int((63 - n) >> 3)
+				if has8 && i <= lim {
+					acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+					i += (63 - n) >> 3
 					n |= 56
 				} else {
 					i, acc, n = refillRLGR(data, i, acc, n)
@@ -195,14 +202,14 @@ func rlgr1Decode(data []byte, out []int16) error {
 			acc <<= need
 			n -= need
 			left -= need
-			run += int(ks >> 1)
+			run += uint(ks >> 1)
 			sign := ks & 1
 
 			// GR code: leading '1's, terminating '0', kr-bit remainder.
 			if n < 32 {
-				if i+8 <= dataLen {
-					acc |= binary.BigEndian.Uint64(data[i:]) >> n
-					i += int((63 - n) >> 3)
+				if has8 && i <= lim {
+					acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+					i += (63 - n) >> 3
 					n |= 56
 				} else {
 					i, acc, n = refillRLGR(data, i, acc, n)
@@ -231,9 +238,9 @@ func rlgr1Decode(data []byte, out []int16) error {
 					break
 				}
 				if n < uint(kr) {
-					if i+8 <= dataLen {
-						acc |= binary.BigEndian.Uint64(data[i:]) >> n
-						i += int((63 - n) >> 3)
+					if has8 && i <= lim {
+						acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+						i += (63 - n) >> 3
 						n |= 56
 					} else {
 						i, acc, n = refillRLGR(data, i, acc, n)
@@ -249,7 +256,7 @@ func rlgr1Decode(data []byte, out []int16) error {
 			}
 			code := uint32(gvk)<<kr | rem
 			if gvk < 16 {
-				krp = uint32(krpNext[krp][gvk])
+				krp = uint32(krpNext[krp&127][gvk])
 			} else {
 				krp += uint32(gvk)
 				if krp > kpMax {
@@ -271,61 +278,71 @@ func rlgr1Decode(data []byte, out []int16) error {
 			if sign != 0 {
 				mag = -mag
 			}
-			o += run
-			if o < TilePixels {
+			if run < TilePixels-o {
+				o += run
 				out[o] = mag
 				o++
+			} else {
+				o = TilePixels
 			}
 			continue
 		}
 
 		// Fast interior Golomb-Rice loop (k == 0, >= 8 bytes remaining):
 		// avoids per-symbol left tracking, second refill checks, and kr==0 branching.
-		for k == 0 && i+8 <= dataLen && o < TilePixels {
-			if n < 32 {
-				acc |= binary.BigEndian.Uint64(data[i:]) >> n
-				i += int((63 - n) >> 3)
-				n |= 56
-			}
-			gvk := uint(bits.LeadingZeros64(^acc))
-			krU := uint(kr) & 15
-			tot := gvk + 1 + krU
-			if tot > n {
-				break
-			}
-			acc <<= gvk + 1
-			rem := uint32((acc >> (63 - krU)) >> 1)
-			acc <<= krU
-			n -= tot
-			code := uint32(gvk)<<krU | rem
-			if gvk < 16 {
-				krp = uint32(krpNext[krp][gvk])
-			} else {
-				krp += uint32(gvk)
-				if krp > kpMax {
-					krp = kpMax
+		if k == 0 && i < dataLen {
+			cur := data[i:]
+			for len(cur) >= 8 && o < TilePixels {
+				if n < 32 {
+					acc |= binary.BigEndian.Uint64(cur) >> n
+					cur = cur[(63-n)>>3:]
+					n |= 56
 				}
-			}
-			kr = krp >> lsGR
-			if code == 0 {
-				kp += uqGR // kp < 8 in k==0 mode, so kp+3 <= 10 <= kpMax
-				k = kp >> lsGR
+				gvk := uint(bits.LeadingZeros64(^acc))
+				krU := uint(kr) & 15
+				tot := gvk + 1 + krU
+				if tot > n {
+					break
+				}
+				// n <= 63 when len(cur) >= 8 (n |= 56 never sets bit 6), so tot <= n implies gvk+1 <= 63.
+				acc <<= (gvk + 1) & 63
+				rem := uint32((acc >> (63 - krU)) >> 1)
+				acc <<= krU
+				n -= tot
+				code := uint32(gvk)<<krU | rem
+				if gvk < 16 {
+					krp = uint32(krpNext[krp&127][gvk])
+				} else {
+					krp += uint32(gvk)
+					if krp > kpMax {
+						krp = kpMax
+					}
+				}
+				kr = krp >> lsGR
+				if code == 0 {
+					kp += uqGR // kp < 8 in k==0 mode, so kp+3 <= 10 <= kpMax
+					k = kp >> lsGR
+					o++
+					if k != 0 {
+						break
+					}
+					continue
+				}
+				if kp > dqGR {
+					kp -= dqGR
+				} else {
+					kp = 0
+				}
+				// k remains 0 because kp <= 7 and dqGR == 3.
+				if code >= 0xFFFF {
+					return ErrRLGRDecodeError
+				}
+				out[o] = int16((code >> 1) ^ -(code & 1))
 				o++
-				continue
 			}
-			if kp > dqGR {
-				kp -= dqGR
-			} else {
-				kp = 0
-			}
-			k = kp >> lsGR
-			if code >= 0xFFFF {
-				return ErrRLGRDecodeError
-			}
-			out[o] = int16((code >> 1) ^ -(code & 1))
-			o++
+			i = dataLen - uint(len(cur))
 		}
-		left = uint(dataLen-i)*8 + n
+		left = (dataLen-i)*8 + n
 		if k != 0 || left == 0 || o >= TilePixels {
 			continue
 		}
@@ -369,7 +386,7 @@ func rlgr1Decode(data []byte, out []int16) error {
 		}
 		code := uint32(gvk)<<kr | rem
 		if gvk < 16 {
-			krp = uint32(krpNext[krp][gvk])
+			krp = uint32(krpNext[krp&127][gvk])
 		} else {
 			krp += uint32(gvk)
 			if krp > kpMax {
@@ -397,24 +414,29 @@ func rlgr1Decode(data []byte, out []int16) error {
 
 func rlgr3Decode(data []byte, out []int16) error {
 	out = out[:TilePixels]
-	dataLen := len(data)
+	dataLen := uint(len(data))
 	var (
-		i    int
+		has8 = dataLen >= 8
+		lim  uint
+		i    uint
 		acc  uint64
 		n    uint
-		left = uint(dataLen) * 8
+		left = dataLen * 8
 		k    = uint32(1)
 		kp   = uint32(1 << lsGR)
 		kr   = uint32(1)
 		krp  = uint32(1 << lsGR)
-		o    = 0
+		o    uint
 	)
+	if has8 {
+		lim = dataLen - 8
+	}
 
 	for left > 0 && o < TilePixels {
 		if n < 32 {
-			if i+8 <= dataLen {
-				acc |= binary.BigEndian.Uint64(data[i:]) >> n
-				i += int((63 - n) >> 3)
+			if has8 && i <= lim {
+				acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+				i += (63 - n) >> 3
 				n |= 56
 			} else {
 				i, acc, n = refillRLGR(data, i, acc, n)
@@ -441,10 +463,10 @@ func rlgr3Decode(data []byte, out []int16) error {
 				left--
 			}
 
-			run := 0
+			var run uint
 			if vk > 0 {
 				if vk <= 18 {
-					run = int(rlRunSum[kp][vk])
+					run = uint(rlRunSum[kp&127][vk])
 					kp += uint32(vk) * upGR
 					if kp > kpMax {
 						kp = kpMax
@@ -454,7 +476,7 @@ func rlgr3Decode(data []byte, out []int16) error {
 					if extra > TilePixels {
 						extra = TilePixels
 					}
-					run = int(rlRunSum[kp][18]) + int(extra)<<(kpMax>>lsGR)
+					run = uint(rlRunSum[kp&127][18]) + extra<<(kpMax>>lsGR)
 					kp = kpMax
 				}
 				k = kp >> lsGR
@@ -465,9 +487,9 @@ func rlgr3Decode(data []byte, out []int16) error {
 				break
 			}
 			if n < need {
-				if i+8 <= dataLen {
-					acc |= binary.BigEndian.Uint64(data[i:]) >> n
-					i += int((63 - n) >> 3)
+				if has8 && i <= lim {
+					acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+					i += (63 - n) >> 3
 					n |= 56
 				} else {
 					i, acc, n = refillRLGR(data, i, acc, n)
@@ -477,14 +499,14 @@ func rlgr3Decode(data []byte, out []int16) error {
 			acc <<= need
 			n -= need
 			left -= need
-			run += int(ks >> 1)
+			run += uint(ks >> 1)
 			sign := ks & 1
 
 			// GR code: leading '1's, terminating '0', kr-bit remainder.
 			if n < 32 {
-				if i+8 <= dataLen {
-					acc |= binary.BigEndian.Uint64(data[i:]) >> n
-					i += int((63 - n) >> 3)
+				if has8 && i <= lim {
+					acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+					i += (63 - n) >> 3
 					n |= 56
 				} else {
 					i, acc, n = refillRLGR(data, i, acc, n)
@@ -513,9 +535,9 @@ func rlgr3Decode(data []byte, out []int16) error {
 					break
 				}
 				if n < uint(kr) {
-					if i+8 <= dataLen {
-						acc |= binary.BigEndian.Uint64(data[i:]) >> n
-						i += int((63 - n) >> 3)
+					if has8 && i <= lim {
+						acc |= binary.BigEndian.Uint64(data[i:i+8]) >> n
+						i += (63 - n) >> 3
 						n |= 56
 					} else {
 						i, acc, n = refillRLGR(data, i, acc, n)
@@ -531,7 +553,7 @@ func rlgr3Decode(data []byte, out []int16) error {
 			}
 			code := uint32(gvk)<<kr | rem
 			if gvk < 16 {
-				krp = uint32(krpNext[krp][gvk])
+				krp = uint32(krpNext[krp&127][gvk])
 			} else {
 				krp += uint32(gvk)
 				if krp > kpMax {
@@ -553,39 +575,76 @@ func rlgr3Decode(data []byte, out []int16) error {
 			if sign != 0 {
 				mag = -mag
 			}
-			o += run
-			if o < TilePixels {
+			if run < TilePixels-o {
+				o += run
 				out[o] = mag
 				o++
+			} else {
+				o = TilePixels
 			}
 			continue
 		}
 
 		// Fast interior Golomb-Rice loop (k == 0, >= 8 bytes remaining), RLGR3:
 		// two values summing to code.
-		for k == 0 && i+8 <= dataLen && o+1 < TilePixels {
-			if n < 40 {
-				acc |= binary.BigEndian.Uint64(data[i:]) >> n
-				i += int((63 - n) >> 3)
-				n |= 56
-			}
-			gvk := uint(bits.LeadingZeros64(^acc))
-			krU := uint(kr) & 15
-			tot := gvk + 1 + krU
-			if tot > n {
-				break
-			}
-			acc2 := acc << (gvk + 1)
-			rem := uint32((acc2 >> (63 - krU)) >> 1)
-			acc2 <<= krU
-			n2 := n - tot
-			code := uint32(gvk)<<krU | rem
+		if k == 0 && i < dataLen {
+			cur := data[i:]
+			for len(cur) >= 8 && o < TilePixels-1 {
+				if n < 40 {
+					acc |= binary.BigEndian.Uint64(cur) >> n
+					cur = cur[(63-n)>>3:]
+					n |= 56
+				}
+				gvk := uint(bits.LeadingZeros64(^acc))
+				krU := uint(kr) & 15
+				tot := gvk + 1 + krU
+				if tot > n {
+					break
+				}
+				// n <= 63 when len(cur) >= 8 (n |= 56 never sets bit 6), so tot <= n implies gvk+1 <= 63.
+				acc2 := acc << ((gvk + 1) & 63)
+				rem := uint32((acc2 >> (63 - krU)) >> 1)
+				acc2 <<= krU
+				n2 := n - tot
+				code := uint32(gvk)<<krU | rem
 
-			if code == 0 {
-				acc = acc2
-				n = n2
+				if code == 0 {
+					acc = acc2
+					n = n2
+					if gvk < 16 {
+						krp = uint32(krpNext[krp&127][gvk])
+					} else {
+						krp += uint32(gvk)
+						if krp > kpMax {
+							krp = kpMax
+						}
+					}
+					kr = krp >> lsGR
+					kp += 2 * uqGR // kp < 8 in k==0 mode, so kp+6 <= 13 <= kpMax
+					k = kp >> lsGR
+					o += 2
+					if k != 0 {
+						break
+					}
+					continue
+				}
+
+				nb := uint(bits.Len32(code))
+				if nb > n2 {
+					break // rare: refill/tail handled by slow path (acc/n untouched)
+				}
+				v1 := uint32(acc2 >> (64 - nb))
+				acc = acc2 << nb
+				n = n2 - nb
+				if v1 > code {
+					return ErrRLGRDecodeError
+				}
+				v2 := code - v1
+				if v1 >= 0xFFFF || v2 >= 0xFFFF {
+					return ErrRLGRDecodeError
+				}
 				if gvk < 16 {
-					krp = uint32(krpNext[krp][gvk])
+					krp = uint32(krpNext[krp&127][gvk])
 				} else {
 					krp += uint32(gvk)
 					if krp > kpMax {
@@ -593,49 +652,22 @@ func rlgr3Decode(data []byte, out []int16) error {
 					}
 				}
 				kr = krp >> lsGR
-				kp += 2 * uqGR // kp < 8 in k==0 mode, so kp+6 <= 13 <= kpMax
-				k = kp >> lsGR
+
+				if v1 != 0 && v2 != 0 {
+					if kp > 2*dqGR {
+						kp -= 2 * dqGR
+					} else {
+						kp = 0
+					}
+				}
+				// k remains 0 because kp <= 7 and 2*dqGR == 6.
+				out[o] = int16((v1 >> 1) ^ -(v1 & 1))
+				out[o+1] = int16((v2 >> 1) ^ -(v2 & 1))
 				o += 2
-				continue
 			}
-
-			nb := uint(bits.Len32(code))
-			if nb > n2 {
-				break // rare: refill/tail handled by slow path (acc/n untouched)
-			}
-			v1 := uint32(acc2 >> (64 - nb))
-			acc = acc2 << nb
-			n = n2 - nb
-			if v1 > code {
-				return ErrRLGRDecodeError
-			}
-			if gvk < 16 {
-				krp = uint32(krpNext[krp][gvk])
-			} else {
-				krp += uint32(gvk)
-				if krp > kpMax {
-					krp = kpMax
-				}
-			}
-			kr = krp >> lsGR
-
-			v2 := code - v1
-			if v1 != 0 && v2 != 0 {
-				if kp > 2*dqGR {
-					kp -= 2 * dqGR
-				} else {
-					kp = 0
-				}
-			}
-			k = kp >> lsGR
-			if v1 >= 0xFFFF || v2 >= 0xFFFF {
-				return ErrRLGRDecodeError
-			}
-			out[o] = int16((v1 >> 1) ^ -(v1 & 1))
-			out[o+1] = int16((v2 >> 1) ^ -(v2 & 1))
-			o += 2
+			i = dataLen - uint(len(cur))
 		}
-		left = uint(dataLen-i)*8 + n
+		left = (dataLen-i)*8 + n
 		if k != 0 || left == 0 || o >= TilePixels {
 			continue
 		}
@@ -679,7 +711,7 @@ func rlgr3Decode(data []byte, out []int16) error {
 		}
 		code := uint32(gvk)<<kr | rem
 		if gvk < 16 {
-			krp = uint32(krpNext[krp][gvk])
+			krp = uint32(krpNext[krp&127][gvk])
 		} else {
 			krp += uint32(gvk)
 			if krp > kpMax {

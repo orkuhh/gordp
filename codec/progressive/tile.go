@@ -39,9 +39,11 @@ const (
 // readQuant reads a 5-byte RFX_COMPONENT_CODEC_QUANT, low nibble first.
 func readQuant(b []byte) quant {
 	var q quant
+	_ = b[4]
 	for i := 0; i < 5; i++ {
-		q[2*i] = b[i] & 0x0F
-		q[2*i+1] = b[i] >> 4
+		v := b[i]
+		q[2*i] = v & 0x0F
+		q[2*i+1] = v >> 4
 	}
 	return q
 }
@@ -256,8 +258,8 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 		}
 		// Record compact signs (0=zero, 1=pos, 2=neg) before LL3 differential decode.
 		sg := s.sign[c][:]
-		if useAVX2 {
-			extractSignsAVX2(&buf[0], &sg[0], rfx.TilePixels)
+		if useSIMD {
+			extractSignsSIMD(&buf[0], &sg[0], rfx.TilePixels)
 		} else {
 			for i, v := range buf {
 				if v == 0 {
@@ -280,9 +282,9 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 			}
 			sub := buf[bd.off : bd.off+bd.n]
 			i := 0
-			if useAVX2 && len(sub) >= 16 {
+			if useSIMD && len(sub) >= 16 {
 				n16 := len(sub) >> 4
-				shlInt16AVX2(&sub[0], n16, uint64(sh))
+				shlInt16SIMD(&sub[0], n16, uint64(sh))
 				i = n16 << 4
 			}
 			for ; i < len(sub); i++ {
@@ -292,8 +294,8 @@ func decodeFirst(t *tile, b *tileBlock, r *region, s *scratch) error {
 		cur := s.current[c][:]
 		if diff {
 			copy(cur, t.current[c][:])
-			if useAVX2 {
-				addSaturateInt16AVX2(&buf[0], &cur[0], rfx.TilePixels)
+			if useSIMD {
+				addSaturateInt16SIMD(&buf[0], &cur[0], rfx.TilePixels)
 			} else {
 				for i := range buf {
 					v := clamp16(int(buf[i]) + int(cur[i]))
@@ -383,6 +385,8 @@ func differentialDecode(ll3 []int16) error {
 // coefficients, as progressive_rfx_upgrade_component. It always uses
 // the reduce-extrapolate band layout, as FreeRDP does.
 func upgradeComponent(cur []int16, sign []byte, shift, numBits *quant, srlData, rawData []byte) error {
+	cur = cur[:4096]
+	sign = sign[:4096]
 	st := upgradeState{
 		srl: bitReader{data: srlData, end: uint(len(srlData)) * 8},
 		raw: bitReader{data: rawData, end: uint(len(rawData)) * 8},
@@ -413,29 +417,21 @@ func (st *upgradeState) upgradeBand(cur []int16, sign []byte, shift, numBits uin
 		return nil
 	}
 	n := len(cur)
+	cur = cur[:n]
 	sign = sign[:n]
 	raw := &st.raw
 	rawData := raw.data
-	rawLen := uint(len(rawData))
 	rBuf, rAvail, rByteI, rPos := raw.buf, raw.avail, raw.byteI, raw.pos
 
 	if !nonLL {
-		for i := range n {
+		for i := range cur {
 			if rAvail < numBits {
-				if rByteI+8 <= rawLen {
-					rBuf |= binary.BigEndian.Uint64(rawData[rByteI:]) >> rAvail
+				if uint(len(rawData)) >= 8 && rByteI <= uint(len(rawData))-8 {
+					rBuf |= binary.BigEndian.Uint64(rawData[rByteI:rByteI+8]) >> rAvail
 					rByteI += (63 - rAvail) >> 3
 					rAvail |= 56
 				} else {
-					for rAvail <= 56 {
-						var b byte
-						if rByteI < rawLen {
-							b = rawData[rByteI]
-						}
-						rByteI++
-						rBuf |= uint64(b) << (56 - rAvail)
-						rAvail += 8
-					}
+					rBuf, rAvail, rByteI = refillBitReaderTail(rawData, rByteI, rBuf, rAvail)
 				}
 			}
 			in := int32(int16(uint16(rBuf >> (64 - numBits)))) // #nosec G115
@@ -453,49 +449,101 @@ func (st *upgradeState) upgradeBand(cur []int16, sign []byte, shift, numBits uin
 		return nil
 	}
 
+	srl := &st.srl
+	sData := srl.data
+	sBuf, sAvail, sByteI, sPos, sEnd := srl.buf, srl.avail, srl.byteI, srl.pos, srl.end
+	kp, nz, mode := st.kp, st.nz, st.mode
+
 	for i := 0; i < n; {
 		// SWAR fast-skip: when inside a zero run of >=8 and the next 8 signs are
 		// all zero, skip 8 coefficients in a single 64-bit load.
-		if st.nz >= 8 && i+8 <= n && binary.LittleEndian.Uint64(sign[i:]) == 0 {
-			st.nz -= 8
-			i += 8
-			continue
+		if nz >= 8 && i+8 <= n {
+			if binary.LittleEndian.Uint64(sign[i:i+8]) == 0 {
+				nz -= 8
+				i += 8
+				continue
+			}
 		}
 		s := sign[i]
 		var input int32
 		if s == signZero {
-			if st.nz > 0 {
-				st.nz--
+			if nz > 0 {
+				nz--
 				i++
 				continue
 			}
-			v := st.srlRead(numBits)
-			if v == 0 {
-				i++
-				continue
+			if !mode {
+				// Inline zero-run fast path of progressive_rfx_srl_read.
+				if sAvail == 0 {
+					if uint(len(sData)) >= 8 && sByteI <= uint(len(sData))-8 {
+						sBuf = binary.BigEndian.Uint64(sData[sByteI : sByteI+8])
+						sByteI += 8
+						sAvail = 64
+					} else {
+						sBuf, sAvail, sByteI = refillBitReaderTail(sData, sByteI, sBuf, sAvail)
+					}
+				}
+				bit := sBuf >> 63
+				sBuf <<= 1
+				sAvail--
+				sPos++
+				k := uint(kp >> 3)
+				if bit == 0 {
+					// A '0': a run of 1<<k zeros.
+					nz = 1<<k - 1
+					kp += 4
+					if kp > 80 {
+						kp = 80
+					}
+					i++
+					continue
+				}
+				// A '1': fewer than 1<<k zeros (k bits), then a nonzero value.
+				mode = true
+				if k > 0 {
+					if sAvail < k {
+						if uint(len(sData)) >= 8 && sByteI <= uint(len(sData))-8 {
+							sBuf |= binary.BigEndian.Uint64(sData[sByteI:sByteI+8]) >> sAvail
+							sByteI += (63 - sAvail) >> 3
+							sAvail |= 56
+						} else {
+							sBuf, sAvail, sByteI = refillBitReaderTail(sData, sByteI, sBuf, sAvail)
+						}
+					}
+					nz = int(sBuf >> (64 - k))
+					sBuf <<= k
+					sAvail -= k
+					sPos += k
+				}
+				if nz > 0 {
+					nz--
+					i++
+					continue
+				}
 			}
-			if v > 0 {
+			// Cold nonzero/unary SRL coefficient decode.
+			mode = false
+			if kp < 6 {
+				kp = 0
+			} else {
+				kp -= 6
+			}
+			var sv int16
+			sv, sBuf, sAvail, sByteI, sPos = srlDecodeNonZero(sData, sBuf, sAvail, sByteI, sPos, sEnd, numBits)
+			if sv > 0 {
 				sign[i] = signPos
 			} else {
 				sign[i] = signNeg
 			}
-			input = int32(v)
+			input = int32(sv)
 		} else {
 			if rAvail < numBits {
-				if rByteI+8 <= rawLen {
-					rBuf |= binary.BigEndian.Uint64(rawData[rByteI:]) >> rAvail
+				if uint(len(rawData)) >= 8 && rByteI <= uint(len(rawData))-8 {
+					rBuf |= binary.BigEndian.Uint64(rawData[rByteI:rByteI+8]) >> rAvail
 					rByteI += (63 - rAvail) >> 3
 					rAvail |= 56
 				} else {
-					for rAvail <= 56 {
-						var b byte
-						if rByteI < rawLen {
-							b = rawData[rByteI]
-						}
-						rByteI++
-						rBuf |= uint64(b) << (56 - rAvail)
-						rAvail += 8
-					}
+					rBuf, rAvail, rByteI = refillBitReaderTail(rawData, rByteI, rBuf, rAvail)
 				}
 			}
 			in := int32(int16(uint16(rBuf >> (64 - numBits)))) // #nosec G115
@@ -511,95 +559,100 @@ func (st *upgradeState) upgradeBand(cur []int16, sign []byte, shift, numBits uin
 		v := int32(cur[i]) + (input << shift)
 		if v < -32768 || v > 32767 {
 			raw.buf, raw.avail, raw.byteI, raw.pos = rBuf, rAvail, rByteI, rPos
+			srl.buf, srl.avail, srl.byteI, srl.pos = sBuf, sAvail, sByteI, sPos
+			st.kp, st.nz, st.mode = kp, nz, mode
 			return ErrCoefficient
 		}
 		cur[i] = int16(v) // #nosec G115 -- checked
 		i++
 	}
 	raw.buf, raw.avail, raw.byteI, raw.pos = rBuf, rAvail, rByteI, rPos
+	srl.buf, srl.avail, srl.byteI, srl.pos = sBuf, sAvail, sByteI, sPos
+	st.kp, st.nz, st.mode = kp, nz, mode
 	return nil
 }
 
-// srlRead reads one coefficient of the SRL stream (a run-length
-// adaptive coding of the coefficients that were zero so far), as
-// progressive_rfx_srl_read.
-func (st *upgradeState) srlRead(numBits uint) int16 {
-	bs := &st.srl
-	if st.nz > 0 {
-		st.nz--
-		return 0
-	}
-	k := uint(st.kp >> 3)
-	if !st.mode {
-		// Zero run coding.
-		if bs.read1() == 0 {
-			// A '0': a run of 1<<k zeros.
-			st.nz = 1<<k - 1
-			st.kp += 4
-			if st.kp > 80 {
-				st.kp = 80
-			}
-			return 0
-		}
-		// A '1': fewer than 1<<k zeros (k bits), then a nonzero value.
-		st.nz = 0
-		st.mode = true
-		if k > 0 {
-			st.nz = int(bs.read(k))
-		}
-		if st.nz > 0 {
-			st.nz--
-			return 0
+// srlDecodeNonZero decodes the sign bit and unary magnitude of a nonzero SRL
+// coefficient (the cold path of progressive_rfx_srl_read) with bit-reader state
+// kept in registers.
+func srlDecodeNonZero(data []byte, buf uint64, avail, byteI, pos, end, numBits uint) (int16, uint64, uint, uint, uint) {
+	if avail == 0 {
+		if uint(len(data)) >= 8 && byteI <= uint(len(data))-8 {
+			buf = binary.BigEndian.Uint64(data[byteI : byteI+8])
+			byteI += 8
+			avail = 64
+		} else {
+			buf, avail, byteI = refillBitReaderTail(data, byteI, buf, avail)
 		}
 	}
-	// Unary coding of the nonzero value's magnitude, after its sign.
-	st.mode = false
-	sign := bs.read1()
-	if st.kp < 6 {
-		st.kp = 0
-	} else {
-		st.kp -= 6
-	}
+	sign := buf >> 63
+	buf <<= 1
+	avail--
+	pos++
 	if numBits == 1 {
 		if sign != 0 {
-			return -1
+			return -1, buf, avail, byteI, pos
 		}
-		return 1
+		return 1, buf, avail, byteI, pos
 	}
 	mag := uint32(1)
 	limit := uint32(1)<<numBits - 1
 	for mag < limit {
-		if bs.pos >= bs.end {
+		if pos >= end {
 			mag = limit
 			break
 		}
-		if bs.avail < 32 {
-			bs.refill()
+		if avail < 32 {
+			if uint(len(data)) >= 8 && byteI <= uint(len(data))-8 {
+				buf |= binary.BigEndian.Uint64(data[byteI:byteI+8]) >> avail
+				byteI += (63 - avail) >> 3
+				avail |= 56
+			} else {
+				buf, avail, byteI = refillBitReaderTail(data, byteI, buf, avail)
+			}
 		}
 		// Count consecutive '0' bits in one LeadingZeros64 instruction.
-		z := uint32(bits.LeadingZeros64(bs.buf))
-		maxSteps := min(limit-mag, uint32(bs.end-bs.pos))
-		if uint(z) < bs.avail && z < maxSteps {
+		z := uint32(bits.LeadingZeros64(buf))
+		maxSteps := min(limit-mag, uint32(end-pos))
+		if uint(z) < avail && z < maxSteps {
 			// Found terminating '1' bit after z zero bits.
-			bs.buf <<= uint(z + 1)
-			bs.avail -= uint(z + 1)
-			bs.pos += uint(z + 1)
+			buf <<= uint(z + 1)
+			avail -= uint(z + 1)
+			pos += uint(z + 1)
 			mag += z
 			break
 		}
-		step := min(z, min(uint32(bs.avail), maxSteps))
-		bs.buf <<= uint(step)
-		bs.avail -= uint(step)
-		bs.pos += uint(step)
+		step := min(z, min(uint32(avail), maxSteps))
+		buf <<= uint(step)
+		avail -= uint(step)
+		pos += uint(step)
 		mag += step
 	}
 	if mag > 32767 {
 		mag = 32767
 	}
 	if sign != 0 {
-		return -int16(mag) // #nosec G115 -- clamped
+		return -int16(mag), buf, avail, byteI, pos // #nosec G115 -- clamped
 	}
-	return int16(mag) // #nosec G115 -- clamped
+	return int16(mag), buf, avail, byteI, pos // #nosec G115 -- clamped
+}
+
+// refillBitReaderTail handles bit-buffer refills with fewer than 8 bytes remaining
+// (zero-padding past the end of data). Kept out of line so hot loops stay compact.
+//
+//go:noinline
+func refillBitReaderTail(data []byte, byteI uint, buf uint64, avail uint) (uint64, uint, uint) {
+	n := uint(len(data))
+	for avail <= 56 {
+		var b byte
+		if byteI < n {
+			b = data[byteI]
+		}
+		byteI++
+		buf |= uint64(b) << (56 - avail)
+		avail += 8
+	}
+	return buf, avail, byteI
 }
 
 // bitReader reads bits MSB first, as winpr's wBitStream: bits past the
@@ -611,50 +664,4 @@ type bitReader struct {
 	byteI uint   // next unread byte index in data
 	buf   uint64 // MSB-aligned bit buffer
 	avail uint   // valid bits in buf
-}
-
-// refill tops up buf with at least 56 valid bits when 8 bytes remain (zero-padded past end).
-func (r *bitReader) refill() {
-	if r.byteI+8 <= uint(len(r.data)) {
-		r.buf |= binary.BigEndian.Uint64(r.data[r.byteI:]) >> r.avail
-		r.byteI += (63 - r.avail) >> 3
-		r.avail |= 56
-		return
-	}
-	for r.avail <= 56 {
-		var b byte
-		if r.byteI < uint(len(r.data)) {
-			b = r.data[r.byteI]
-		}
-		r.byteI++
-		r.buf |= uint64(b) << (56 - r.avail)
-		r.avail += 8
-	}
-}
-
-// read1 returns the next bit.
-func (r *bitReader) read1() uint32 {
-	if r.avail == 0 {
-		r.refill()
-	}
-	out := uint32(r.buf >> 63)
-	r.buf <<= 1
-	r.avail--
-	r.pos++
-	return out
-}
-
-// read returns the next n bits (n <= 32).
-func (r *bitReader) read(n uint) uint32 {
-	if n == 0 {
-		return 0
-	}
-	if r.avail < n {
-		r.refill()
-	}
-	out := uint32(r.buf >> (64 - n))
-	r.buf <<= n
-	r.avail -= n
-	r.pos += n
-	return out
 }
