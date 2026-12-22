@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 )
 
 // TSRequest represents a decoded CredSSP request
@@ -20,10 +21,17 @@ type TSRequest struct {
 	ServerNonce []byte // Context tag [5]; serverNonce in a challenge, clientNonce in a client request
 }
 
-// Magic strings for CredSSP version 5+ public key hashing (includes null terminator)
+const (
+	clientServerHashMagic = "CredSSP Client-To-Server Binding Hash\x00"
+	serverClientHashMagic = "CredSSP Server-To-Client Binding Hash\x00"
+)
+
+// Magic strings for CredSSP version 5+ public key hashing (includes null terminator).
+// Do not mutate these slices; ComputeClientPubKeyAuth and VerifyServerPubKeyAuth
+// use immutable internal constants instead.
 var (
-	ClientServerHashMagic = []byte("CredSSP Client-To-Server Binding Hash\x00")
-	ServerClientHashMagic = []byte("CredSSP Server-To-Client Binding Hash\x00")
+	ClientServerHashMagic = []byte(clientServerHashMagic)
+	ServerClientHashMagic = []byte(serverClientHashMagic)
 )
 
 // ComputeClientPubKeyAuth computes the client-to-server CredSSP pubKeyAuth value.
@@ -35,9 +43,9 @@ var (
 func ComputeClientPubKeyAuth(version int, pubKey, nonce []byte) []byte {
 	if version >= 5 && len(nonce) > 0 {
 		// Version 5+: Hash-based binding.
-		// SHA256(ClientServerHashMagic || selectedNonce || SubjectPublicKey)
+		// SHA256(clientServerHashMagic || selectedNonce || SubjectPublicKey)
 		h := sha256.New()
-		h.Write(ClientServerHashMagic)
+		_, _ = io.WriteString(h, clientServerHashMagic)
 		h.Write(nonce)
 		h.Write(pubKey)
 		return h.Sum(nil)
@@ -50,10 +58,10 @@ func ComputeClientPubKeyAuth(version int, pubKey, nonce []byte) []byte {
 // rejects Challenge version < 2 and Step-4 downgrades below negotiatedVersion.
 func ValidateCredSSPVersion(negotiatedVersion, step4Version int) error {
 	if negotiatedVersion < 2 {
-		return fmt.Errorf("CredSSP server version %d is below minimum supported version 2", negotiatedVersion)
+		return fmt.Errorf("credssp: server version %d is below minimum supported version 2", negotiatedVersion)
 	}
-	if step4Version == 0 || step4Version < negotiatedVersion {
-		return fmt.Errorf("CredSSP Step-4 version downgrade rejected (negotiated v%d, received v%d)", negotiatedVersion, step4Version)
+	if step4Version < negotiatedVersion {
+		return fmt.Errorf("credssp: Step-4 version downgrade rejected (negotiated v%d, received v%d)", negotiatedVersion, step4Version)
 	}
 	return nil
 }
@@ -72,7 +80,7 @@ func VerifyServerPubKeyAuth(version int, serverPubKeyAuth, clientPubKey, nonce [
 		}
 		// Version 5+: Hash-based verification
 		h := sha256.New()
-		h.Write(ServerClientHashMagic)
+		_, _ = io.WriteString(h, serverClientHashMagic)
 		h.Write(nonce)
 		h.Write(clientPubKey)
 		expected := h.Sum(nil)
@@ -104,24 +112,24 @@ type NegoToken struct {
 	Data []byte
 }
 
-// EncodeTSRequest encodes a TSRequest with NTLM messages, auth info, and/or public key auth
+// EncodeTSRequestWithNonce encodes a TSRequest with optional client nonce using
+// the default modern CredSSP version (6). Use EncodeTSRequestWithVersion when
+// matching a server-negotiated version explicitly.
+//
 // Per MS-CSSP, TSRequest is:
 //
 //	TSRequest ::= SEQUENCE {
-//	   version    [0] INTEGER,
-//	   negoTokens [1] NegoData OPTIONAL,
-//	   authInfo   [2] OCTET STRING OPTIONAL,
-//	   pubKeyAuth [3] OCTET STRING OPTIONAL,
-//	   errorCode  [4] INTEGER OPTIONAL,       -- version 3+
-//	   clientNonce [5] OCTET STRING OPTIONAL, -- version 5+
+//	   version     [0] INTEGER,
+//	   negoTokens  [1] NegoData OPTIONAL,
+//	   authInfo    [2] OCTET STRING OPTIONAL,
+//	   pubKeyAuth  [3] OCTET STRING OPTIONAL,
+//	   errorCode   [4] INTEGER OPTIONAL,       -- version 3+
+//	   clientNonce [5] OCTET STRING OPTIONAL,  -- version 5+
 //	}
 //	NegoData ::= SEQUENCE OF NegoDataItem
 //	NegoDataItem ::= SEQUENCE {
 //	   negoToken [0] OCTET STRING
 //	}
-// EncodeTSRequestWithNonce encodes a TSRequest with optional client nonce using
-// the default modern CredSSP version (6). Use EncodeTSRequestWithVersion when
-// matching a server-negotiated version explicitly.
 func EncodeTSRequestWithNonce(ntlmMessages [][]byte, authInfo []byte, pubKeyAuth []byte, clientNonce []byte) []byte {
 	return EncodeTSRequestWithVersion(6, ntlmMessages, authInfo, pubKeyAuth, clientNonce)
 }
@@ -180,7 +188,7 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 	// Parse outer SEQUENCE
 	tag, content, step, err := parseTagExact(data)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("credssp: malformed TSRequest: %w", err)
 	}
 	if tag != 0x30 {
 		return nil, errors.New("credssp: TSRequest is not a DER SEQUENCE")
@@ -191,6 +199,7 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 
 	// Parse fields
 	offset := 0
+	var seen uint8
 	for offset < len(content) {
 		ftag, value, fstep, err := parseTagExact(content[offset:])
 		if err != nil {
@@ -200,6 +209,13 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 			return nil, fmt.Errorf("credssp: unexpected TSRequest field tag 0x%02x", ftag)
 		}
 		ctxTag := ftag & 0x1F
+		if ctxTag <= 5 {
+			mask := uint8(1) << ctxTag
+			if seen&mask != 0 {
+				return nil, fmt.Errorf("credssp: duplicate TSRequest context tag [%d]", ctxTag)
+			}
+			seen |= mask
+		}
 
 		switch ctxTag {
 		case 0: // version
@@ -226,8 +242,8 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 				return nil, fmt.Errorf("credssp: invalid pubKeyAuth: %w", err)
 			}
 			req.PubKeyAuth = inner
-		case 4: // errorCode (version 3+)
-			code, err := parseUint32Strict(value)
+		case 4: // errorCode (version 3+, signed NTSTATUS or unsigned uint32)
+			code, err := parseNTStatusStrict(value)
 			if err != nil {
 				return nil, fmt.Errorf("credssp: invalid errorCode: %w", err)
 			}
@@ -318,39 +334,37 @@ func encodeOctetString(data []byte) []byte {
 }
 
 func encodeInteger(val int) []byte {
-	buf := &bytes.Buffer{}
-	buf.WriteByte(0x02) // INTEGER tag
-	if val < 128 {
-		buf.WriteByte(1)
-		buf.WriteByte(byte(val))
-	} else if val < 256 {
-		buf.WriteByte(2)
-		buf.WriteByte(0)
-		buf.WriteByte(byte(val))
-	} else if val < 65536 {
-		buf.WriteByte(2)
-		buf.WriteByte(byte(val >> 8))
-		buf.WriteByte(byte(val))
-	} else if val < 16777216 {
-		buf.WriteByte(3)
-		buf.WriteByte(byte(val >> 16))
-		buf.WriteByte(byte(val >> 8))
-		buf.WriteByte(byte(val))
-	} else {
-		buf.WriteByte(4)
-		buf.WriteByte(byte(val >> 24))
-		buf.WriteByte(byte(val >> 16))
-		buf.WriteByte(byte(val >> 8))
-		buf.WriteByte(byte(val))
+	v := int64(val)
+	var tmp [8]byte
+	for i := 7; i >= 0; i-- {
+		tmp[i] = byte(v)
+		v >>= 8
 	}
-	return buf.Bytes()
+	start := 0
+	for start < 7 {
+		if tmp[start] == 0x00 && tmp[start+1]&0x80 == 0 {
+			start++
+			continue
+		}
+		if tmp[start] == 0xFF && tmp[start+1]&0x80 != 0 {
+			start++
+			continue
+		}
+		break
+	}
+	content := tmp[start:]
+	out := make([]byte, 2+len(content))
+	out[0] = 0x02 // INTEGER tag
+	out[1] = byte(len(content))
+	copy(out[2:], content)
+	return out
 }
 
 // DER parsing helpers
 
 func parseTagExact(data []byte) (byte, []byte, int, error) {
 	if len(data) < 2 {
-		return 0, nil, 0, errors.New("DER: truncated TLV header")
+		return 0, nil, 0, fmt.Errorf("DER: truncated TLV header: %w", io.ErrUnexpectedEOF)
 	}
 	tag := data[0]
 	lenByte := data[1]
@@ -361,18 +375,27 @@ func parseTagExact(data []byte) (byte, []byte, int, error) {
 		length = uint64(lenByte)
 	} else {
 		numBytes := int(lenByte & 0x7F)
-		if numBytes == 0 || numBytes > 4 || offset+numBytes > len(data) {
+		if numBytes == 0 || numBytes > 4 {
 			return 0, nil, 0, errors.New("DER: invalid length-of-length")
+		}
+		if offset+numBytes > len(data) {
+			return 0, nil, 0, fmt.Errorf("DER: truncated TLV length: %w", io.ErrUnexpectedEOF)
+		}
+		if data[offset] == 0 {
+			return 0, nil, 0, errors.New("DER: non-canonical length")
 		}
 		for i := 0; i < numBytes; i++ {
 			length = (length << 8) | uint64(data[offset])
 			offset++
 		}
+		if length < 128 {
+			return 0, nil, 0, errors.New("DER: non-canonical length")
+		}
 	}
 
 	rem := uint64(len(data) - offset)
 	if length > rem {
-		return 0, nil, 0, bytes.ErrTooLarge
+		return 0, nil, 0, fmt.Errorf("DER: truncated TLV value: %w", io.ErrUnexpectedEOF)
 	}
 	end := offset + int(length)
 	return tag, data[offset:end], end, nil
@@ -391,6 +414,18 @@ func tagLen(data []byte) int {
 	return step
 }
 
+func validateCanonicalDERInteger(value []byte) error {
+	if len(value) > 1 {
+		if value[0] == 0x00 && value[1]&0x80 == 0 {
+			return errors.New("DER: non-canonical INTEGER")
+		}
+		if value[0] == 0xFF && value[1]&0x80 != 0 {
+			return errors.New("DER: non-canonical INTEGER")
+		}
+	}
+	return nil
+}
+
 func parseIntegerStrict(data []byte) (int, error) {
 	tag, value, step, err := parseTagExact(data)
 	if err != nil {
@@ -398,6 +433,9 @@ func parseIntegerStrict(data []byte) (int, error) {
 	}
 	if step != len(data) || tag != 0x02 || len(value) == 0 || len(value) > 4 {
 		return 0, errors.New("DER: invalid INTEGER")
+	}
+	if err := validateCanonicalDERInteger(value); err != nil {
+		return 0, err
 	}
 	if value[0]&0x80 != 0 {
 		return 0, errors.New("DER: negative INTEGER")
@@ -417,6 +455,12 @@ func parseUint32Strict(data []byte) (uint32, error) {
 	if step != len(data) || tag != 0x02 || len(value) == 0 || len(value) > 5 {
 		return 0, errors.New("DER: invalid INTEGER")
 	}
+	if err := validateCanonicalDERInteger(value); err != nil {
+		return 0, err
+	}
+	if value[0]&0x80 != 0 {
+		return 0, errors.New("DER: negative INTEGER")
+	}
 	if len(value) == 5 && value[0] != 0 {
 		return 0, errors.New("DER: INTEGER overflows uint32")
 	}
@@ -425,6 +469,37 @@ func parseUint32Strict(data []byte) (uint32, error) {
 		result = (result << 8) | uint64(b)
 	}
 	return uint32(result), nil // #nosec G115 -- checked <= 4 non-zero bytes above
+}
+
+// parseNTStatusStrict parses a CredSSP errorCode (NTSTATUS / LONG) from DER.
+// Per [MS-CSSP] 2.2.1, servers may encode negative NTSTATUS values (high bit
+// set) either as canonical 1..4-byte signed DER INTEGERs or as canonical
+// 5-byte unsigned DER INTEGERs with a leading 0x00 byte.
+func parseNTStatusStrict(data []byte) (uint32, error) {
+	tag, value, step, err := parseTagExact(data)
+	if err != nil {
+		return 0, err
+	}
+	if step != len(data) || tag != 0x02 || len(value) == 0 || len(value) > 5 {
+		return 0, errors.New("DER: invalid INTEGER")
+	}
+	if err := validateCanonicalDERInteger(value); err != nil {
+		return 0, err
+	}
+	if len(value) <= 4 {
+		var signed int32
+		if value[0]&0x80 != 0 {
+			signed = -1
+		}
+		for _, b := range value {
+			signed = (signed << 8) | int32(b)
+		}
+		return uint32(signed), nil // #nosec G115 -- intentional NTSTATUS two's complement bit-cast
+	}
+	if value[0] != 0x00 || value[1]&0x80 == 0 {
+		return 0, errors.New("DER: INTEGER overflows NTSTATUS")
+	}
+	return uint32(value[1])<<24 | uint32(value[2])<<16 | uint32(value[3])<<8 | uint32(value[4]), nil
 }
 
 func parseOctetStringStrict(data []byte) ([]byte, error) {

@@ -123,35 +123,65 @@ func (set *CapabilitySet) Serialize() []byte {
 
 	switch set.CapabilitySetType {
 	case CapabilitySetTypeGeneral:
-		data = set.GeneralCapabilitySet.Serialize()
+		if set.GeneralCapabilitySet != nil {
+			data = set.GeneralCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeBitmap:
-		data = set.BitmapCapabilitySet.Serialize()
+		if set.BitmapCapabilitySet != nil {
+			data = set.BitmapCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeOrder:
-		data = set.OrderCapabilitySet.Serialize()
+		if set.OrderCapabilitySet != nil {
+			data = set.OrderCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeBitmapCache:
-		data = set.BitmapCacheCapabilitySetRev1.Serialize()
+		if set.BitmapCacheCapabilitySetRev1 != nil {
+			data = set.BitmapCacheCapabilitySetRev1.Serialize()
+		}
 	case CapabilitySetTypePointer:
-		data = set.PointerCapabilitySet.Serialize()
+		if set.PointerCapabilitySet != nil {
+			data = set.PointerCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeInput:
-		data = set.InputCapabilitySet.Serialize()
+		if set.InputCapabilitySet != nil {
+			data = set.InputCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeBrush:
-		data = set.BrushCapabilitySet.Serialize()
+		if set.BrushCapabilitySet != nil {
+			data = set.BrushCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeGlyphCache:
-		data = set.GlyphCacheCapabilitySet.Serialize()
+		if set.GlyphCacheCapabilitySet != nil {
+			data = set.GlyphCacheCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeOffscreenBitmapCache:
-		data = set.OffscreenBitmapCacheCapabilitySet.Serialize()
+		if set.OffscreenBitmapCacheCapabilitySet != nil {
+			data = set.OffscreenBitmapCacheCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeVirtualChannel:
-		data = set.VirtualChannelCapabilitySet.Serialize()
+		if set.VirtualChannelCapabilitySet != nil {
+			data = set.VirtualChannelCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeSound:
-		data = set.SoundCapabilitySet.Serialize()
+		if set.SoundCapabilitySet != nil {
+			data = set.SoundCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeMultifragmentUpdate:
-		data = set.MultifragmentUpdateCapabilitySet.Serialize()
+		if set.MultifragmentUpdateCapabilitySet != nil {
+			data = set.MultifragmentUpdateCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeLargePointer:
-		data = set.LargePointerCapabilitySet.Serialize()
+		if set.LargePointerCapabilitySet != nil {
+			data = set.LargePointerCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeBitmapCodecs:
-		data = set.BitmapCodecsCapabilitySet.Serialize()
+		if set.BitmapCodecsCapabilitySet != nil {
+			data = set.BitmapCodecsCapabilitySet.Serialize()
+		}
 	case CapabilitySetTypeSurfaceCommands:
-		data = set.SurfaceCommandsCapabilitySet.Serialize()
+		if set.SurfaceCommandsCapabilitySet != nil {
+			data = set.SurfaceCommandsCapabilitySet.Serialize()
+		}
 	}
 
 	buf := new(bytes.Buffer)
@@ -244,9 +274,13 @@ func (pdu *ServerDemandActive) Deserialize(wire io.Reader) error {
 		return err
 	}
 
+	if pdu.LengthCombinedCapabilities < 4 {
+		return fmt.Errorf("invalid lengthCombinedCapabilities %d", pdu.LengthCombinedCapabilities)
+	}
+
 	pdu.SourceDescriptor = make([]byte, pdu.LengthSourceDescriptor)
 
-	_, err = wire.Read(pdu.SourceDescriptor)
+	_, err = io.ReadFull(wire, pdu.SourceDescriptor)
 	if err != nil {
 		return err
 	}
@@ -261,12 +295,25 @@ func (pdu *ServerDemandActive) Deserialize(wire io.Reader) error {
 		return err
 	}
 
+	maxCaps := int(pdu.LengthCombinedCapabilities-4) / 4
+	if int(pdu.NumberCapabilities) > maxCaps {
+		return fmt.Errorf("numberCapabilities %d exceeds lengthCombinedCapabilities %d",
+			pdu.NumberCapabilities, pdu.LengthCombinedCapabilities)
+	}
+
+	capPayloadLen := int(pdu.LengthCombinedCapabilities - 4)
+	capBuf := make([]byte, capPayloadLen)
+	if _, err = io.ReadFull(wire, capBuf); err != nil {
+		return err
+	}
+	capReader := bytes.NewReader(capBuf)
+
 	pdu.CapabilitySets = make([]CapabilitySet, 0, pdu.NumberCapabilities)
 
 	for i := uint16(0); i < pdu.NumberCapabilities; i++ {
 		var capabilitySet CapabilitySet
 
-		if err = capabilitySet.Deserialize(wire); err != nil {
+		if err = capabilitySet.Deserialize(capReader); err != nil {
 			return err
 		}
 

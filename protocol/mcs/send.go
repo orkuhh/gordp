@@ -27,6 +27,9 @@ func encodeSendDataHeader(dst []byte, userID, channelID uint16, payloadLen int) 
 }
 
 func (d *ClientSendDataRequest) Serialize() []byte {
+	if d.Initiator < 1001 {
+		return nil
+	}
 	hdrLen := 6
 	if len(d.Data) > 0x7f {
 		hdrLen = 7
@@ -73,6 +76,9 @@ type fixedHeaderSender interface {
 }
 
 func (p *Protocol) Send(userID, channelID uint16, pduData []byte) error {
+	if userID < 1001 {
+		return fmt.Errorf("client MCS send data request: invalid user ID %d", userID)
+	}
 	if len(pduData) > 0x3fff {
 		return fmt.Errorf("client MCS send data request: payload too large (%d bytes)", len(pduData))
 	}
@@ -108,6 +114,12 @@ func (p *Protocol) Send(userID, channelID uint16, pduData []byte) error {
 // prefix bytes such as a DRDYNVC header + payload) in a single zero-allocation
 // TPKT/X.224/MCS write.
 func (p *Protocol) SendSVCChunk(userID, channelID uint16, totalLen, flags uint32, prefix [10]byte, prefixLen int, payload []byte) error {
+	if userID < 1001 {
+		return fmt.Errorf("client MCS send data request: invalid user ID %d", userID)
+	}
+	if prefixLen < 0 || prefixLen > len(prefix) {
+		return fmt.Errorf("client MCS send data request: invalid prefix length %d", prefixLen)
+	}
 	pduLen := 8 + prefixLen + len(payload)
 	if pduLen > 0x3fff {
 		return fmt.Errorf("client MCS send data request: payload too large (%d bytes)", pduLen)

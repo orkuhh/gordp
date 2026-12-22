@@ -39,9 +39,12 @@ const (
 )
 
 const (
-	syncMagic   uint32 = 0xCACCACCA
-	syncVersion uint16 = 0x0100
-	tileSize           = rfx.TileSize
+	syncMagic        uint32 = 0xCACCACCA
+	syncVersion      uint16 = 0x0100
+	tileSize                = rfx.TileSize
+	maxSurfaceSide          = 0xFFFF
+	maxSurfacePixels uint64 = 1 << 28 // consistent with codec.planarMaxPixelCount
+	maxSurfaceTiles  uint64 = 1 << 18 // guards gridW*gridH including FreeRDP's +1 edge pad
 )
 
 // Which blocks a message has had so far (FreeRDP's WBT_STATE_FLAG).
@@ -141,15 +144,26 @@ func NewDecoder() *Decoder {
 // there is accepted and draws nothing).
 func (d *Decoder) CreateSurface(id uint16, width, height int) {
 	width, height = max(width, 0), max(height, 0)
+	if width > maxSurfaceSide || height > maxSurfaceSide || uint64(width)*uint64(height) > maxSurfacePixels {
+		delete(d.surfaces, id)
+		return
+	}
+	gridW := (width + tileSize - width%tileSize) / tileSize
+	gridH := (height + tileSize - height%tileSize) / tileSize
+	n64 := uint64(gridW) * uint64(gridH)
+	if n64 > maxSurfaceTiles {
+		delete(d.surfaces, id)
+		return
+	}
+	n := int(n64)
 	s := &surface{
 		width:  width,
 		height: height,
-		gridW:  (width + tileSize - width%tileSize) / tileSize,
-		gridH:  (height + tileSize - height%tileSize) / tileSize,
+		gridW:  gridW,
+		gridH:  gridH,
+		tiles:  make([]*tile, n),
+		mark:   make([]int32, n),
 	}
-	n := s.gridW * s.gridH
-	s.tiles = make([]*tile, n)
-	s.mark = make([]int32, n)
 	d.surfaces[id] = s
 }
 
@@ -182,7 +196,7 @@ func (d *Decoder) Decode(id uint16, data []byte, dst []byte, dstStride int, upda
 		return fmt.Errorf("%w %d", ErrNoSurface, id)
 	}
 	if s.width > 0 && s.height > 0 {
-		if dstStride < s.width*4 || len(dst) < (s.height-1)*dstStride+s.width*4 {
+		if dstStride < s.width*4 || uint64(len(dst)) < uint64(s.height-1)*uint64(dstStride)+uint64(s.width)*4 {
 			return fmt.Errorf("%w: %d bytes, stride %d, for %d×%d", ErrDestination, len(dst), dstStride, s.width, s.height)
 		}
 	}

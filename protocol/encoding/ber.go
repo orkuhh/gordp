@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 )
 
 // BER reading functions
@@ -22,7 +23,7 @@ func BerReadApplicationTag(r io.Reader) (uint8, error) {
 	}
 
 	if identifier != (ClassApplication|PCConstruct)|TagMask {
-		return 0, errors.New("ReadApplicationTag invalid data")
+		return 0, errors.New("encoding: invalid application tag")
 	}
 
 	err = binary.Read(r, binary.BigEndian, &tag)
@@ -61,7 +62,7 @@ func BerReadLength(r io.Reader) (uint16, error) {
 				return 0, err
 			}
 		default:
-			return 0, errors.New("BER length may be 1 or 2")
+			return 0, errors.New("encoding: ber length must be 1 or 2 bytes")
 		}
 	} else {
 		ret = uint16(size)
@@ -95,7 +96,7 @@ func BerReadEnumerated(r io.Reader) (uint8, error) {
 	}
 
 	if !universalTag {
-		return 0, errors.New("invalid ber tag")
+		return 0, errors.New("encoding: invalid ber tag")
 	}
 
 	length, err := BerReadLength(r)
@@ -104,12 +105,14 @@ func BerReadEnumerated(r io.Reader) (uint8, error) {
 	}
 
 	if length != 1 {
-		return 0, fmt.Errorf("enumerate size is wrong, get %v, expect 1", length)
+		return 0, fmt.Errorf("encoding: unexpected enumerated length %d, want 1", length)
 	}
 
 	var enumerated uint8
-
-	return enumerated, binary.Read(r, binary.BigEndian, &enumerated)
+	if err = binary.Read(r, binary.BigEndian, &enumerated); err != nil {
+		return 0, err
+	}
+	return enumerated, nil
 }
 
 func BerReadInteger(r io.Reader) (int, error) {
@@ -119,7 +122,7 @@ func BerReadInteger(r io.Reader) (int, error) {
 	}
 
 	if !universalTag {
-		return 0, errors.New("bad integer tag")
+		return 0, errors.New("encoding: bad integer tag")
 	}
 
 	size, err := BerReadLength(r)
@@ -127,39 +130,50 @@ func BerReadInteger(r io.Reader) (int, error) {
 		return 0, err
 	}
 
-	switch size {
-	case 1:
-		var num uint8
-
-		return int(num), binary.Read(r, binary.BigEndian, &num)
-	case 2:
-		var num uint16
-
-		return int(num), binary.Read(r, binary.BigEndian, &num)
-	case 3:
-		var (
-			int1 uint8
-			int2 uint16
-		)
-
-		err = binary.Read(r, binary.BigEndian, &int1)
-		if err != nil {
-			return 0, err
-		}
-
-		err = binary.Read(r, binary.BigEndian, &int2)
-		if err != nil {
-			return 0, err
-		}
-
-		return int(int1)<<0x10 + int(int2), nil
-	case 4:
-		var num uint32
-
-		return int(num), binary.Read(r, binary.BigEndian, &num)
-	default:
-		return 0, errors.New("wrong size")
+	if size == 0 || int(size) > strconv.IntSize/8 {
+		return 0, errors.New("encoding: wrong integer size")
 	}
+
+	var buf [8]byte
+	if _, err = io.ReadFull(r, buf[:size]); err != nil {
+		return 0, err
+	}
+
+	var v int64
+	if buf[0]&0x80 != 0 {
+		v = -1
+	}
+	for i := uint16(0); i < size; i++ {
+		v = (v << 8) | int64(buf[i])
+	}
+	return int(v), nil
+}
+
+// BerReadInteger16 reads a 16-bit integer in BER format.
+func BerReadInteger16(r io.Reader) (uint16, error) {
+	universalTag, err := BerReadUniversalTag(TagInteger, false, r)
+	if err != nil {
+		return 0, err
+	}
+
+	if !universalTag {
+		return 0, errors.New("encoding: bad integer tag")
+	}
+
+	size, err := BerReadLength(r)
+	if err != nil {
+		return 0, err
+	}
+
+	if size != 2 {
+		return 0, errors.New("encoding: expected 2-byte integer")
+	}
+
+	var num uint16
+	if err = binary.Read(r, binary.BigEndian, &num); err != nil {
+		return 0, err
+	}
+	return num, nil
 }
 
 // BER writing functions - writes to bytes.Buffer which doesn't fail
@@ -178,16 +192,27 @@ func BerWriteBoolean(b bool, w io.Writer) {
 
 func BerWriteInteger(n int, w io.Writer) {
 	_, _ = w.Write([]byte{0x02}) // tag integer
-	if n <= 0xff {
-		BerWriteLength(1, w)
-		_, _ = w.Write([]byte{uint8(n)}) // #nosec G115
-	} else if n <= 0xffff {
-		BerWriteLength(2, w)
-		_ = binary.Write(w, binary.BigEndian, uint16(n)) // #nosec G115
-	} else {
-		BerWriteLength(4, w)
-		_ = binary.Write(w, binary.BigEndian, uint32(n)) // #nosec G115
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(int64(n)))
+	start := 0
+	for start < len(buf)-1 {
+		if (buf[start] == 0x00 && buf[start+1]&0x80 == 0) ||
+			(buf[start] == 0xFF && buf[start+1]&0x80 != 0) {
+			start++
+			continue
+		}
+		break
 	}
+	encoded := buf[start:]
+	BerWriteLength(len(encoded), w)
+	_, _ = w.Write(encoded)
+}
+
+// BerWriteInteger16 writes a 16-bit integer in BER format.
+func BerWriteInteger16(n uint16, w io.Writer) {
+	_, _ = w.Write([]byte{0x02}) // tag integer
+	BerWriteLength(2, w)
+	_ = binary.Write(w, binary.BigEndian, n)
 }
 
 func BerWriteOctetString(str []byte, w io.Writer) {

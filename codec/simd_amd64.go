@@ -6,6 +6,10 @@ import "golang.org/x/sys/cpu"
 
 var useAVX2 = cpu.X86.HasAVX2
 
+// All assembly entry points treat non-positive counts as no-ops (or return 0/error
+// for planarDecodeDeltaRowsAVX2). Callers must supply non-overlapping, suitably
+// sized buffers for the requested element count.
+
 //go:noescape
 func yCoCg420RowOpaqueAVX2(yRow, coRow, cgRow, out *byte, n16 int, shift8 uint64, swapRB int)
 
@@ -21,6 +25,8 @@ func planarRGBRowOpaqueAVX2(rRow, gRow, bRow, out *byte, n16 int)
 //go:noescape
 func bgra32ToRGBAAVX2(src, dst *byte, n8 int)
 
+// Caller guarantees at least 16 readable bytes at src for the final 4-pixel group.
+//
 //go:noescape
 func bgr24ToRGBAAVX2(src, dst *byte, n4 int)
 

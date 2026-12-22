@@ -5,8 +5,10 @@ package rdpedisp
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // Dynamic channel name for display control
@@ -58,18 +60,22 @@ func (c *CapsPDU) Deserialize(r io.Reader) error {
 	if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
 		return fmt.Errorf("caps length: %w", err)
 	}
+	if length < 20 {
+		return fmt.Errorf("caps length too short: %d", length)
+	}
 
 	if err := binary.Read(r, binary.LittleEndian, &c.MaxNumMonitors); err != nil {
 		return fmt.Errorf("caps max monitors: %w", err)
 	}
 	if err := binary.Read(r, binary.LittleEndian, &c.MaxMonitorAreaFactorA); err != nil {
-		return fmt.Errorf("caps max area: %w", err)
+		return fmt.Errorf("caps max monitor area factor A: %w", err)
 	}
 	if err := binary.Read(r, binary.LittleEndian, &c.MaxMonitorAreaFactorB); err != nil {
-		return fmt.Errorf("caps max area: %w", err)
+		return fmt.Errorf("caps max monitor area factor B: %w", err)
 	}
-	area := uint64(c.MaxNumMonitors) * uint64(c.MaxMonitorAreaFactorA) * uint64(c.MaxMonitorAreaFactorB)
-	c.MaxMonitorAreaSize = uint32(min(area, 0xffffffff)) // #nosec G115
+	ab := min(uint64(c.MaxMonitorAreaFactorA)*uint64(c.MaxMonitorAreaFactorB), math.MaxUint32)
+	area := min(uint64(c.MaxNumMonitors)*ab, math.MaxUint32)
+	c.MaxMonitorAreaSize = uint32(area) // #nosec G115
 
 	return nil
 }
@@ -171,10 +177,10 @@ func NewSingleMonitorLayout(width, height uint32) *MonitorLayoutPDU {
 	}
 }
 
-// ParsePDU determines the PDU type from the first 4 bytes
+// ParsePDUType determines the PDU type from the first 4 bytes
 func ParsePDUType(data []byte) (uint32, error) {
 	if len(data) < 4 {
-		return 0, fmt.Errorf("data too short for PDU type")
+		return 0, errors.New("data too short for PDU type")
 	}
 	return binary.LittleEndian.Uint32(data[:4]), nil
 }

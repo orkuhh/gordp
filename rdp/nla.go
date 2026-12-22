@@ -3,6 +3,7 @@ package rdp
 import (
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,7 +32,7 @@ func readNLAMessage(r io.Reader, maxSize int) ([]byte, error) {
 	if head[1]&0x80 != 0 {
 		n := int(head[1] & 0x7F)
 		if n == 0 || n > 3 {
-			return nil, fmt.Errorf("NLA: bad TSRequest length")
+			return nil, errors.New("NLA: bad TSRequest length")
 		}
 		lenBytes = make([]byte, n)
 		if _, err := io.ReadFull(r, lenBytes); err != nil {
@@ -62,6 +63,13 @@ func (c *Client) StartNLA() error {
 		return fmt.Errorf("NLA TLS setup failed: %w", err)
 	}
 
+	conn, closed := c.currentConn()
+	if closed || conn == nil {
+		return net.ErrClosed
+	}
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+
 	// Parse domain from username if present (DOMAIN\user or user@domain)
 	domain, user := c.parseDomainUser()
 	logging.Debug("NLA: Authenticating user")
@@ -79,13 +87,13 @@ func (c *Client) StartNLA() error {
 	negoMsg := ntlmCtx.GetNegotiateMessage()
 	tsReq := auth.EncodeTSRequestWithNonce([][]byte{negoMsg}, nil, nil, clientNonce)
 
-	if _, err := c.conn.Write(tsReq); err != nil {
+	if _, err := conn.Write(tsReq); err != nil {
 		return fmt.Errorf("NLA: failed to send negotiate message: %w", err)
 	}
 	logging.Debug("NLA: Sent negotiate message (%d bytes)", len(tsReq))
 
 	// Step 2: Receive server challenge (with size limit)
-	resp, err := readNLAMessage(c.conn, maxNLAMessageSize)
+	resp, err := readNLAMessage(conn, maxNLAMessageSize)
 	if err != nil {
 		return fmt.Errorf("NLA: failed to read challenge: %w", err)
 	}
@@ -96,23 +104,27 @@ func (c *Client) StartNLA() error {
 		return fmt.Errorf("NLA: failed to decode challenge: %w", err)
 	}
 	logging.Debug("NLA: Server version=%d, errorCode=%d", tsResp.Version, tsResp.ErrorCode)
+	if tsResp.ErrorCode != 0 {
+		return nlaError(tsResp.ErrorCode)
+	}
+	if tsResp.Version == 0 {
+		return errors.New("NLA: server returned invalid CredSSP version 0")
+	}
 	negotiatedVersion := tsResp.Version
-	if negotiatedVersion == 0 {
-		negotiatedVersion = 6
-	} else if negotiatedVersion < 2 {
+	if negotiatedVersion < 2 {
 		return fmt.Errorf("NLA: unsupported CredSSP version %d", negotiatedVersion)
 	}
 	bindingNonce := auth.CredSSPBindingNonce(tsResp, clientNonce)
 	logging.Debug("NLA: Using CredSSP binding nonce len=%d (serverNonce=%t)", len(bindingNonce), len(tsResp.ServerNonce) > 0)
 
 	if len(tsResp.NegoTokens) == 0 {
-		return fmt.Errorf("NLA: no challenge token received from server")
+		return errors.New("NLA: no challenge token received from server")
 	}
 
 	// Step 3: Process challenge and get authenticate message
 	authMsg, ntlmSec := ntlmCtx.GetAuthenticateMessage(tsResp.NegoTokens[0].Data)
 	if authMsg == nil || ntlmSec == nil {
-		return fmt.Errorf("NLA: failed to generate authenticate message")
+		return errors.New("NLA: failed to generate authenticate message")
 	}
 
 	// Get the server's public key from the TLS connection
@@ -122,8 +134,7 @@ func (c *Client) StartNLA() error {
 	}
 	logging.Debug("NLA: Got TLS SubjectPublicKey (%d bytes)", len(pubKey))
 
-	// For version 5+, compute hash-based pubKeyAuth using negotiatedVersion
-	// (so a Challenge version == 0 promoted to 6 still uses hash binding).
+	// For version 5+, compute hash-based pubKeyAuth using negotiatedVersion.
 	var pubKeyData []byte
 	if negotiatedVersion >= 5 {
 		pubKeyData = auth.ComputeClientPubKeyAuth(negotiatedVersion, pubKey, bindingNonce)
@@ -143,13 +154,13 @@ func (c *Client) StartNLA() error {
 		authClientNonce = clientNonce
 	}
 	tsReq = auth.EncodeTSRequestWithVersion(negotiatedVersion, [][]byte{authMsg}, nil, encryptedPubKey, authClientNonce)
-	if _, err := c.conn.Write(tsReq); err != nil {
+	if _, err := conn.Write(tsReq); err != nil {
 		return fmt.Errorf("NLA: failed to send authenticate message: %w", err)
 	}
 	logging.Debug("NLA: Sent authenticate message (%d bytes)", len(tsReq))
 
 	// Step 4: Receive public key verification from server (with size limit)
-	resp, err = readNLAMessage(c.conn, maxNLAMessageSize)
+	resp, err = readNLAMessage(conn, maxNLAMessageSize)
 	if err != nil {
 		return fmt.Errorf("NLA: failed to read public key response: %w", err)
 	}
@@ -170,15 +181,15 @@ func (c *Client) StartNLA() error {
 	// one sits between, before the credentials go to it: a server that
 	// does not is refused, whatever it sent.
 	if len(tsResp.PubKeyAuth) == 0 {
-		return fmt.Errorf("NLA: the server did not prove its identity (no pubKeyAuth)")
+		return errors.New("NLA: the server did not prove its identity (no pubKeyAuth)")
 	}
 	decryptedPubKeyAuth := ntlmSec.GssDecrypt(tsResp.PubKeyAuth)
 	if decryptedPubKeyAuth == nil {
-		return fmt.Errorf("NLA: failed to decrypt server pubKeyAuth")
+		return errors.New("NLA: failed to decrypt server pubKeyAuth")
 	}
 	// Verify using the negotiated CredSSP version (so Step 4 cannot downgrade v5+ hash binding).
 	if !auth.VerifyServerPubKeyAuth(negotiatedVersion, decryptedPubKeyAuth, pubKey, bindingNonce) {
-		return fmt.Errorf("NLA: server pubKeyAuth verification failed")
+		return errors.New("NLA: server pubKeyAuth verification failed")
 	}
 	logging.Debug("NLA: Server pubKeyAuth verified successfully")
 
@@ -190,7 +201,7 @@ func (c *Client) StartNLA() error {
 	logging.Debug("NLA: Sending encrypted credentials")
 
 	tsReq = auth.EncodeTSRequestWithVersion(negotiatedVersion, nil, encryptedCreds, nil, nil)
-	if _, err := c.conn.Write(tsReq); err != nil {
+	if _, err := conn.Write(tsReq); err != nil {
 		return fmt.Errorf("NLA: failed to send credentials: %w", err)
 	}
 	// A server accepting the credentials says nothing, and waits for the
@@ -234,7 +245,7 @@ func readTSRequestError(r io.Reader) error {
 	}
 	ts, err := auth.DecodeTSRequest(msg)
 	if err != nil || ts.ErrorCode == 0 {
-		return fmt.Errorf("NLA: the server refused the credentials")
+		return errors.New("NLA: the server refused the credentials")
 	}
 	return nlaError(ts.ErrorCode)
 }
@@ -242,11 +253,6 @@ func readTSRequestError(r io.Reader) error {
 // startTLSForNLA establishes TLS connection for NLA
 func (c *Client) startTLSForNLA() error {
 	insecureSkipVerify := c.skipTLSValidation
-	serverName := c.tlsServerName
-
-	if serverName == "" {
-		serverName = c.getServerName()
-	}
 
 	customVerify := c.opts.verifyCert != nil
 	if customVerify {
@@ -257,10 +263,7 @@ func (c *Client) startTLSForNLA() error {
 	// rejects TLS 1.3 with "remote error: tls: internal error" on the first TSRequest.
 	minVersion := uint16(tls.VersionTLS12)
 
-	c.connMu.RLock()
-	rawConn := c.conn
-	closed := c.closed
-	c.connMu.RUnlock()
+	rawConn, closed := c.currentConn()
 	if closed || rawConn == nil {
 		return net.ErrClosed
 	}
@@ -269,20 +272,7 @@ func (c *Client) startTLSForNLA() error {
 		InsecureSkipVerify: insecureSkipVerify, // #nosec G402 -- RDP servers commonly use self-signed certificates
 		MinVersion:         minVersion,
 		MaxVersion:         tls.VersionTLS12,
-		ServerName:         serverName,
-	}
-
-	if tlsConfig.ServerName == "" {
-		if remote := rawConn.RemoteAddr(); remote != nil {
-			remoteAddr := remote.String()
-			host, _, err := net.SplitHostPort(remoteAddr)
-			if err == nil && host != "" {
-				tlsConfig.ServerName = host
-			}
-		}
-		if tlsConfig.ServerName == "" {
-			tlsConfig.ServerName = "rdp-server"
-		}
+		ServerName:         c.resolveTLSServerName(rawConn, insecureSkipVerify || customVerify),
 	}
 
 	if customVerify {
@@ -293,17 +283,14 @@ func (c *Client) startTLSForNLA() error {
 	tlsConn := tls.Client(wrapReadBuffer(rawConn), tlsConfig)
 
 	_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
-	defer rawConn.SetDeadline(time.Time{})
+	defer func() { _ = rawConn.SetDeadline(time.Time{}) }()
 
 	if err := tlsConn.Handshake(); err != nil {
-		_ = rawConn.SetDeadline(time.Time{})
-		if strings.Contains(err.Error(), "certificate") || strings.Contains(err.Error(), "x509") {
+		if isTLSCertError(err) {
 			return fmt.Errorf("TLS certificate verification failed: %w", err)
 		}
 		return fmt.Errorf("TLS handshake failed: %w", err)
 	}
-
-	_ = rawConn.SetDeadline(time.Time{})
 
 	c.connMu.Lock()
 	if c.closed {
@@ -323,14 +310,18 @@ func (c *Client) startTLSForNLA() error {
 // SubjectPublicKeyInfo = SEQUENCE { algorithm, subjectPublicKey }
 // We need just the subjectPublicKey BIT STRING content
 func (c *Client) getTLSPublicKey() ([]byte, error) {
-	tlsConn, ok := c.conn.(*tls.Conn)
+	conn, closed := c.currentConn()
+	if closed || conn == nil {
+		return nil, net.ErrClosed
+	}
+	tlsConn, ok := conn.(*tls.Conn)
 	if !ok {
-		return nil, fmt.Errorf("connection is not TLS")
+		return nil, errors.New("connection is not TLS")
 	}
 
 	state := tlsConn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
-		return nil, fmt.Errorf("no peer certificates")
+		return nil, errors.New("no peer certificates")
 	}
 
 	cert := state.PeerCertificates[0]
@@ -343,58 +334,58 @@ func (c *Client) getTLSPublicKey() ([]byte, error) {
 	// We need the raw bytes of the BIT STRING (including its unused bits prefix)
 	spki := cert.RawSubjectPublicKeyInfo
 	if len(spki) < 4 {
-		return nil, fmt.Errorf("SubjectPublicKeyInfo too short")
+		return nil, errors.New("SubjectPublicKeyInfo too short")
 	}
 
 	// Parse outer SEQUENCE
 	if spki[0] != 0x30 {
-		return nil, fmt.Errorf("expected SEQUENCE tag for SubjectPublicKeyInfo")
+		return nil, errors.New("expected SEQUENCE tag for SubjectPublicKeyInfo")
 	}
 
 	// Parse length
 	offset := 1
 	seqLen, lenBytes, ok := parseASN1Length(spki[offset:])
 	if !ok {
-		return nil, fmt.Errorf("invalid SubjectPublicKeyInfo length")
+		return nil, errors.New("invalid SubjectPublicKeyInfo length")
 	}
 	offset += lenBytes
 	if seqLen == 0 || offset+seqLen > len(spki) {
-		return nil, fmt.Errorf("invalid SubjectPublicKeyInfo length")
+		return nil, errors.New("invalid SubjectPublicKeyInfo length")
 	}
 
 	// Skip AlgorithmIdentifier SEQUENCE
 	if offset >= len(spki) || spki[offset] != 0x30 {
-		return nil, fmt.Errorf("expected SEQUENCE tag for AlgorithmIdentifier")
+		return nil, errors.New("expected SEQUENCE tag for AlgorithmIdentifier")
 	}
 	if offset+1 >= len(spki) {
-		return nil, fmt.Errorf("AlgorithmIdentifier truncated")
+		return nil, errors.New("AlgorithmIdentifier truncated")
 	}
 	algIdLen, algIdLenBytes, ok := parseASN1Length(spki[offset+1:])
 	if !ok || offset+1+algIdLenBytes+algIdLen > len(spki) {
-		return nil, fmt.Errorf("invalid AlgorithmIdentifier length")
+		return nil, errors.New("invalid AlgorithmIdentifier length")
 	}
 	offset += 1 + algIdLenBytes + algIdLen
 
 	// Now at SubjectPublicKey BIT STRING
 	if offset >= len(spki) || spki[offset] != 0x03 {
-		return nil, fmt.Errorf("expected BIT STRING tag for SubjectPublicKey")
+		return nil, errors.New("expected BIT STRING tag for SubjectPublicKey")
 	}
 	offset++ // skip tag
 
 	bitStrLen, bitStrLenBytes, ok := parseASN1Length(spki[offset:])
 	if !ok {
-		return nil, fmt.Errorf("invalid SubjectPublicKey BIT STRING length")
+		return nil, errors.New("invalid SubjectPublicKey BIT STRING length")
 	}
 	offset += bitStrLenBytes
 
 	if offset+bitStrLen > len(spki) {
-		return nil, fmt.Errorf("SubjectPublicKey extends past end of SubjectPublicKeyInfo")
+		return nil, errors.New("SubjectPublicKey extends past end of SubjectPublicKeyInfo")
 	}
 
 	// Skip the "unused bits" byte (first byte of BIT STRING content)
 	// FreeRDP's i2d_PublicKey returns just the raw key structure without this byte
 	if bitStrLen < 2 || spki[offset] != 0 {
-		return nil, fmt.Errorf("SubjectPublicKey BIT STRING invalid or too short")
+		return nil, errors.New("SubjectPublicKey BIT STRING invalid or too short")
 	}
 	offset++ // skip unused bits byte
 	bitStrLen--

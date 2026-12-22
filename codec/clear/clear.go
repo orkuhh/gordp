@@ -90,6 +90,7 @@ func (v *vBar) setCount(n int) {
 // The zero value is not ready for use; call NewDecoder.
 type Decoder struct {
 	seqNumber   uint32
+	seqInit     bool
 	glyphs      []glyphEntry
 	vBars       []vBar // lazily allocated on first bands() call
 	vBarCursor  int
@@ -228,8 +229,9 @@ func (d *Decoder) Decode(src []byte, width, height int, dst []byte, dstStride in
 	}
 	glyphFlags := r.u8()
 	seq := uint32(r.u8())
-	if d.seqNumber == 0 && seq != 0 {
+	if !d.seqInit {
 		d.seqNumber = seq
+		d.seqInit = true
 	}
 	if seq != d.seqNumber {
 		return fmt.Errorf("clear: sequence number %d, expected %d", seq, d.seqNumber)
@@ -346,21 +348,21 @@ func (d *Decoder) residual(r *reader, byteCount uint32, out *surface) error {
 	if !r.has(uint64(byteCount)) {
 		return errTruncated
 	}
+	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
+	r.p += int(byteCount)
 	pixelCount := uint64(out.w) * uint64(out.h)
 	pix, stride, w := out.pix, out.stride, out.w
 	x, rowOff := 0, 0
 	var pixelIndex uint64
-	for suboffset := uint64(0); suboffset < uint64(byteCount); {
-		if !r.has(4) {
+	for sub.remaining() > 0 {
+		if !sub.has(4) {
 			return errTruncated
 		}
-		b, g, rr := r.u8(), r.u8(), r.u8()
-		start := r.p
-		run, err := r.runLength(uint32(r.u8()))
+		b, g, rr := sub.u8(), sub.u8(), sub.u8()
+		run, err := sub.runLength(uint32(sub.u8()))
 		if err != nil {
 			return err
 		}
-		suboffset += 1 + uint64(r.p-start) + 2
 		if pixelIndex >= pixelCount || uint64(run) > pixelCount-pixelIndex {
 			return fmt.Errorf("clear: residual run of %d at pixel %d exceeds %d", run, pixelIndex, pixelCount)
 		}
@@ -418,20 +420,21 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 	if !r.has(uint64(byteCount)) {
 		return errTruncated
 	}
+	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
+	r.p += int(byteCount)
 	d.ensureVBars()
 	vBars := d.vBars
 	shortVBars := d.shortVBars
 	pix, stride := out.pix, out.stride
 
-	for suboffset := uint64(0); suboffset < uint64(byteCount); {
-		if !r.has(11) {
+	for sub.remaining() > 0 {
+		if !sub.has(11) {
 			return errTruncated
 		}
-		xStart, xEnd := int(r.u16()), int(r.u16())
-		yStart, yEnd := int(r.u16()), int(r.u16())
-		bb, bg, br := r.u8(), r.u8(), r.u8()
+		xStart, xEnd := int(sub.u16()), int(sub.u16())
+		yStart, yEnd := int(sub.u16()), int(sub.u16())
+		bb, bg, br := sub.u8(), sub.u8(), sub.u8()
 		bgPx := uint32(br) | uint32(bg)<<8 | uint32(bb)<<16 | 0xFF000000
-		suboffset += 11
 		if xEnd < xStart {
 			return fmt.Errorf("clear: band xEnd %d < xStart %d", xEnd, xStart)
 		}
@@ -447,14 +450,13 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 		batchX := xStart
 
 		for i := range vBarCount {
-			if !r.has(2) {
+			if !sub.has(2) {
 				if nb > 0 {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 				}
 				return errTruncated
 			}
-			header := r.u16()
-			suboffset += 2
+			header := sub.u16()
 			if vBarHeight > maxVBarHeight {
 				if nb > 0 {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
@@ -468,14 +470,13 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 			switch {
 			case header&0xC000 == 0x4000: // SHORT_VBAR_CACHE_HIT
 				short = &shortVBars[header&0x3FFF]
-				if !r.has(1) {
+				if !sub.has(1) {
 					if nb > 0 {
 						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					}
 					return errTruncated
 				}
-				yOn = int(r.u8())
-				suboffset++
+				yOn = int(sub.u8())
 				shortCount = int(short.count)
 				update = true
 			case header&0xC000 == 0x0000: // SHORT_VBAR_CACHE_MISS
@@ -494,7 +495,7 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					}
 					return fmt.Errorf("clear: short V-bar of %d pixels > %d", shortCount, maxVBarHeight)
 				}
-				if !r.has(uint64(shortCount) * 3) {
+				if !sub.has(uint64(shortCount) * 3) {
 					if nb > 0 {
 						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					}
@@ -502,13 +503,12 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 				}
 				short = &shortVBars[d.shortCursor]
 				short.setCount(shortCount)
-				src := r.b[r.p : r.p+shortCount*3 : r.p+shortCount*3]
+				src := sub.b[sub.p : sub.p+shortCount*3 : sub.p+shortCount*3]
 				for y := range shortCount {
 					o := y * 3
 					short.rgba[y] = uint32(src[o+2]) | uint32(src[o+1])<<8 | uint32(src[o])<<16 | 0xFF000000
 				}
-				r.p += shortCount * 3
-				suboffset += uint64(shortCount) * 3
+				sub.p += shortCount * 3
 				d.shortCursor = (d.shortCursor + 1) % shortVBarSize
 				update = true
 			case header&0x8000 == 0x8000: // VBAR_CACHE_HIT
@@ -599,53 +599,68 @@ func (d *Decoder) subcodecs(r *reader, byteCount uint32, out *surface) error {
 	if !r.has(uint64(byteCount)) {
 		return errTruncated
 	}
-	for suboffset := uint64(0); suboffset < uint64(byteCount); {
-		if !r.has(subcodecHeaderLen) {
+	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
+	r.p += int(byteCount)
+	for sub.remaining() > 0 {
+		if !sub.has(subcodecHeaderLen) {
 			return errTruncated
 		}
-		xStart, yStart := int(r.u16()), int(r.u16())
-		w, h := int(r.u16()), int(r.u16())
-		dataLen := r.u32()
-		id := r.u8()
-		suboffset += subcodecHeaderLen
-		if !r.has(uint64(dataLen)) {
+		xStart, yStart := int(sub.u16()), int(sub.u16())
+		w, h := int(sub.u16()), int(sub.u16())
+		dataLen := sub.u32()
+		id := sub.u8()
+		if !sub.has(uint64(dataLen)) {
 			return errTruncated
 		}
-		if xStart+w > out.w || yStart+h > out.h {
+		if xStart > out.w || yStart > out.h || xStart+w > out.w || yStart+h > out.h {
 			return fmt.Errorf("clear: subcodec rectangle %d,%d %dx%d outside %dx%d", xStart, yStart, w, h, out.w, out.h)
 		}
+		if w == 0 || h == 0 {
+			switch id {
+			case subcodecUncompressed:
+				if dataLen != 0 {
+					return fmt.Errorf("clear: uncompressed subcodec has %d bytes for %dx%d", dataLen, w, h)
+				}
+			case subcodecNSCodec, subcodecRLEX:
+			default:
+				return fmt.Errorf("clear: unknown subcodec id %d", id)
+			}
+			sub.p += int(dataLen)
+			continue
+		}
 
+		dstOff := yStart*out.stride + xStart*4
+		if dstOff < 0 || dstOff > len(out.pix) {
+			return fmt.Errorf("clear: subcodec destination offset %d outside %d", dstOff, len(out.pix))
+		}
 		switch id {
 		case subcodecUncompressed:
 			if uint64(dataLen) != uint64(w)*uint64(h)*3 {
 				return fmt.Errorf("clear: uncompressed subcodec has %d bytes for %dx%d", dataLen, w, h)
 			}
-			data := r.b[r.p : r.p+int(dataLen)]
+			data := sub.b[sub.p : sub.p+int(dataLen)]
 			srcStride := w * 3
 			dstRowBytes := w * 4
-			dstOff := yStart*out.stride + xStart*4
 			for y := range h {
 				codec.BGR24ToRGBA(data[y*srcStride:(y+1)*srcStride], out.pix[dstOff:dstOff+dstRowBytes])
 				dstOff += out.stride
 			}
-			r.p += int(dataLen)
+			sub.p += int(dataLen)
 		case subcodecNSCodec:
 			// Decode NSCodec directly into the destination surface rectangle (zero intermediate alloc/copy).
-			dstOff := yStart*out.stride + xStart*4
-			if err := codec.DecodeNSCodecInto(out.pix[dstOff:], out.stride, r.b[r.p:r.p+int(dataLen)], w, h, false); err != nil {
-				return errors.New("clear: bad NSCodec subcodec data")
+			if err := codec.DecodeNSCodecInto(out.pix[dstOff:], out.stride, sub.b[sub.p:sub.p+int(dataLen)], w, h, false); err != nil {
+				return fmt.Errorf("clear: bad NSCodec subcodec data: %w", err)
 			}
-			r.p += int(dataLen)
+			sub.p += int(dataLen)
 		case subcodecRLEX:
-			sub := reader{b: r.b[r.p : r.p+int(dataLen)]}
-			if err := rlex(&sub, dataLen, xStart, yStart, w, h, out); err != nil {
+			rlexSub := reader{b: sub.b[sub.p : sub.p+int(dataLen)]}
+			if err := rlex(&rlexSub, dataLen, xStart, yStart, w, h, out); err != nil {
 				return err
 			}
-			r.p += int(dataLen)
+			sub.p += int(dataLen)
 		default:
 			return fmt.Errorf("clear: unknown subcodec id %d", id)
 		}
-		suboffset += uint64(dataLen)
 	}
 	return nil
 }

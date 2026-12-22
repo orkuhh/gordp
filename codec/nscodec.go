@@ -39,6 +39,7 @@ var nsScratchPool = sync.Pool{
 }
 
 // NSCodecRLEDecompress decodes a plane of an NSCodec stream to expectedSize bytes.
+// When len(data) >= expectedSize, the returned slice aliases data[:expectedSize].
 func NSCodecRLEDecompress(data []byte, expectedSize int) []byte {
 	if expectedSize <= 0 {
 		return nil
@@ -168,8 +169,13 @@ func DecodeNSCodecInto(dst []byte, dstStride int, data []byte, width, height int
 		sizes[2] = sizes[1]
 	}
 
+	rem := uint64(len(data) - 20)
 	needScratch := 0
 	for i, rawN := range counts {
+		if uint64(rawN) > rem {
+			return errNSCodecInvalid
+		}
+		rem -= uint64(rawN)
 		n := int(rawN)
 		if (i < 3 && n == 0) || (n > 0 && n < sizes[i]) {
 			if sizes[i] < 4 && n > 0 {
@@ -188,14 +194,14 @@ func DecodeNSCodecInto(dst []byte, dstStride int, data []byte, width, height int
 			*slabPtr = (*slabPtr)[:needScratch]
 		}
 		slab = *slabPtr
-		defer nsScratchPool.Put(slabPtr)
+		defer putPooledBuf(&nsScratchPool, slabPtr)
 	}
 
 	var planes [4][]byte
 	rest := data[20:]
 	slabOff := 0
 	for i, rawN := range counts {
-		if rawN > uint32(len(rest)) {
+		if uint64(rawN) > uint64(len(rest)) {
 			return errNSCodecInvalid
 		}
 		n := int(rawN)

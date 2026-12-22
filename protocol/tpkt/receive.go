@@ -1,9 +1,9 @@
 package tpkt
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -15,6 +15,10 @@ var errShortTPKT = errors.New("TPKT length shorter than its header")
 func (p *Protocol) ReceiveBytes() ([]byte, error) {
 	if _, err := io.ReadFull(p.conn, p.rxHdr[:]); err != nil {
 		return nil, err
+	}
+
+	if p.rxHdr[0] != 0x03 {
+		return nil, fmt.Errorf("tpkt: invalid version byte 0x%02x", p.rxHdr[0])
 	}
 
 	dataLen := int(binary.BigEndian.Uint16(p.rxHdr[2:4]))
@@ -42,6 +46,6 @@ func (p *Protocol) Receive() (io.Reader, error) {
 		return nil, err
 	}
 
-	p.rx = *bytes.NewBuffer(data)
+	p.rx.Reset(data)
 	return &p.rx, nil
 }

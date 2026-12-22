@@ -6,6 +6,12 @@ import "golang.org/x/sys/cpu"
 
 var useAVX2 = cpu.X86.HasAVX2
 
+// Preconditions:
+//   - yCbCrToRGBAAVX2: y, cb, cr hold at least TilePixels int16 values; out holds at least TileRGBASize bytes.
+//   - shlInt16AVX2: n is a positive multiple of 64 (returns immediately if n < 64).
+//   - idwtVerticalAVX2: sw is positive (returns immediately if sw <= 0) and a multiple of 8; buffers hold the level slices.
+//   - idwtHorizRowsAVX2: sw is one of 8, 16, or 32 (returns immediately otherwise); buffers hold the level slices.
+
 //go:noescape
 func yCbCrToRGBAAVX2(y, cb, cr *int16, out *byte)
 

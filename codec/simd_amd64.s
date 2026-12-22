@@ -53,6 +53,8 @@ TEXT ·yCoCg420RowOpaqueAVX2(SB), NOSPLIT, $0-56
 	MOVQ  cgRow+16(FP), CX
 	MOVQ  out+24(FP), DI
 	MOVQ  n16+32(FP), R8
+	TESTQ R8, R8
+	JLE   done420
 	VMOVQ shift8+40(FP), X14
 	MOVQ  swapRB+48(FP), R9
 
@@ -139,6 +141,7 @@ loopSwap:
 	DECQ R8
 	JNZ  loopSwap
 	VZEROUPPER
+done420:
 	RET
 
 // func yCoCg420Row2OpaqueAVX2(yRow0, yRow1, coRow, cgRow, out0, out1 *byte, n16 int, shift8 uint64, swapRB int)
@@ -151,6 +154,8 @@ TEXT ·yCoCg420Row2OpaqueAVX2(SB), NOSPLIT, $0-72
 	MOVQ  out0+32(FP), DI
 	MOVQ  out1+40(FP), R11
 	MOVQ  n16+48(FP), R8
+	TESTQ R8, R8
+	JLE   done420_2
 	VMOVQ shift8+56(FP), X14
 	MOVQ  swapRB+64(FP), R9
 
@@ -277,6 +282,7 @@ loop2Swap:
 	DECQ R8
 	JNZ  loop2Swap
 	VZEROUPPER
+done420_2:
 	RET
 
 // func yCoCg444RowOpaqueAVX2(yRow, coRow, cgRow, out *byte, n16 int, shift8 uint64, swapRB int)
@@ -287,6 +293,8 @@ TEXT ·yCoCg444RowOpaqueAVX2(SB), NOSPLIT, $0-56
 	MOVQ  cgRow+16(FP), CX
 	MOVQ  out+24(FP), DI
 	MOVQ  n16+32(FP), R8
+	TESTQ R8, R8
+	JLE   done444
 	VMOVQ shift8+40(FP), X14
 	MOVQ  swapRB+48(FP), R9
 
@@ -363,6 +371,7 @@ loop444Swap:
 	DECQ R8
 	JNZ  loop444Swap
 	VZEROUPPER
+done444:
 	RET
 
 // func planarRGBRowOpaqueAVX2(rRow, gRow, bRow, out *byte, n16 int)
@@ -372,7 +381,9 @@ TEXT ·planarRGBRowOpaqueAVX2(SB), NOSPLIT, $0-40
 	MOVQ gRow+8(FP), DX
 	MOVQ bRow+16(FP), CX
 	MOVQ out+24(FP), DI
-	MOVQ n16+32(FP), R8
+	MOVQ  n16+32(FP), R8
+	TESTQ R8, R8
+	JLE   doneRGB
 
 	VPCMPEQD Y15, Y15, Y15
 
@@ -406,6 +417,7 @@ loopRGB:
 	JNZ  loopRGB
 
 	VZEROUPPER
+doneRGB:
 	RET
 
 // func bgra32ToRGBAAVX2(src, dst *byte, n8 int)
@@ -413,7 +425,9 @@ loopRGB:
 TEXT ·bgra32ToRGBAAVX2(SB), NOSPLIT, $0-24
 	MOVQ src+0(FP), SI
 	MOVQ dst+8(FP), DI
-	MOVQ n8+16(FP), CX
+	MOVQ  n8+16(FP), CX
+	TESTQ CX, CX
+	JLE   doneBGRA
 
 	VMOVDQU      ·shufBGRA(SB), Y2
 	VPBROADCASTD ·maskAlpha32(SB), Y3
@@ -429,6 +443,7 @@ loopBGRA:
 	JNZ     loopBGRA
 
 	VZEROUPPER
+doneBGRA:
 	RET
 
 // func bgr24ToRGBAAVX2(src, dst *byte, n4 int)
@@ -437,7 +452,9 @@ loopBGRA:
 TEXT ·bgr24ToRGBAAVX2(SB), NOSPLIT, $0-24
 	MOVQ src+0(FP), SI
 	MOVQ dst+8(FP), DI
-	MOVQ n4+16(FP), CX
+	MOVQ  n4+16(FP), CX
+	TESTQ CX, CX
+	JLE   retBGR24
 
 	VMOVDQU      ·shufBGR24(SB), Y2
 	VPBROADCASTD ·maskAlpha32(SB), Y3
@@ -468,15 +485,18 @@ tailBGR24:
 
 doneBGR24:
 	VZEROUPPER
+retBGR24:
 	RET
 
 // func rgb565ToRGBAAVX2(src, dst *byte, n16 int)
 // Converts n16*16 RGB565 pixels (32 bytes -> 64 bytes/iter) -> opaque RGBA32
 // with zero LUT/cache pressure.
 TEXT ·rgb565ToRGBAAVX2(SB), NOSPLIT, $0-24
-	MOVQ src+0(FP), SI
-	MOVQ dst+8(FP), DI
-	MOVQ n16+16(FP), CX
+	MOVQ  src+0(FP), SI
+	MOVQ  dst+8(FP), DI
+	MOVQ  n16+16(FP), CX
+	TESTQ CX, CX
+	JLE   done565
 
 	VPBROADCASTW ·mask00F8(SB), Y11
 	VPBROADCASTW ·maskFC00(SB), Y12
@@ -523,15 +543,18 @@ loop565:
 	JNZ  loop565
 
 	VZEROUPPER
+done565:
 	RET
 
 // func rgb555ToRGBAAVX2(src, dst *byte, n16 int)
 // Converts n16*16 RGB555 pixels (32 bytes -> 64 bytes/iter) -> opaque RGBA32
 // (bit 15 ignored), with zero LUT/cache pressure.
 TEXT ·rgb555ToRGBAAVX2(SB), NOSPLIT, $0-24
-	MOVQ src+0(FP), SI
-	MOVQ dst+8(FP), DI
-	MOVQ n16+16(FP), CX
+	MOVQ  src+0(FP), SI
+	MOVQ  dst+8(FP), DI
+	MOVQ  n16+16(FP), CX
+	TESTQ CX, CX
+	JLE   done555
 
 	VPBROADCASTW ·mask00F8(SB), Y11
 	VPBROADCASTW ·maskF800(SB), Y12
@@ -578,6 +601,7 @@ loop555:
 	JNZ  loop555
 
 	VZEROUPPER
+done555:
 	RET
 
 // func planarDecodeDeltaRowsAVX2(src *byte, srcLen int, dst *byte, w, rows int, ctrlLUT, zzLUT *byte) int
@@ -587,13 +611,19 @@ loop555:
 // zzLUT is [256]byte mapping raw byte v -> (v>>1)^-(v&1).
 // Returns bytes consumed from src (>=0), -1 on truncated src, -2 on row overflow.
 TEXT ·planarDecodeDeltaRowsAVX2(SB), NOSPLIT, $0-64
-	MOVQ src+0(FP), SI
-	MOVQ srcLen+8(FP), R8
-	ADDQ SI, R8                 // R8 = srcEnd
-	MOVQ dst+16(FP), R9         // R9 = prevPtr (row 0)
-	MOVQ w+24(FP), AX
-	LEAQ (R9)(AX*1), DI         // DI = rowPtr (row 1)
-	MOVQ rows+32(FP), R11       // R11 = remaining rows
+	MOVQ  src+0(FP), SI
+	MOVQ  srcLen+8(FP), R8
+	TESTQ R8, R8
+	JL    pErrShort
+	ADDQ  SI, R8                 // R8 = srcEnd
+	MOVQ  dst+16(FP), R9         // R9 = prevPtr (row 0)
+	MOVQ  w+24(FP), AX
+	TESTQ AX, AX
+	JLE   pDoneZero
+	LEAQ  (R9)(AX*1), DI         // DI = rowPtr (row 1)
+	MOVQ  rows+32(FP), R11       // R11 = remaining rows
+	TESTQ R11, R11
+	JLE   pDoneZero
 	MOVQ ctrlLUT+40(FP), R14
 	MOVQ zzLUT+48(FP), R15
 
@@ -850,6 +880,10 @@ pRowDone:
 	SUBQ src+0(FP), SI
 	MOVQ SI, ret+56(FP)
 	VZEROUPPER
+	RET
+
+pDoneZero:
+	MOVQ $0, ret+56(FP)
 	RET
 
 pErrShort:

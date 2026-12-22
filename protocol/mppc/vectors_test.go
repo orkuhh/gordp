@@ -9,12 +9,12 @@ import (
 
 // Test vectors from FreeRDP TestFreeRDPCodecMppc.c (Apache-2.0), gzip+base64 packed.
 var (
-	bells []byte
-	bellsRDP4 []byte
-	bellsRDP5 []byte
-	island []byte
-	islandRDP5 []byte
-	rdp5Compressed []byte
+	bells            []byte
+	bellsRDP4        []byte
+	bellsRDP5        []byte
+	island           []byte
+	islandRDP5       []byte
+	rdp5Compressed   []byte
 	rdp5Uncompressed []byte
 )
 

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 )
 
 // Channel names for audio
@@ -83,7 +84,8 @@ type AudioFormat struct {
 }
 
 func (f *AudioFormat) Serialize() []byte {
-	size := 18 + len(f.ExtraData)
+	extraLen := min(len(f.ExtraData), math.MaxUint16)
+	size := 18 + extraLen
 	buf := make([]byte, size)
 	binary.LittleEndian.PutUint16(buf[0:2], f.FormatTag)
 	binary.LittleEndian.PutUint16(buf[2:4], f.Channels)
@@ -91,9 +93,9 @@ func (f *AudioFormat) Serialize() []byte {
 	binary.LittleEndian.PutUint32(buf[8:12], f.AvgBytesPerSec)
 	binary.LittleEndian.PutUint16(buf[12:14], f.BlockAlign)
 	binary.LittleEndian.PutUint16(buf[14:16], f.BitsPerSample)
-	binary.LittleEndian.PutUint16(buf[16:18], f.ExtraDataSize)
-	if len(f.ExtraData) > 0 {
-		copy(buf[18:], f.ExtraData)
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(extraLen)) // #nosec G115 -- clamped above
+	if extraLen > 0 {
+		copy(buf[18:], f.ExtraData[:extraLen])
 	}
 	return buf
 }
@@ -121,6 +123,9 @@ func (f *AudioFormat) Deserialize(r io.Reader) error {
 		return err
 	}
 	if f.ExtraDataSize > 0 {
+		if br, ok := r.(*bytes.Reader); ok && int(f.ExtraDataSize) > br.Len() {
+			return fmt.Errorf("audio format extra data size %d exceeds remaining %d bytes", f.ExtraDataSize, br.Len())
+		}
 		f.ExtraData = make([]byte, f.ExtraDataSize)
 		if _, err := io.ReadFull(r, f.ExtraData); err != nil {
 			return err
@@ -141,6 +146,8 @@ func (f *AudioFormat) String() string {
 		formatName = "A-Law"
 	case WAVE_FORMAT_MULAW:
 		formatName = "µ-Law"
+	case WAVE_FORMAT_GSM610:
+		formatName = "GSM 6.10"
 	case WAVE_FORMAT_AAC:
 		formatName = "AAC"
 	case WAVE_FORMAT_MPEGLAYER3:
@@ -165,7 +172,7 @@ type ServerAudioFormats struct {
 }
 
 func (s *ServerAudioFormats) Deserialize(data []byte) error {
-	if len(data) < 12 {
+	if len(data) < 20 {
 		return fmt.Errorf("server audio formats too short: %d", len(data))
 	}
 	r := bytes.NewReader(data)
@@ -195,6 +202,10 @@ func (s *ServerAudioFormats) Deserialize(data []byte) error {
 		return err
 	}
 
+	if int(s.NumFormats) > r.Len()/18 {
+		return fmt.Errorf("server audio formats count %d exceeds remaining %d bytes", s.NumFormats, r.Len())
+	}
+
 	s.Formats = make([]AudioFormat, s.NumFormats)
 	for i := uint16(0); i < s.NumFormats; i++ {
 		if err := s.Formats[i].Deserialize(r); err != nil {
@@ -219,17 +230,18 @@ type ClientAudioFormats struct {
 }
 
 func (c *ClientAudioFormats) Serialize() []byte {
+	numFormats := min(len(c.Formats), math.MaxUint16)
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.LittleEndian, c.Flags)
 	_ = binary.Write(&buf, binary.LittleEndian, c.Volume)
 	_ = binary.Write(&buf, binary.LittleEndian, c.Pitch)
 	_ = binary.Write(&buf, binary.LittleEndian, c.DGramPort)
-	_ = binary.Write(&buf, binary.LittleEndian, c.NumFormats)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(numFormats)) // #nosec G115 -- clamped above
 	_ = binary.Write(&buf, binary.LittleEndian, c.LastBlockConfirmed)
 	_ = binary.Write(&buf, binary.LittleEndian, c.Version)
 	_ = binary.Write(&buf, binary.LittleEndian, c.Pad)
 
-	for _, format := range c.Formats {
+	for _, format := range c.Formats[:numFormats] {
 		buf.Write(format.Serialize())
 	}
 
@@ -297,21 +309,24 @@ func (w *WaveInfoPDU) Deserialize(data []byte) error {
 	if err := binary.Read(r, binary.LittleEndian, &w.BlockNo); err != nil {
 		return err
 	}
-	if _, err := r.Read(w.Padding[:]); err != nil {
+	if _, err := io.ReadFull(r, w.Padding[:]); err != nil {
 		return err
 	}
 	w.InitialData = make([]byte, 4)
-	_, err := r.Read(w.InitialData)
+	_, err := io.ReadFull(r, w.InitialData)
 	return err
 }
 
-// Wave2PDU represents SNDC_WAVE2 (simplified wave PDU)
+// Wave2PDU represents SNDC_WAVE2 (simplified wave PDU).
+// Per MS-RDPEA, bytes 8..12 on the wire carry dwAudioTimeStamp (milliseconds
+// elapsed since system startup), not a payload length; DataSize keeps its
+// pre-existing exported name for compatibility.
 type Wave2PDU struct {
 	Timestamp uint16
 	FormatNo  uint16
 	BlockNo   uint8
 	Padding   [3]byte
-	DataSize  uint32
+	DataSize  uint32 // wire field dwAudioTimeStamp (MS-RDPEA), not payload length
 	Data      []byte
 }
 
@@ -329,7 +344,7 @@ func (w *Wave2PDU) Deserialize(data []byte) error {
 	if err := binary.Read(r, binary.LittleEndian, &w.BlockNo); err != nil {
 		return err
 	}
-	if _, err := r.Read(w.Padding[:]); err != nil {
+	if _, err := io.ReadFull(r, w.Padding[:]); err != nil {
 		return err
 	}
 	if err := binary.Read(r, binary.LittleEndian, &w.DataSize); err != nil {
@@ -339,9 +354,10 @@ func (w *Wave2PDU) Deserialize(data []byte) error {
 	remaining := len(data) - 12
 	if remaining > 0 {
 		w.Data = make([]byte, remaining)
-		_, err := r.Read(w.Data)
+		_, err := io.ReadFull(r, w.Data)
 		return err
 	}
+	w.Data = nil
 	return nil
 }
 

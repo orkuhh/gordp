@@ -98,6 +98,11 @@ func (p *Protocol) JoinChannels(userID uint16, channelIDMap map[string]uint16) e
 		}
 	}
 
+	remaining := make(map[uint16]int, len(entries))
+	for _, ch := range entries {
+		remaining[ch.id]++
+	}
+
 	for range entries {
 		wire, err := p.x224Conn.Receive()
 		if err != nil {
@@ -106,16 +111,17 @@ func (p *Protocol) JoinChannels(userID uint16, channelIDMap map[string]uint16) e
 
 		var resp DomainPDU
 		if err = resp.Deserialize(wire); err != nil {
-			return fmt.Errorf("server MCS channel join confirm reponse: %w", err)
+			return fmt.Errorf("server MCS channel join confirm response: %w", err)
 		}
 
 		if resp.ServerChannelJoinConfirm == nil {
-			return fmt.Errorf("server MCS channel join confirm missing payload")
+			return errors.New("server MCS channel join confirm missing payload")
 		}
+		reqID := resp.ServerChannelJoinConfirm.Requested
 		if resp.ServerChannelJoinConfirm.Result != RTSuccessful {
-			channelName := idToName[resp.ServerChannelJoinConfirm.Requested]
+			channelName := idToName[reqID]
 			if channelName == "" {
-				channelName = fmt.Sprintf("id=%d", resp.ServerChannelJoinConfirm.Requested)
+				channelName = fmt.Sprintf("id=%d", reqID)
 			}
 			return fmt.Errorf(
 				"unsuccessful MCS channel join confirm for channel=%s; result=%d",
@@ -123,6 +129,20 @@ func (p *Protocol) JoinChannels(userID uint16, channelIDMap map[string]uint16) e
 				resp.ServerChannelJoinConfirm.Result,
 			)
 		}
+		if _, ok := idToName[reqID]; !ok {
+			return fmt.Errorf("unexpected MCS channel join confirm for channel id=%d", reqID)
+		}
+		if remaining[reqID] == 0 {
+			return fmt.Errorf("duplicate MCS channel join confirm for channel=%s", idToName[reqID])
+		}
+		remaining[reqID]--
+		if remaining[reqID] == 0 {
+			delete(remaining, reqID)
+		}
+	}
+
+	if len(remaining) != 0 {
+		return errors.New("missing MCS channel join confirms")
 	}
 
 	return nil

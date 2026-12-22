@@ -46,12 +46,12 @@ func (c *benchLoopConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *benchLoopConn) Close() error                       { return nil }
-func (c *benchLoopConn) LocalAddr() net.Addr                { return benchAddr("local") }
-func (c *benchLoopConn) RemoteAddr() net.Addr               { return benchAddr("remote") }
-func (c *benchLoopConn) SetDeadline(time.Time) error        { return nil }
-func (c *benchLoopConn) SetReadDeadline(time.Time) error    { return nil }
-func (c *benchLoopConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *benchLoopConn) Close() error                     { return nil }
+func (c *benchLoopConn) LocalAddr() net.Addr              { return benchAddr("local") }
+func (c *benchLoopConn) RemoteAddr() net.Addr             { return benchAddr("remote") }
+func (c *benchLoopConn) SetDeadline(time.Time) error      { return nil }
+func (c *benchLoopConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *benchLoopConn) SetWriteDeadline(time.Time) error { return nil }
 
 type benchAddr string
 

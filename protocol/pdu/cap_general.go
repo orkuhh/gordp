@@ -20,11 +20,11 @@ func NewGeneralCapabilitySet() CapabilitySet {
 	return CapabilitySet{
 		CapabilitySetType: CapabilitySetTypeGeneral,
 		GeneralCapabilitySet: &GeneralCapabilitySet{
-			OSMajorType:           0x000A,                                     // Windows 10+ platform
-			OSMinorType:           0x0000,                                     // Latest version
+			OSMajorType:           0x000A,                   // Windows 10+ platform
+			OSMinorType:           0x0000,                   // Latest version
 			ExtraFlags:            0x0001 | 0x0004 | 0x0400, // FASTPATH_OUTPUT_SUPPORTED | LONG_CREDENTIALS_SUPPORTED | NO_BITMAP_COMPRESSION_HDR
-			RefreshRectSupport:    1,                                          // We support Refresh Rect PDU
-			SuppressOutputSupport: 1,                                          // We support Suppress Output PDU
+			RefreshRectSupport:    1,                        // We support Refresh Rect PDU
+			SuppressOutputSupport: 1,                        // We support Suppress Output PDU
 		},
 	}
 }

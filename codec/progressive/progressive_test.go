@@ -505,6 +505,103 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestCreateSurfaceBounds(t *testing.T) {
+	d := NewDecoder()
+	d.CreateSurface(5, 64, 64)
+	if d.surfaces[5] == nil {
+		t.Fatal("expected valid surface 5")
+	}
+	for _, tc := range [][2]int{
+		{maxSurfaceSide + 1, 1},
+		{1, maxSurfaceSide + 1},
+		{maxSurfaceSide, maxSurfaceSide},
+		{1 << 30, 1},
+		{1, 1 << 30},
+	} {
+		d.CreateSurface(5, tc[0], tc[1])
+		if d.surfaces[5] != nil {
+			t.Fatalf("CreateSurface(%d, %d) was not rejected", tc[0], tc[1])
+		}
+		if err := d.Decode(5, nil, nil, 0, nil); !errors.Is(err, ErrNoSurface) {
+			t.Fatalf("CreateSurface(%d, %d): Decode err = %v, want ErrNoSurface", tc[0], tc[1], err)
+		}
+	}
+}
+
+func TestPartialComponentFailureDoesNotCorruptTile(t *testing.T) {
+	// decodeFirst failing on component 2 must leave a brand new tile at pass 0.
+	q := []quant{uniformQuant(6)}
+	reg := func(tiles ...[]byte) []byte {
+		return regionBlock(regionSpec{rects: []xywh{{0, 0, 64, 64}}, quants: q, flags: dwtReduceExtrapolate, tiles: tiles})
+	}
+	z := encodeComponent(make([]int16, 4096), true)
+	d := NewDecoder()
+	d.CreateSurface(1, 64, 64)
+	s := newSurfaceBuf(64, 64)
+
+	badFirst := simpleTile([3]uint8{}, 0, 0, 0, [3][]byte{z, z, nil})
+	if err := d.Decode(1, message(reg(badFirst)), s.pix, s.stride, nil); !errors.Is(err, ErrTile) {
+		t.Fatalf("bad first: got %v, want ErrTile", err)
+	}
+	tl := d.surfaces[1].tiles[0]
+	if tl.pass != 0 || tl.bitPos != ([3]quant{}) {
+		t.Fatalf("failed decodeFirst mutated tile: pass=%d bitPos=%v", tl.pass, tl.bitPos)
+	}
+
+	// Now decode a valid first pass with all-zero coefficients (so non-LL bands
+	// stay signZero and only LL3 consumes RAW), then make decodeUpgrade fail on
+	// component 2 while components 0 and 1 succeed.
+	pq0 := uniformQuant(2)
+	pq1 := uniformQuant(1)
+	progs := []progQuant{
+		{quality: 0, q: [3]quant{pq0, pq0, pq0}},
+		{quality: 1, q: [3]quant{pq1, pq1, pq1}},
+	}
+	progReg := func(tiles ...[]byte) []byte {
+		return regionBlock(regionSpec{rects: []xywh{{0, 0, 64, 64}}, quants: q, progs: progs, flags: dwtReduceExtrapolate, tiles: tiles})
+	}
+	d = NewDecoder()
+	d.CreateSurface(1, 64, 64)
+	decode(t, d, 1, s, message(progReg(firstTile([3]uint8{}, 0, 0, 0, 0, [3][]byte{z, z, z}))))
+	tl = d.surfaces[1].tiles[0]
+	// Force component 2's first LL3 coefficient (offset 4015) to overflow int16.
+	tl.current[2][4015] = 32767
+	savedPass := tl.pass
+	savedBitPos := tl.bitPos
+	savedQuant := tl.quant
+	savedProg := tl.prog
+	savedSign := tl.sign
+	savedCurrent := tl.current
+
+	// Also verify a failing decodeFirst on an existing valid tile leaves it intact.
+	if err := d.Decode(1, message(reg(badFirst)), s.pix, s.stride, nil); !errors.Is(err, ErrTile) {
+		t.Fatalf("bad replacement first: got %v, want ErrTile", err)
+	}
+	if tl.pass != savedPass || tl.bitPos != savedBitPos || tl.quant != savedQuant || tl.prog != savedProg {
+		t.Fatalf("failed replacement decodeFirst mutated tile metadata: pass=%d (want %d)", tl.pass, savedPass)
+	}
+	if tl.sign != savedSign || tl.current != savedCurrent {
+		t.Fatal("failed replacement decodeFirst mutated tile sign/current arrays")
+	}
+
+	// Set a non-LL coefficient in component 0 via SRL (0x80 -> run 0, +1 -> signPos, +64),
+	// keep component 1 valid, and trigger ErrCoefficient on component 2's LL3.
+	srl0 := []byte{0x80}
+	rawZero := make([]byte, 16)
+	rawOnes := bytes.Repeat([]byte{0xFF}, 16)
+	badUpg := upgradeTile([3]uint8{}, 0, 0, 1, [3][]byte{srl0, rawZero, rawZero}, [3][]byte{rawZero, rawZero, rawOnes})
+	err := d.Decode(1, message(progReg(badUpg)), s.pix, s.stride, nil)
+	if !errors.Is(err, ErrCoefficient) {
+		t.Fatalf("expected ErrCoefficient, got %v", err)
+	}
+	if tl.pass != savedPass || tl.bitPos != savedBitPos || tl.quant != savedQuant || tl.prog != savedProg {
+		t.Fatalf("failed decodeUpgrade mutated tile metadata: pass=%d (want %d)", tl.pass, savedPass)
+	}
+	if tl.sign != savedSign || tl.current != savedCurrent {
+		t.Fatal("failed decodeUpgrade mutated tile sign/current arrays")
+	}
+}
+
 // fuzzStreams are valid messages to cut and mutate.
 func fuzzStreams() [][]byte {
 	rng := rand.New(rand.NewSource(3))

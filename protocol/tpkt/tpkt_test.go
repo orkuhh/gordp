@@ -52,6 +52,25 @@ func TestSendChunksRejectsOversizedPayload(t *testing.T) {
 	}
 }
 
+func TestReceiveRejectsInvalidVersionAndSendFixedHeadersBounds(t *testing.T) {
+	conn := newMockConn()
+	conn.readBuf = bytes.NewBuffer([]byte{0x04, 0x00, 0x00, 0x04})
+	if _, err := New(conn).ReceiveBytes(); err == nil {
+		t.Fatal("ReceiveBytes accepted non-0x03 TPKT version")
+	}
+
+	p := New(newMockConn())
+	if err := p.SendFixedHeaders([3]byte{}, 4, [8]byte{}, 0, [18]byte{}, 0, nil); err == nil {
+		t.Fatal("SendFixedHeaders accepted h1Len > 3")
+	}
+	if err := p.SendFixedHeaders([3]byte{}, 0, [8]byte{}, -1, [18]byte{}, 0, nil); err == nil {
+		t.Fatal("SendFixedHeaders accepted negative h2Len")
+	}
+	if err := p.SendFixedHeaders([3]byte{}, 0, [8]byte{}, 0, [18]byte{}, 19, nil); err == nil {
+		t.Fatal("SendFixedHeaders accepted h3Len > 18")
+	}
+}
+
 func BenchmarkSend(b *testing.B) {
 	conn := newMockConn()
 	p := New(conn)

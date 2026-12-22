@@ -6,8 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"os"
+	"net"
 	"sync/atomic"
 
 	"github.com/orkuhh/gordp/logging"
@@ -16,23 +15,23 @@ import (
 	"github.com/orkuhh/gordp/protocol/pdu"
 )
 
-var debugPDUs = os.Getenv("GORDP_DEBUG") != ""
-
 // updateCounter tracks total updates processed (for debugging/metrics)
 var updateCounter atomic.Int64
 
 // GetUpdate reads the next screen update from the RDP server.
-// The returned Update contains raw bitmap data for rendering.
+// The returned *Update (and, for fast-path updates, its Data slice) may be
+// reused by the next call to GetUpdate; callers retaining it must copy it.
 func (c *Client) GetUpdate() (*Update, error) {
 	for {
-		// If we have a pending slow-path update, return it first
-		if c.pendingSlowPathUpdate != nil {
-			update := c.pendingSlowPathUpdate
-			c.pendingSlowPathUpdate = nil
-			return update, nil
+		c.connMu.RLock()
+		br := c.buffReader
+		closed := c.closed
+		c.connMu.RUnlock()
+		if closed || br == nil {
+			return nil, net.ErrClosed
 		}
 
-		protocol, err := receiveProtocol(c.buffReader)
+		protocol, err := receiveProtocol(br)
 		if err != nil {
 			return nil, err
 		}
@@ -148,39 +147,44 @@ const (
 
 func (c *Client) getX224Update() (*Update, error) {
 	var (
-		channelID uint16
-		payload   []byte
-		wire      io.Reader
-		err       error
+		channelID  uint16
+		payload    []byte
+		hasPayload bool
+		wire       io.Reader
+		err        error
 	)
 	if mp, ok := c.mcsLayer.(*mcs.Protocol); ok {
 		channelID, payload, err = mp.ReceiveBytes()
 		if err != nil {
 			return nil, err
 		}
+		hasPayload = true
 	} else {
 		channelID, wire, err = c.mcsLayer.Receive()
 		if err != nil {
 			return nil, err
 		}
 	}
-	if debugPDUs {
-		log.Printf("rdp debug: x224 on channel %d", channelID)
+	if logging.DebugEnabled() {
+		logging.Debug("x224 on channel %d", channelID)
 	}
 
-	rdpsndCh := c.rdpsndCh
-	if rdpsndCh == 0 && c.audioHandler != nil {
+	audioHandler := c.GetAudioHandler()
+	rdpsndCh := uint16(c.rdpsndCh.Load()) // #nosec G115 -- MCS channel IDs are uint16
+	if rdpsndCh == 0 && audioHandler != nil {
 		c.mu.RLock()
 		rdpsndCh = c.channelIDMap[audio.ChannelRDPSND]
 		c.mu.RUnlock()
-		c.rdpsndCh = rdpsndCh
+		if rdpsndCh != 0 {
+			c.rdpsndCh.Store(uint32(rdpsndCh))
+		}
 	}
 
 	// Handle rdpsnd audio channel
 	if rdpsndCh != 0 && channelID == rdpsndCh {
-		if c.audioHandler != nil {
+		if audioHandler != nil {
 			data := payload
-			if data == nil && wire != nil {
+			if !hasPayload && wire != nil {
 				if b, ok := wire.(*bytes.Buffer); ok {
 					data = b.Bytes()
 					b.Reset()
@@ -192,7 +196,7 @@ func (c *Client) getX224Update() (*Update, error) {
 					}
 				}
 			}
-			if err := c.audioHandler.HandleChannelData(data); err != nil {
+			if err := audioHandler.HandleChannelData(data); err != nil {
 				logging.Debug("Audio: Error handling channel data: %v", err)
 			}
 		}
@@ -201,7 +205,7 @@ func (c *Client) getX224Update() (*Update, error) {
 
 	// Static virtual channels: cliprdr, and drdynvc for display control / EGFX
 	var handled bool
-	if payload != nil {
+	if hasPayload {
 		handled, err = c.channelDataBytes(channelID, payload)
 	} else {
 		handled, err = c.channelData(channelID, wire)
@@ -214,7 +218,7 @@ func (c *Client) getX224Update() (*Update, error) {
 	}
 
 	// Continuous auto-detection: answered, not an update.
-	if payload != nil {
+	if hasPayload {
 		wire, handled, err = c.autodetectOrBytes(payload)
 	} else {
 		wire, handled, err = c.autodetectOr(wire)
@@ -232,8 +236,8 @@ func (c *Client) getX224Update() (*Update, error) {
 		return nil, err
 	}
 
-	if debugPDUs {
-		log.Printf("rdp debug: x224 channel=%d pduType=%v", channelID, shareControlHeader.PDUType)
+	if logging.DebugEnabled() {
+		logging.Debug("x224 channel=%d pduType=%v", channelID, shareControlHeader.PDUType)
 	}
 	if shareControlHeader.PDUType.IsDeactivateAll() {
 		return nil, pdu.ErrDeactivateAll
@@ -270,8 +274,8 @@ func (c *Client) getX224Update() (*Update, error) {
 		return nil, fmt.Errorf("read compressedLength: %w", err)
 	}
 
-	if debugPDUs {
-		log.Printf("rdp debug: x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
+	if logging.DebugEnabled() {
+		logging.Debug("x224 data pduType2=%d len=%d compressed=%#x", pduType2, uncompressedLength, compressedType)
 	}
 	// Handle bitmap updates (PDUTYPE2_UPDATE = 0x02)
 	if pduType2.IsUpdate() {
@@ -313,8 +317,8 @@ func (c *Client) handleSlowPathGraphicsUpdate(wire io.Reader) (*Update, error) {
 			return nil, err
 		}
 	}
-	if debugPDUs {
-		log.Printf("rdp debug: slow-path update type=%d len=%d", updateType, len(updateData))
+	if logging.DebugEnabled() {
+		logging.Debug("slow-path update type=%d len=%d", updateType, len(updateData))
 	}
 
 	// Convert to fastpath format for the browser

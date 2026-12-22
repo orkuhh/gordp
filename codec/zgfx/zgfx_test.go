@@ -47,6 +47,26 @@ func TestHistoryCarriesOver(t *testing.T) {
 	}
 }
 
+func TestNilAndZeroValueDecompressor(t *testing.T) {
+	var nilZ *Decompressor
+	if _, err := nilZ.Decompress(foxSingle); err == nil {
+		t.Fatal("nil Decompressor.Decompress succeeded")
+	}
+	if _, err := nilZ.DecompressAppend(nil, foxSingle); err == nil {
+		t.Fatal("nil Decompressor.DecompressAppend succeeded")
+	}
+
+	var zero Decompressor
+	got, err := zero.Decompress(foxSingle)
+	if err != nil || !bytes.Equal(got, fox) {
+		t.Fatalf("zero Decompressor single: %q %v", got, err)
+	}
+	got, err = zero.Decompress(foxMultipart)
+	if err != nil || !bytes.Equal(got, fox) {
+		t.Fatalf("zero Decompressor multipart: %q %v", got, err)
+	}
+}
+
 func TestUnencoded(t *testing.T) {
 	// A match of distance 0 is a run of raw bytes: prefix 10001, 5 bits of
 	// 0, 15 bits of count 2, then to the next byte, "hi".

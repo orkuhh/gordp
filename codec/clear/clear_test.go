@@ -168,6 +168,91 @@ func TestSequenceNumber(t *testing.T) {
 	}
 }
 
+func TestSequenceNumberWrapAround(t *testing.T) {
+	const w, h = 1, 1
+	d := NewDecoder()
+	img := newImage(w, h, 0)
+	pkt := func(seq byte) []byte {
+		return composition(0, seq, []byte{0, 0, 0, 1}, nil, nil)
+	}
+	if err := d.Decode(pkt(255), w, h, img, w*4); err != nil {
+		t.Fatalf("seq 255: %v", err)
+	}
+	if err := d.Decode(pkt(5), w, h, img, w*4); err == nil {
+		t.Fatal("after wrap to 0, out-of-order seq 5 was accepted")
+	}
+	if err := d.Decode(pkt(0), w, h, img, w*4); err != nil {
+		t.Fatalf("seq 0: %v", err)
+	}
+	if err := d.Decode(pkt(1), w, h, img, w*4); err != nil {
+		t.Fatalf("seq 1: %v", err)
+	}
+}
+
+func TestSubcodecEmptyRectAndNSCodecError(t *testing.T) {
+	const w, h = 2, 2
+	for _, tc := range []struct {
+		name string
+		x, y int
+		rw   int
+		rh   int
+		id   byte
+		data []byte
+		want bool
+	}{
+		{"edge empty uncompressed", w, h, 0, 0, subcodecUncompressed, nil, true},
+		{"edge empty nscodec", w, h, 0, 0, subcodecNSCodec, nil, true},
+		{"edge empty rlex", w, h, 0, 0, subcodecRLEX, nil, true},
+		{"empty uncompressed with bytes", 0, 0, 0, 0, subcodecUncompressed, []byte{1, 2, 3}, false},
+		{"empty unknown id", 0, 0, 0, 0, 99, nil, false},
+		{"outside start", w + 1, 0, 0, 0, subcodecUncompressed, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := composition(0, 0, nil, nil, subcodecRect(tc.x, tc.y, tc.rw, tc.rh, tc.id, tc.data))
+			img := newImage(w, h, 0)
+			err := NewDecoder().Decode(src, w, h, img, w*4)
+			if (err == nil) != tc.want {
+				t.Fatalf("err = %v, wantOK = %v", err, tc.want)
+			}
+		})
+	}
+
+	// Bad NSCodec payload wraps underlying error.
+	badNS := composition(0, 0, nil, nil, subcodecRect(0, 0, 2, 2, subcodecNSCodec, []byte{1, 2, 3}))
+	if err := NewDecoder().Decode(badNS, w, h, newImage(w, h, 0), w*4); err == nil {
+		t.Fatal("bad NSCodec succeeded")
+	} else if !bytes.Contains([]byte(err.Error()), []byte("nscodec:")) {
+		t.Fatalf("expected wrapped nscodec error, got %q", err)
+	}
+}
+
+func TestLayerConfinement(t *testing.T) {
+	const w, h = 2, 1
+	// Residual declares 4 bytes with runLength escape 0xFF; subsequent band bytes MUST NOT be read.
+	res := []byte{0, 0, 0, 0xFF}
+	band := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	if err := NewDecoder().Decode(composition(0, 0, res, band, nil), w, h, newImage(w, h, 0), w*4); err == nil {
+		t.Fatal("residual escape escaped its byteCount")
+	}
+
+	// Bands declares 11 bytes (header only, no vbar bytes); subsequent subcodec bytes MUST NOT be read.
+	sub := subcodecRect(0, 0, 1, 1, subcodecUncompressed, []byte{1, 2, 3})
+	if err := NewDecoder().Decode(composition(0, 0, nil, band, sub), w, h, newImage(w, h, 0), w*4); err == nil {
+		t.Fatal("bands layer escaped its byteCount")
+	}
+
+	// Subcodecs declares only header length (13 bytes) while trailing bytes lie outside byteCount.
+	pkt := []byte{0, 0}
+	pkt = binary.LittleEndian.AppendUint32(pkt, 0)
+	pkt = binary.LittleEndian.AppendUint32(pkt, 0)
+	pkt = binary.LittleEndian.AppendUint32(pkt, subcodecHeaderLen)
+	pkt = append(pkt, 0, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, subcodecUncompressed)
+	pkt = append(pkt, 1, 2, 3) // outside subcodecByteCount
+	if err := NewDecoder().Decode(pkt, w, h, newImage(w, h, 0), w*4); err == nil {
+		t.Fatal("subcodecs layer escaped its byteCount")
+	}
+}
+
 // composition builds a stream with the given layers.
 func composition(flags, seq byte, residual, bands, subcodec []byte) []byte {
 	b := []byte{flags, seq}

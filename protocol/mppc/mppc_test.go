@@ -79,6 +79,20 @@ func TestCorrupt(t *testing.T) {
 	if _, err := d.Decompress([]byte{1}, Compressed|2); err != ErrType {
 		t.Errorf("RDP 6.0: %v", err)
 	}
+	if _, err := d.Decompress([]byte{1}, Flushed|2); err != ErrType {
+		t.Errorf("Flushed without Compressed RDP 6.0: %v", err)
+	}
+	// Offset 0 is corrupt and must not mutate d.pos.
+	var z Decompressor
+	z.setType(true)
+	z.pos = 10
+	// 11111 + offset 000000 + length 0 (3) = 11111000 00000000
+	if _, err := z.Decompress([]byte{0xf8, 0x00}, Compressed|Type64K); err != ErrCorrupt {
+		t.Errorf("offset 0: got %v, want %v", err, ErrCorrupt)
+	}
+	if z.pos != 10 {
+		t.Errorf("offset 0 mutated d.pos to %d, want 10", z.pos)
+	}
 	// Truncated input never panics.
 	var e Decompressor
 	for i := range islandRDP5 {

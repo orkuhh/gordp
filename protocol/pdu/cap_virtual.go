@@ -3,6 +3,7 @@ package pdu
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 )
 
@@ -43,7 +44,7 @@ func (s *VirtualChannelCapabilitySet) Serialize() []byte {
 func (s *VirtualChannelCapabilitySet) Deserialize(wire io.Reader) error {
 	var b [8]byte
 	n, err := io.ReadFull(wire, b[:])
-	if err != nil && err != io.ErrUnexpectedEOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return err
 	}
 	if n < 4 {

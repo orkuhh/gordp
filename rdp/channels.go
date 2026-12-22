@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 
+	"github.com/orkuhh/gordp/logging"
 	"github.com/orkuhh/gordp/protocol/audio"
 	"github.com/orkuhh/gordp/protocol/mcs"
 	"github.com/orkuhh/gordp/protocol/pdu"
@@ -41,12 +41,19 @@ type staticChannel struct {
 	handle func(data []byte)
 	buf    []byte
 	total  int
+	active bool
 }
 
 // AddChannel opens a static virtual channel, as cliprdr, when the client
 // connects; handle gets each whole PDU the server sends on it, on the
 // goroutine reading updates. It must come before Connect.
 func (c *Client) AddChannel(name string, handle func(data []byte)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.addChannelLocked(name, handle)
+}
+
+func (c *Client) addChannelLocked(name string, handle func(data []byte)) {
 	if c.staticChannels == nil {
 		c.staticChannels = map[string]*staticChannel{}
 	}
@@ -66,7 +73,7 @@ func (c *Client) rebuildStaticByID() {
 	} else {
 		clear(c.staticByID)
 	}
-	c.rdpsndCh = c.channelIDMap[audio.ChannelRDPSND]
+	c.rdpsndCh.Store(uint32(c.channelIDMap[audio.ChannelRDPSND]))
 	for name, id := range c.channelIDMap {
 		if name == "global" || name == "user" {
 			continue
@@ -78,6 +85,22 @@ func (c *Client) rebuildStaticByID() {
 			c.staticByID[id] = ch
 		}
 	}
+}
+
+func (c *Client) lookupStaticChannel(channelID uint16) *staticChannel {
+	c.mu.RLock()
+	ch := c.staticByID[channelID]
+	needRebuild := ch == nil && len(c.staticChannels) > 0 && len(c.staticByID) == 0
+	c.mu.RUnlock()
+	if needRebuild {
+		c.mu.Lock()
+		if len(c.staticChannels) > 0 && len(c.staticByID) == 0 {
+			c.rebuildStaticByID()
+		}
+		ch = c.staticByID[channelID]
+		c.mu.Unlock()
+	}
+	return ch
 }
 
 // SendChannel sends a PDU on a static virtual channel, in chunks.
@@ -154,11 +177,7 @@ func (c *Client) SendChannel(name string, data []byte) error {
 // I/O one, reporting whether the channel was a virtual channel the client
 // handles.
 func (c *Client) channelData(channelID uint16, wire io.Reader) (bool, error) {
-	ch := c.staticByID[channelID]
-	if ch == nil && len(c.staticChannels) > 0 && len(c.staticByID) == 0 {
-		c.rebuildStaticByID()
-		ch = c.staticByID[channelID]
-	}
+	ch := c.lookupStaticChannel(channelID)
 	if ch == nil {
 		return false, nil
 	}
@@ -179,11 +198,7 @@ func (c *Client) channelData(channelID uint16, wire io.Reader) (bool, error) {
 }
 
 func (c *Client) channelDataBytes(channelID uint16, data []byte) (bool, error) {
-	ch := c.staticByID[channelID]
-	if ch == nil && len(c.staticChannels) > 0 && len(c.staticByID) == 0 {
-		c.rebuildStaticByID()
-		ch = c.staticByID[channelID]
-	}
+	ch := c.lookupStaticChannel(channelID)
 	if ch == nil {
 		return false, nil
 	}
@@ -196,7 +211,7 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 	}
 	rawTotal := binary.LittleEndian.Uint32(data[0:])
 	if rawTotal > maxDynamicMessage {
-		ch.buf, ch.total = nil, 0
+		ch.buf, ch.total, ch.active = nil, 0, false
 		return true, fmt.Errorf("channel %s: PDU length %d exceeds limit", ch.name, rawTotal)
 	}
 	total := int(rawTotal)
@@ -211,40 +226,68 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 		}
 	}
 	if flags&ChannelFlagFirst != 0 && flags&ChannelFlagLast != 0 {
-		ch.buf, ch.total = ch.buf[:0], total
-		pdu := chunk[:min(len(chunk), total)]
-		if debugPDUs {
-			log.Printf("rdp debug: channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
+		ch.buf, ch.total, ch.active = ch.buf[:0], 0, false
+		if len(chunk) < total {
+			return true, fmt.Errorf("channel %s: truncated PDU (got %d, want %d)", ch.name, len(chunk), total)
 		}
-		ch.handle(pdu)
+		pdu := chunk[:total]
+		if logging.DebugEnabled() {
+			logging.Debug("channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
+		}
+		if ch.handle != nil {
+			ch.handle(pdu)
+		}
 		return true, nil
 	}
 	if flags&ChannelFlagFirst != 0 {
 		ch.total = total
+		ch.active = true
 		initCap := min(total, 64<<10)
 		if cap(ch.buf) < initCap {
 			ch.buf = make([]byte, 0, initCap)
 		} else {
 			ch.buf = ch.buf[:0]
 		}
+	} else if !ch.active {
+		logging.Debug("Virtual channel %s: ignoring orphan chunk (flags=%#x)", ch.name, flags)
+		return true, nil
 	}
-	if len(ch.buf)+len(chunk) > maxDynamicMessage {
-		ch.buf, ch.total = nil, 0
-		return true, fmt.Errorf("channel %s: reassembled PDU exceeds %d bytes", ch.name, maxDynamicMessage)
+	const maxChannelChunkPadding = 4096
+	bufLimit := maxDynamicMessage
+	if ch.total > 0 {
+		bufLimit = min(ch.total+maxChannelChunkPadding, maxDynamicMessage)
+	}
+	if uint64(len(ch.buf))+uint64(len(chunk)) > uint64(bufLimit) {
+		ch.buf, ch.total, ch.active = nil, 0, false
+		return true, fmt.Errorf("channel %s: reassembled PDU exceeds limit %d bytes", ch.name, bufLimit)
 	}
 	ch.buf = append(ch.buf, chunk...)
 	if flags&ChannelFlagLast != 0 {
-		pdu := ch.buf[:min(len(ch.buf), ch.total)]
-		if debugPDUs {
-			log.Printf("rdp debug: channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
+		if len(ch.buf) < ch.total {
+			got, want := len(ch.buf), ch.total
+			if cap(ch.buf) > 64<<10 {
+				ch.buf = nil
+			} else {
+				ch.buf = ch.buf[:0]
+			}
+			ch.total = 0
+			ch.active = false
+			return true, fmt.Errorf("channel %s: truncated reassembled PDU (got %d, want %d)", ch.name, got, want)
 		}
-		ch.handle(pdu)
+		pdu := ch.buf[:ch.total]
+		if logging.DebugEnabled() {
+			logging.Debug("channel %s: % x", ch.name, pdu[:min(len(pdu), 48)])
+		}
+		if ch.handle != nil {
+			ch.handle(pdu)
+		}
 		if cap(ch.buf) > 64<<10 {
 			ch.buf = nil
 		} else {
 			ch.buf = ch.buf[:0]
 		}
 		ch.total = 0
+		ch.active = false
 	}
 	return true, nil
 }
@@ -318,11 +361,14 @@ func (c *Client) SendInputEvents(n int, data []byte) error {
 // skipping fast-path updates.
 func (c *Client) receiveIO() (io.Reader, error) {
 	for {
-		if c.buffReader == nil {
+		c.connMu.RLock()
+		br := c.buffReader
+		c.connMu.RUnlock()
+		if br == nil {
 			_, wire, err := c.mcsLayer.Receive()
 			return wire, err
 		}
-		protocol, err := receiveProtocol(c.buffReader)
+		protocol, err := receiveProtocol(br)
 		if err != nil {
 			return nil, err
 		}
@@ -369,8 +415,11 @@ func (c *Client) reactivate() error {
 	if err := c.connectionFinalization(); err != nil {
 		return err
 	}
-	if debugPDUs {
-		log.Printf("rdp debug: reactivated at %dx%d, share %#x", c.desktopWidth, c.desktopHeight, c.shareID)
+	if logging.DebugEnabled() {
+		c.mu.RLock()
+		w, h, shareID := c.desktopWidth, c.desktopHeight, c.shareID
+		c.mu.RUnlock()
+		logging.Debug("reactivated at %dx%d, share %#x", w, h, shareID)
 	}
 	return c.sendRefreshRect()
 }

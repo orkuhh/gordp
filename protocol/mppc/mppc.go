@@ -48,7 +48,7 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	case Type64K:
 		d.setType(true)
 	default:
-		if flags&Compressed == 0 {
+		if flags&(Compressed|Flushed) == 0 {
 			return data, nil
 		}
 		return nil, ErrType
@@ -77,7 +77,6 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 		// Bit 63 is 0 => 8-bit ASCII literal; 10 + 7 bits => 0x80|v.
 		if int64(r.buf) >= 0 {
 			if pos >= hLen {
-				d.pos = pos
 				return nil, ErrCorrupt
 			}
 			h[pos] = byte(r.readFast(8))
@@ -86,12 +85,10 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 		}
 		if (r.buf >> 62) == 0b10 {
 			if r.rem < 9 {
-				d.pos = pos
 				return nil, ErrCorrupt
 			}
 			lit := byte(r.readFast(9)&0x7f) | 0x80
 			if pos >= hLen {
-				d.pos = pos
 				return nil, ErrCorrupt
 			}
 			h[pos] = lit
@@ -100,17 +97,14 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 		}
 
 		offset, ok := d.offset(&r)
-		if !ok {
-			d.pos = pos
+		if !ok || offset == 0 {
 			return nil, ErrCorrupt
 		}
 		length, ok := matchLength(&r, d.big)
 		if !ok {
-			d.pos = pos
 			return nil, ErrCorrupt
 		}
 		if pos+length > hLen {
-			d.pos = pos
 			return nil, ErrCorrupt
 		}
 		mask := hLen - 1

@@ -626,7 +626,7 @@ func rleDecode1(src, dest []byte, rowDelta int, white byte) (int, bool) {
 			if s+(n+7)>>3 > len(src) {
 				return d, false
 			}
-			for ; n > 0; n -= 8 {
+			for ; n > 0 && d < destLimit; n -= 8 {
 				d = fgbg1(d, src[s], n, first)
 				s++
 			}
@@ -706,7 +706,7 @@ func rleDecode2(src, dest []byte, rowDelta int, white uint16) (int, bool) {
 		return d
 	}
 
-	for s < len(src) && d < len(dest) {
+	for s < len(src) && d < destLimit {
 		if first && d >= rowDelta {
 			first, insertFg = false, false
 		}
@@ -885,7 +885,7 @@ func rleDecode2(src, dest []byte, rowDelta int, white uint16) (int, bool) {
 			if s+(n+7)>>3 > len(src) {
 				return d, false
 			}
-			for ; n > 0; n -= 8 {
+			for ; n > 0 && d < destLimit; n -= 8 {
 				d = fgbg2(d, src[s], n, first)
 				s++
 			}
@@ -977,7 +977,7 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 		return d
 	}
 
-	for s < len(src) && d < len(dest) {
+	for s < len(src) && d < destLimit {
 		if first && d >= rowDelta {
 			first, insertFg = false, false
 		}
@@ -1156,7 +1156,7 @@ func rleDecode3(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			if s+(n+7)>>3 > len(src) {
 				return d, false
 			}
-			for ; n > 0; n -= 8 {
+			for ; n > 0 && d < destLimit; n -= 8 {
 				d = fgbg3(d, src[s], n, first)
 				s++
 			}
@@ -1238,7 +1238,7 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 		return d
 	}
 
-	for s < len(src) && d < len(dest) {
+	for s < len(src) && d < destLimit {
 		if first && d >= rowDelta {
 			first, insertFg = false, false
 		}
@@ -1400,7 +1400,7 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 			if s+(n+7)>>3 > len(src) {
 				return d, false
 			}
-			for ; n > 0; n -= 8 {
+			for ; n > 0 && d < destLimit; n -= 8 {
 				d = fgbg4(d, src[s], n, first)
 				s++
 			}
@@ -1428,14 +1428,24 @@ func rleDecode4(src, dest []byte, rowDelta int, white uint32) (int, bool) {
 	return d, true
 }
 
-func ReadPixel16(data []byte, idx int) uint16  { return Pixel16.ReadPixel(data, idx) }
+func ReadPixel16(data []byte, idx int) uint16     { return Pixel16.ReadPixel(data, idx) }
 func WritePixel16(data []byte, idx int, p uint16) { Pixel16.WritePixel(data, idx, p) }
-func ReadPixel24(data []byte, idx int) uint32  { return Pixel24.ReadPixel(data, idx) }
+func ReadPixel24(data []byte, idx int) uint32     { return Pixel24.ReadPixel(data, idx) }
 func WritePixel24(data []byte, idx int, p uint32) { Pixel24.WritePixel(data, idx, p) }
-func ReadPixel32(data []byte, idx int) uint32  { return Pixel32.ReadPixel(data, idx) }
+func ReadPixel32(data []byte, idx int) uint32     { return Pixel32.ReadPixel(data, idx) }
 func WritePixel32(data []byte, idx int, p uint32) { Pixel32.WritePixel(data, idx, p) }
-func RLEDecompress8(src, dest []byte, rowDelta int) bool  { return RLEDecompress(Pixel8, src, dest, rowDelta) }
-func RLEDecompress15(src, dest []byte, rowDelta int) bool { return RLEDecompress(Pixel15, src, dest, rowDelta) }
-func RLEDecompress16(src, dest []byte, rowDelta int) bool { return RLEDecompress(Pixel16, src, dest, rowDelta) }
-func RLEDecompress24(src, dest []byte, rowDelta int) bool { return RLEDecompress(Pixel24, src, dest, rowDelta) }
-func RLEDecompress32(src, dest []byte, rowDelta int) bool { return RLEDecompress(Pixel32, src, dest, rowDelta) }
+func RLEDecompress8(src, dest []byte, rowDelta int) bool {
+	return RLEDecompress(Pixel8, src, dest, rowDelta)
+}
+func RLEDecompress15(src, dest []byte, rowDelta int) bool {
+	return RLEDecompress(Pixel15, src, dest, rowDelta)
+}
+func RLEDecompress16(src, dest []byte, rowDelta int) bool {
+	return RLEDecompress(Pixel16, src, dest, rowDelta)
+}
+func RLEDecompress24(src, dest []byte, rowDelta int) bool {
+	return RLEDecompress(Pixel24, src, dest, rowDelta)
+}
+func RLEDecompress32(src, dest []byte, rowDelta int) bool {
+	return RLEDecompress(Pixel32, src, dest, rowDelta)
+}

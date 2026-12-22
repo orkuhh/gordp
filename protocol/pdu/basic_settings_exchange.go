@@ -277,7 +277,7 @@ const (
 func (data ClientSecurityData) Serialize() []byte {
 	const dataLen uint16 = 12
 
-	buf := bytes.NewBuffer(make([]byte, 0, 6))
+	buf := bytes.NewBuffer(make([]byte, 0, 12))
 
 	_ = binary.Write(buf, binary.LittleEndian, uint16(0xC002)) // header type CS_SECURITY
 	_ = binary.Write(buf, binary.LittleEndian, dataLen)        // packet size
@@ -359,7 +359,7 @@ func (data ClientNetworkData) Serialize() []byte {
 	pktSize := uint16(headerLen + chBuf.Len())                 // #nosec G115
 	_ = binary.Write(buf, binary.LittleEndian, pktSize)
 
-	_ = binary.Write(buf, binary.LittleEndian, data.ChannelCount)
+	_ = binary.Write(buf, binary.LittleEndian, uint32(len(data.ChannelDefArray))) // #nosec G115
 
 	buf.Write(chBuf.Bytes())
 
@@ -385,14 +385,21 @@ func (d ClientClusterData) Serialize() []byte {
 func (ud ClientUserDataSet) Serialize() []byte {
 	buf := new(bytes.Buffer)
 
-	buf.Write(ud.ClientCoreData.Serialize())
+	if ud.ClientCoreData != nil {
+		buf.Write(ud.ClientCoreData.Serialize())
+	}
 
 	if ud.ClientClusterData != nil {
 		buf.Write(ud.ClientClusterData.Serialize())
 	}
 
-	buf.Write(ud.ClientSecurityData.Serialize())
-	buf.Write(ud.ClientNetworkData.Serialize())
+	if ud.ClientSecurityData != nil {
+		buf.Write(ud.ClientSecurityData.Serialize())
+	}
+
+	if ud.ClientNetworkData != nil {
+		buf.Write(ud.ClientNetworkData.Serialize())
+	}
 
 	return buf.Bytes()
 }
@@ -411,11 +418,15 @@ type ServerCoreData struct {
 func (d *ServerCoreData) Deserialize(wire io.Reader) error {
 	var err error
 
+	if d.DataLen < 4 {
+		return fmt.Errorf("invalid server core data length: %d", d.DataLen)
+	}
+
 	if err = binary.Read(wire, binary.LittleEndian, &d.Version); err != nil {
 		return err
 	}
 
-	if d.DataLen == 4 {
+	if d.DataLen < 8 {
 		return nil
 	}
 
@@ -423,7 +434,7 @@ func (d *ServerCoreData) Deserialize(wire io.Reader) error {
 		return err
 	}
 
-	if d.DataLen == 8 {
+	if d.DataLen < 12 {
 		return nil
 	}
 
@@ -458,6 +469,10 @@ func (d *ServerNetworkData) Deserialize(wire io.Reader) error {
 		return nil
 	}
 
+	if r, ok := wire.(*bytes.Reader); ok && int(d.ChannelCount) > r.Len()/2 {
+		return fmt.Errorf("server network data channel count %d exceeds remaining %d bytes", d.ChannelCount, r.Len())
+	}
+
 	d.ChannelIdArray = make([]uint16, d.ChannelCount)
 
 	if err = binary.Read(wire, binary.LittleEndian, &d.ChannelIdArray); err != nil {
@@ -470,7 +485,7 @@ func (d *ServerNetworkData) Deserialize(wire io.Reader) error {
 
 	padding := make([]byte, 2)
 
-	if _, err = wire.Read(padding); err != nil {
+	if _, err = io.ReadFull(wire, padding); err != nil {
 		return err
 	}
 
@@ -493,11 +508,10 @@ func (ud *ServerUserData) Deserialize(wire io.Reader) error {
 
 	for {
 		err = binary.Read(wire, binary.LittleEndian, &dataType)
-		switch err {
-		case nil: // pass
-		case io.EOF:
+		if errors.Is(err, io.EOF) {
 			return nil
-		default:
+		}
+		if err != nil {
 			return err
 		}
 
@@ -512,21 +526,27 @@ func (ud *ServerUserData) Deserialize(wire io.Reader) error {
 
 		switch dataType {
 		case 0x0C01:
+			block := make([]byte, dataLen)
+			if _, err = io.ReadFull(wire, block); err != nil {
+				return err
+			}
 			ud.ServerCoreData = &ServerCoreData{DataLen: dataLen}
-			if err = ud.ServerCoreData.Deserialize(wire); err != nil {
+			if err = ud.ServerCoreData.Deserialize(bytes.NewReader(block)); err != nil {
 				return err
 			}
 		case 0x0C03:
-			ud.ServerNetworkData = &ServerNetworkData{}
-			if err = ud.ServerNetworkData.Deserialize(wire); err != nil {
+			block := make([]byte, dataLen)
+			if _, err = io.ReadFull(wire, block); err != nil {
 				return err
 			}
-		case 0x0C02, 0x0C04, 0x0C08:
-			if _, err = io.CopyN(io.Discard, wire, int64(dataLen)); err != nil {
+			ud.ServerNetworkData = &ServerNetworkData{}
+			if err = ud.ServerNetworkData.Deserialize(bytes.NewReader(block)); err != nil {
 				return err
 			}
 		default:
-			return errors.New("unknown header type")
+			if _, err = io.CopyN(io.Discard, wire, int64(dataLen)); err != nil {
+				return err
+			}
 		}
 	}
 }

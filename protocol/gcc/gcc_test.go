@@ -21,11 +21,28 @@ func TestConferenceCreateRoundtrip(t *testing.T) {
 			t.Fatalf("Deserialize(%x) expected error", bad)
 		}
 	}
+
+	// Declared connectDataLen exceeding remaining bytes must fail.
+	oversized := buildValidGCCResponse()
+	oversized[7] = 0x20
+	if err := (&ConferenceCreateResponse{}).Deserialize(bytes.NewReader(oversized)); err == nil {
+		t.Fatal("Deserialize accepted connectDataLen exceeding remaining bytes")
+	}
+	// Declared userDataLen exceeding remaining bytes must fail.
+	oversizedUD := buildValidGCCResponse()
+	oversizedUD[len(oversizedUD)-1] = 0x10
+	if err := (&ConferenceCreateResponse{}).Deserialize(bytes.NewReader(oversizedUD)); err == nil {
+		t.Fatal("Deserialize accepted userDataLen exceeding remaining bytes")
+	}
+	// Request exceeding PER unfragmented length returns nil.
+	if got := NewConferenceCreateRequest(make([]byte, 0x3fff)).Serialize(); got != nil {
+		t.Fatalf("expected nil for oversized ConferenceCreateRequest, got %d bytes", len(got))
+	}
 }
 
 func buildValidGCCResponse() []byte {
 	var buf bytes.Buffer
-	buf.Write([]byte{0x00, 0x05, 0x00, 20, 124, 0, 1, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00})
+	buf.Write([]byte{0x00, 0x05, 0x00, 20, 124, 0, 1, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00})
 	buf.Write([]byte{'M', 'c', 'D', 'n', 0x00})
 	return buf.Bytes()
 }

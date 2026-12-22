@@ -11,6 +11,11 @@ var debugEnabled = strings.EqualFold(os.Getenv("GORDP_DEBUG"), "debug") || os.Ge
 
 var std = log.New(os.Stderr, "", log.LstdFlags|log.LUTC)
 
+// DebugEnabled reports whether RDP debug logging is enabled.
+func DebugEnabled() bool {
+	return debugEnabled
+}
+
 // Debug logs a debug message when RDP debug logging is enabled.
 func Debug(format string, args ...any) {
 	if debugEnabled {

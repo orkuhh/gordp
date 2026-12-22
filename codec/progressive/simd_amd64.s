@@ -45,9 +45,13 @@ TEXT ·idwtVerticalExMidAVX2(SB), NOSPLIT, $0-48
 	MOVQ l+0(FP), SI
 	MOVQ h+8(FP), DX
 	MOVQ out+16(FP), DI
-	MOVQ nH+24(FP), CX
-	MOVQ step+32(FP), R8
-	MOVQ vecCols+40(FP), R15
+	MOVQ  nH+24(FP), CX
+	TESTQ CX, CX
+	JLE   idwtVExDone
+	MOVQ  step+32(FP), R8
+	MOVQ  vecCols+40(FP), R15
+	TESTQ R15, R15
+	JLE   idwtVExDone
 
 	SHLQ $1, R8  // R8  = step in bytes
 	SHLQ $1, R15 // R15 = vecCols in bytes (multiple of 32)
@@ -148,6 +152,7 @@ midColLoop:
 
 done:
 	VZEROUPPER
+idwtVExDone:
 	RET
 
 // func idwtHorizExAVX2(low, high, dst *int16, rows, nL, nH int)
@@ -161,9 +166,18 @@ TEXT ·idwtHorizExAVX2(SB), NOSPLIT, $0-48
 	MOVQ low+0(FP), SI
 	MOVQ high+8(FP), DX
 	MOVQ dst+16(FP), DI
-	MOVQ rows+24(FP), CX
-	MOVQ nH+40(FP), AX
+	MOVQ  rows+24(FP), CX
+	TESTQ CX, CX
+	JLE   exHorizDone
+	MOVQ  nH+40(FP), AX
+	CMPQ  AX, $31
+	JE    exHorizValid
+	CMPQ  AX, $16
+	JE    exHorizValid
+	CMPQ  AX, $8
+	JNE   exHorizDone
 
+exHorizValid:
 	VPBROADCASTD ·cNeg32768(SB), Y14
 	VPBROADCASTD ·cPos32767(SB), Y15
 	VMOVDQU      ·permHPrev(SB), Y13
@@ -491,6 +505,7 @@ exHoriz31Loop:
 	DECQ CX
 	JNZ  exHoriz31Loop
 	VZEROUPPER
+exHorizDone:
 	RET
 
 // func extractSignsAVX2(src *int16, dst *byte, n int)
@@ -500,6 +515,8 @@ TEXT ·extractSignsAVX2(SB), NOSPLIT, $0-24
 	MOVQ src+0(FP), SI
 	MOVQ dst+8(FP), DI
 	MOVQ n+16(FP), CX
+	CMPQ CX, $32
+	JL   signsDone
 
 	SHRQ         $5, CX // 32 int16s -> 32 bytes per iter
 	VPXOR        Y13, Y13, Y13
@@ -528,6 +545,7 @@ loopSigns:
 	JNZ       loopSigns
 
 	VZEROUPPER
+signsDone:
 	RET
 
 // func shlInt16AVX2(buf *int16, n16 int, shift uint64)
@@ -535,6 +553,8 @@ loopSigns:
 TEXT ·shlInt16AVX2(SB), NOSPLIT, $0-24
 	MOVQ  buf+0(FP), DI
 	MOVQ  n16+8(FP), CX
+	TESTQ CX, CX
+	JLE   shlRet
 	VMOVQ shift+16(FP), X4
 
 	CMPQ CX, $4
@@ -571,6 +591,7 @@ shlLoop1:
 
 shlDone:
 	VZEROUPPER
+shlRet:
 	RET
 
 // func addSaturateInt16AVX2(buf, cur *int16, n int)
@@ -580,6 +601,8 @@ TEXT ·addSaturateInt16AVX2(SB), NOSPLIT, $0-24
 	MOVQ buf+0(FP), SI
 	MOVQ cur+8(FP), DI
 	MOVQ n+16(FP), CX
+	CMPQ CX, $64
+	JL   satAddDone
 
 	SHRQ $6, CX // 64 int16s (128 bytes) per iter
 loopSatAdd:
@@ -605,4 +628,5 @@ loopSatAdd:
 	JNZ     loopSatAdd
 
 	VZEROUPPER
+satAddDone:
 	RET

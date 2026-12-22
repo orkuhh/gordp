@@ -16,7 +16,7 @@ type Protocol struct {
 	conn  io.ReadWriteCloser
 	rxHdr [headerLen]byte
 	rxBuf []byte
-	rx    bytes.Buffer
+	rx    bytes.Reader
 
 	txMu  sync.Mutex
 	txBuf []byte

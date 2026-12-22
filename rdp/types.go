@@ -1,5 +1,3 @@
-// Package rdp provides an RDP client implementation for connecting to
-// Windows Remote Desktop servers.
 package rdp
 
 import (

@@ -154,7 +154,7 @@ func makeBenchPlanarTextRGBA(rng *rand.Rand, w, h int) []byte {
 	// Simulate IDE/terminal text: dark background, periodic horizontal code lines,
 	// high vertical scanline similarity (delta=0 runs) between repeated rows.
 	for y := range h {
-		inTextBand := (y % 20) >= 4 && (y % 20) <= 16
+		inTextBand := (y%20) >= 4 && (y%20) <= 16
 		for x := range w {
 			o := (y*w + x) * 4
 			if inTextBand && x >= 60 && x < w-80 && ((x/8+y/20)%7 != 0) && ((x+y)%5 == 0) {
