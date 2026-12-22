@@ -265,6 +265,7 @@ type Security struct {
 	verifyKey  []byte
 	seqNum     uint32
 	recvSeqNum uint32
+	recvFailed bool
 }
 
 // GetAuthenticateMessage processes challenge and returns Type 3 message and security context
@@ -491,6 +492,9 @@ func (s *Security) GssEncrypt(data []byte) []byte {
 // GssDecrypt decrypts data using NTLM unseal
 // Input format: Version(4) + Checksum(8) + SeqNum(4) + EncryptedData
 func (s *Security) GssDecrypt(data []byte) []byte {
+	if s.recvFailed {
+		return nil
+	}
 	if len(data) < 16 {
 		return nil
 	}
@@ -526,7 +530,8 @@ func (s *Security) GssDecrypt(data []byte) []byte {
 
 	// Compare checksums (constant-time comparison to prevent timing attacks)
 	if !hmac.Equal(receivedChecksum, expectedChecksum) {
-		return nil // Checksum verification failed
+		s.recvFailed = true
+		return nil // Checksum verification failed; RC4 keystream is now desynchronized
 	}
 
 	s.recvSeqNum++

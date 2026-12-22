@@ -188,10 +188,10 @@ func TestAudioHandler_HandleChannelData_ServerFormats(t *testing.T) {
 	// Build a valid server formats message with at least one format
 	// Channel PDU header: length (4) + flags (4) + RDPSND header (4) + body
 	channelData := []byte{
-		// Channel header: totalLength=48, flags=0x03 (first+last)
-		0x30, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=44
-		0x07, 0x00, 0x2C, 0x00,
+		// Channel header: totalLength=42, flags=0x03 (first+last)
+		0x2A, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=38
+		0x07, 0x00, 0x26, 0x00,
 		// ServerFormats: dwFlags=0, dwVolume=0xFFFFFFFF, dwPitch=0, wDGramPort=0, wNumberOfFormats=1, cLastBlockConfirmed=0, wVersion=6, bPad=0
 		0x00, 0x00, 0x00, 0x00,
 		0xFF, 0xFF, 0xFF, 0xFF,
@@ -348,10 +348,10 @@ func TestAudioHandler_HandleChannelData_ServerFormats_MP3Only(t *testing.T) {
 
 	// Build a server formats message with only MP3 format
 	channelData := []byte{
-		// Channel header: totalLength=48, flags=0x03 (first+last)
-		0x30, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=44
-		0x07, 0x00, 0x2C, 0x00,
+		// Channel header: totalLength=42, flags=0x03 (first+last)
+		0x2A, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=38
+		0x07, 0x00, 0x26, 0x00,
 		// ServerFormats: dwFlags=0, dwVolume=0xFFFFFFFF, dwPitch=0, wDGramPort=0, wNumberOfFormats=1, cLastBlockConfirmed=0, wVersion=6, bPad=0
 		0x00, 0x00, 0x00, 0x00,
 		0xFF, 0xFF, 0xFF, 0xFF,
@@ -396,10 +396,10 @@ func TestAudioHandler_HandleChannelData_ServerFormats_PCMPreferredOverMP3(t *tes
 
 	// Build a server formats message with both MP3 and PCM (MP3 first)
 	channelData := []byte{
-		// Channel header: totalLength=66, flags=0x03 (first+last)
-		0x42, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=62
-		0x07, 0x00, 0x3E, 0x00,
+		// Channel header: totalLength=60, flags=0x03 (first+last)
+		0x3C, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=56
+		0x07, 0x00, 0x38, 0x00,
 		// ServerFormats header
 		0x00, 0x00, 0x00, 0x00, // dwFlags=0
 		0xFF, 0xFF, 0xFF, 0xFF, // dwVolume
@@ -446,10 +446,10 @@ func TestAudioHandler_HandleChannelData_ServerFormats_NoSupportedFormats(t *test
 
 	// Build a server formats message with only unsupported formats (ADPCM)
 	channelData := []byte{
-		// Channel header: totalLength=48, flags=0x03 (first+last)
-		0x30, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=44
-		0x07, 0x00, 0x2C, 0x00,
+		// Channel header: totalLength=42, flags=0x03 (first+last)
+		0x2A, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+		// RDPSND header: msgType=0x07 (SND_FORMATS), reserved=0, bodySize=38
+		0x07, 0x00, 0x26, 0x00,
 		// ServerFormats header
 		0x00, 0x00, 0x00, 0x00,
 		0xFF, 0xFF, 0xFF, 0xFF,

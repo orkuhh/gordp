@@ -242,8 +242,8 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 				return nil, fmt.Errorf("credssp: invalid pubKeyAuth: %w", err)
 			}
 			req.PubKeyAuth = inner
-		case 4: // errorCode (version 3+)
-			code, err := parseUint32Strict(value)
+		case 4: // errorCode (version 3+, signed NTSTATUS or unsigned uint32)
+			code, err := parseNTStatusStrict(value)
 			if err != nil {
 				return nil, fmt.Errorf("credssp: invalid errorCode: %w", err)
 			}
@@ -469,6 +469,37 @@ func parseUint32Strict(data []byte) (uint32, error) {
 		result = (result << 8) | uint64(b)
 	}
 	return uint32(result), nil // #nosec G115 -- checked <= 4 non-zero bytes above
+}
+
+// parseNTStatusStrict parses a CredSSP errorCode (NTSTATUS / LONG) from DER.
+// Per [MS-CSSP] 2.2.1, servers may encode negative NTSTATUS values (high bit
+// set) either as canonical 1..4-byte signed DER INTEGERs or as canonical
+// 5-byte unsigned DER INTEGERs with a leading 0x00 byte.
+func parseNTStatusStrict(data []byte) (uint32, error) {
+	tag, value, step, err := parseTagExact(data)
+	if err != nil {
+		return 0, err
+	}
+	if step != len(data) || tag != 0x02 || len(value) == 0 || len(value) > 5 {
+		return 0, errors.New("DER: invalid INTEGER")
+	}
+	if err := validateCanonicalDERInteger(value); err != nil {
+		return 0, err
+	}
+	if len(value) <= 4 {
+		var signed int32
+		if value[0]&0x80 != 0 {
+			signed = -1
+		}
+		for _, b := range value {
+			signed = (signed << 8) | int32(b)
+		}
+		return uint32(signed), nil // #nosec G115 -- intentional NTSTATUS two's complement bit-cast
+	}
+	if value[0] != 0x00 || value[1]&0x80 == 0 {
+		return 0, errors.New("DER: INTEGER overflows NTSTATUS")
+	}
+	return uint32(value[1])<<24 | uint32(value[2])<<16 | uint32(value[3])<<8 | uint32(value[4]), nil
 }
 
 func parseOctetStringStrict(data []byte) ([]byte, error) {

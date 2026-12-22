@@ -253,11 +253,6 @@ func readTSRequestError(r io.Reader) error {
 // startTLSForNLA establishes TLS connection for NLA
 func (c *Client) startTLSForNLA() error {
 	insecureSkipVerify := c.skipTLSValidation
-	serverName := c.tlsServerName
-
-	if serverName == "" {
-		serverName = c.getServerName()
-	}
 
 	customVerify := c.opts.verifyCert != nil
 	if customVerify {
@@ -277,23 +272,7 @@ func (c *Client) startTLSForNLA() error {
 		InsecureSkipVerify: insecureSkipVerify, // #nosec G402 -- RDP servers commonly use self-signed certificates
 		MinVersion:         minVersion,
 		MaxVersion:         tls.VersionTLS12,
-		ServerName:         serverName,
-	}
-
-	if tlsConfig.ServerName == "" {
-		if host := strings.TrimSpace(c.dialHost); host != "" {
-			tlsConfig.ServerName = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-		}
-		if tlsConfig.ServerName == "" {
-			if remote := rawConn.RemoteAddr(); remote != nil {
-				if host, _, err := net.SplitHostPort(remote.String()); err == nil && host != "" {
-					tlsConfig.ServerName = host
-				}
-			}
-		}
-		if tlsConfig.ServerName == "" {
-			tlsConfig.ServerName = "rdp-server"
-		}
+		ServerName:         c.resolveTLSServerName(rawConn, insecureSkipVerify || customVerify),
 	}
 
 	if customVerify {

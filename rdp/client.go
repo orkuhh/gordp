@@ -227,16 +227,15 @@ func (c *Client) DesktopSize() (int, int) {
 // This adds the DRDYNVC channel which is required for display control.
 func (c *Client) EnableDisplayControl() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, ch := range c.channels {
 		if ch == "drdynvc" {
-			c.mu.Unlock()
 			return
 		}
 	}
 	dc := NewDisplayControlHandler(c)
 	c.displayControl = dc
-	c.mu.Unlock()
-	c.AddChannel("drdynvc", func(data []byte) {
+	c.addChannelLocked("drdynvc", func(data []byte) {
 		if err := dc.HandleDRDYNVC(data); err != nil {
 			logging.Debug("DRDYNVC: %v", err)
 		}

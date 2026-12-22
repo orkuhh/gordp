@@ -176,4 +176,38 @@ func TestChannelDefragmenter(t *testing.T) {
 	}); ok || out != nil {
 		t.Fatal("accepted fragments shorter than totalLen")
 	}
+
+	// Single-chunk complete PDU with declared Length > len(Data) is rejected
+	// and resets stale partial state.
+	d.Process(&ChannelChunk{
+		Header: ChannelPDUHeader{Length: 10, Flags: ChannelFlagFirst},
+		Data:   []byte("1234"),
+	})
+	if out, ok := d.Process(&ChannelChunk{
+		Header: ChannelPDUHeader{Length: 10, Flags: ChannelFlagFirst | ChannelFlagLast},
+		Data:   []byte("short"),
+	}); ok || out != nil {
+		t.Fatalf("accepted truncated complete chunk, got (%q, %v)", out, ok)
+	}
+	if d.buffer.Len() != 0 || d.receiving {
+		t.Fatalf("expected state reset after truncated complete chunk, len=%d receiving=%v", d.buffer.Len(), d.receiving)
+	}
+
+	// Single-chunk complete PDU with trailing padding is sliced to declared Length.
+	out, ok = d.Process(&ChannelChunk{
+		Header: ChannelPDUHeader{Length: 2, Flags: ChannelFlagFirst | ChannelFlagLast},
+		Data:   []byte("ok\xde\xad"),
+	})
+	if !ok || string(out) != "ok" {
+		t.Fatalf("padded complete chunk = (%q, %v), want (\"ok\", true)", out, ok)
+	}
+
+	// Single-chunk complete PDU with Length == 0 and empty payload succeeds.
+	out, ok = d.Process(&ChannelChunk{
+		Header: ChannelPDUHeader{Length: 0, Flags: ChannelFlagFirst | ChannelFlagLast},
+		Data:   nil,
+	})
+	if !ok || len(out) != 0 {
+		t.Fatalf("empty complete chunk = (%q, %v), want (\"\", true)", out, ok)
+	}
 }

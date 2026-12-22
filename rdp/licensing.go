@@ -66,6 +66,9 @@ const (
 	certChainVersion1 = 0x00000001
 	certChainVersion2 = 0x00000002
 	rsaMagic          = 0x31415352 // "RSA1"
+
+	minLicensingRSABits = 512
+	maxLicensingRSABits = 16384
 )
 
 // maxLicensingPDUs bounds the exchange, which takes four messages at most.
@@ -432,10 +435,27 @@ func parseServerCertificate(cert []byte) (*rsa.PublicKey, error) {
 		if !ok {
 			return nil, errors.New("the server's licensing certificate has no RSA key")
 		}
+		if err := validateLicensingRSAKey(pub); err != nil {
+			return nil, err
+		}
 		return pub, nil
 	default:
 		return nil, fmt.Errorf("unknown certificate version 0x%08X", version)
 	}
+}
+
+func validateLicensingRSAKey(pub *rsa.PublicKey) error {
+	if pub == nil || pub.N == nil || pub.N.Sign() <= 0 {
+		return errors.New("bad RSA modulus")
+	}
+	bits := pub.N.BitLen()
+	if bits < minLicensingRSABits || bits > maxLicensingRSABits {
+		return fmt.Errorf("bad RSA modulus length: %d bits", bits)
+	}
+	if pub.E < 3 || pub.E%2 == 0 {
+		return errors.New("bad RSA public exponent")
+	}
+	return nil
 }
 
 // parseRSAPublicKeyBlob reads an RSA_PUBLIC_KEY (MS-RDPBCGR 2.2.1.4.3.1.1.1),
@@ -447,21 +467,22 @@ func parseRSAPublicKeyBlob(b []byte) (*rsa.PublicKey, error) {
 	keyLen := binary.LittleEndian.Uint32(b[4:])
 	bitLen := binary.LittleEndian.Uint32(b[8:])
 	exp := binary.LittleEndian.Uint32(b[16:])
-	if bitLen == 0 || bitLen%8 != 0 {
+	if bitLen == 0 || bitLen > maxLicensingRSABits || bitLen%8 != 0 {
 		return nil, errors.New("bad RSA public key length")
 	}
 	modLen := uint64(bitLen / 8)
 	if uint64(keyLen) < modLen || uint64(len(b)-20) < modLen {
 		return nil, errors.New("bad RSA public key length")
 	}
-	if exp < 3 || exp%2 == 0 || uint64(exp) > math.MaxInt {
+	if uint64(exp) > math.MaxInt {
 		return nil, errors.New("bad RSA public exponent")
 	}
 	n := new(big.Int).SetBytes(reverse(b[20 : 20+int(modLen)]))
-	if n.Sign() <= 0 || n.BitLen() < 512 {
-		return nil, errors.New("bad RSA modulus")
+	pub := &rsa.PublicKey{N: n, E: int(exp)}
+	if err := validateLicensingRSAKey(pub); err != nil {
+		return nil, err
 	}
-	return &rsa.PublicKey{N: n, E: int(exp)}, nil
+	return pub, nil
 }
 
 // rsaEncryptLE encrypts data, little-endian, with raw RSA, as RDP encrypts

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -53,7 +54,6 @@ func wrapReadBuffer(conn net.Conn) net.Conn {
 // StartTLS upgrades the connection to TLS for RDP security.
 func (c *Client) StartTLS() error {
 	insecureSkipVerify := c.skipTLSValidation
-	serverName := c.tlsServerName
 	minTLSVersion := "1.2" // default
 
 	// The app's own certificate check replaces chain validation (most RDP
@@ -64,22 +64,10 @@ func (c *Client) StartTLS() error {
 		insecureSkipVerify = false
 	}
 
-	if serverName == "" {
-		serverName = c.getServerName()
-	}
-
 	// Enforce TLS >= 1.2 strictly even when custom TOFU verification or
 	// skipTLSValidation is active (never fall back to TLS 1.0/1.1).
 	if insecureSkipVerify {
 		logging.Warn("TLS certificate validation disabled - connection vulnerable to MITM attacks")
-	}
-
-	// Create TLS configuration with improved error handling
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: insecureSkipVerify, // #nosec G402 -- RDP servers commonly use self-signed certificates
-		MinVersion:         c.getMinTLSVersion(minTLSVersion),
-		MaxVersion:         tls.VersionTLS13,
-		ServerName:         serverName,
 	}
 
 	rawConn, closed := c.currentConn()
@@ -87,21 +75,12 @@ func (c *Client) StartTLS() error {
 		return net.ErrClosed
 	}
 
-	// When skipping validation or using custom verification, ensure we still set an SNI value
-	if (tlsConfig.InsecureSkipVerify || customVerify) && tlsConfig.ServerName == "" {
-		if host := strings.TrimSpace(c.dialHost); host != "" {
-			tlsConfig.ServerName = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-		}
-		if tlsConfig.ServerName == "" {
-			if remote := rawConn.RemoteAddr(); remote != nil {
-				if host, _, err := net.SplitHostPort(remote.String()); err == nil && host != "" {
-					tlsConfig.ServerName = host
-				}
-			}
-		}
-		if tlsConfig.ServerName == "" {
-			tlsConfig.ServerName = "rdp-server"
-		}
+	// Create TLS configuration with improved error handling
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: insecureSkipVerify, // #nosec G402 -- RDP servers commonly use self-signed certificates
+		MinVersion:         c.getMinTLSVersion(minTLSVersion),
+		MaxVersion:         tls.VersionTLS13,
+		ServerName:         c.resolveTLSServerName(rawConn, insecureSkipVerify || customVerify),
 	}
 
 	// When skipping validation or using custom verification, allow Go's standard TLS 1.2+ cipher list for compatibility
@@ -180,13 +159,49 @@ func (c *Client) getServerName() string {
 	if host == "" {
 		return ""
 	}
-	if net.ParseIP(host) != nil {
+	if _, err := netip.ParseAddr(host); err == nil {
 		return ""
 	}
 	if len(host) > 253 { // Maximum hostname length
 		return ""
 	}
 	return host
+}
+
+// resolveTLSServerName returns the effective tls.Config.ServerName shared by
+// StartTLS and startTLSForNLA. Strict CA mode passes IP literals (without zone)
+// for IP SAN verification and never fabricates a synthetic "rdp-server" name.
+func (c *Client) resolveTLSServerName(rawConn net.Conn, allowSynthetic bool) string {
+	if c.tlsServerName != "" {
+		return c.tlsServerName
+	}
+	if serverName := c.getServerName(); serverName != "" {
+		return serverName
+	}
+	if host := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(c.dialHost), "]"), "["); host != "" {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addr.WithZone("").String()
+		}
+		if allowSynthetic {
+			return host
+		}
+	}
+	if rawConn != nil {
+		if remote := rawConn.RemoteAddr(); remote != nil {
+			if host, _, err := net.SplitHostPort(remote.String()); err == nil && host != "" {
+				if addr, err := netip.ParseAddr(host); err == nil {
+					return addr.WithZone("").String()
+				}
+				if allowSynthetic {
+					return host
+				}
+			}
+		}
+	}
+	if allowSynthetic {
+		return "rdp-server"
+	}
+	return ""
 }
 
 func (c *Client) getMinTLSVersion(version string) uint16 {

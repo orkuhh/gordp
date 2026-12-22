@@ -50,6 +50,10 @@ type staticChannel struct {
 func (c *Client) AddChannel(name string, handle func(data []byte)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.addChannelLocked(name, handle)
+}
+
+func (c *Client) addChannelLocked(name string, handle func(data []byte)) {
 	if c.staticChannels == nil {
 		c.staticChannels = map[string]*staticChannel{}
 	}
@@ -248,9 +252,14 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 		logging.Debug("Virtual channel %s: ignoring orphan chunk (flags=%#x)", ch.name, flags)
 		return true, nil
 	}
-	if len(ch.buf)+len(chunk) > maxDynamicMessage {
+	const maxChannelChunkPadding = 4096
+	bufLimit := maxDynamicMessage
+	if ch.total > 0 {
+		bufLimit = min(ch.total+maxChannelChunkPadding, maxDynamicMessage)
+	}
+	if uint64(len(ch.buf))+uint64(len(chunk)) > uint64(bufLimit) {
 		ch.buf, ch.total, ch.active = nil, 0, false
-		return true, fmt.Errorf("channel %s: reassembled PDU exceeds %d bytes", ch.name, maxDynamicMessage)
+		return true, fmt.Errorf("channel %s: reassembled PDU exceeds limit %d bytes", ch.name, bufLimit)
 	}
 	ch.buf = append(ch.buf, chunk...)
 	if flags&ChannelFlagLast != 0 {

@@ -82,6 +82,62 @@ func TestParseDERIntegerStrictAndCanonical(t *testing.T) {
 	}
 }
 
+func TestParseNTStatusAndDecodeTSRequestErrorCode(t *testing.T) {
+	valid := []struct {
+		name string
+		raw  []byte
+		want uint32
+	}{
+		{"zero", []byte{0x02, 0x01, 0x00}, 0x00000000},
+		{"positive_small", []byte{0x02, 0x01, 0x07}, 0x00000007},
+		{"signed_neg_one", []byte{0x02, 0x01, 0xFF}, 0xFFFFFFFF},
+		{"signed_4byte_logon_failure", []byte{0x02, 0x04, 0xC0, 0x00, 0x00, 0x6D}, 0xC000006D},
+		{"signed_4byte_sec_e_logon_denied", []byte{0x02, 0x04, 0x80, 0x09, 0x03, 0x0C}, 0x8009030C},
+		{"unsigned_5byte_logon_failure", []byte{0x02, 0x05, 0x00, 0xC0, 0x00, 0x00, 0x6D}, 0xC000006D},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseNTStatusStrict(tc.raw)
+			if err != nil || got != tc.want {
+				t.Fatalf("parseNTStatusStrict(%x) = (0x%08x, %v), want (0x%08x, nil)", tc.raw, got, err, tc.want)
+			}
+			inner := append(encodeContextTag(0, encodeInteger(6)), encodeContextTag(4, tc.raw)...)
+			req, err := DecodeTSRequest(encodeSequence(inner))
+			if err != nil {
+				t.Fatalf("DecodeTSRequest(%s): %v", tc.name, err)
+			}
+			if req.ErrorCode != tc.want {
+				t.Fatalf("req.ErrorCode = 0x%08x, want 0x%08x", req.ErrorCode, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", []byte{0x02, 0x00}},
+		{"wrong_tag", []byte{0x04, 0x04, 0xC0, 0x00, 0x00, 0x6D}},
+		{"redundant_zero", []byte{0x02, 0x02, 0x00, 0x01}},
+		{"redundant_ff", []byte{0x02, 0x02, 0xFF, 0xFF}},
+		{"non_canonical_5byte_zero", []byte{0x02, 0x05, 0x00, 0x7F, 0xFF, 0xFF, 0xFF}},
+		{"nonzero_5byte_prefix", []byte{0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00}},
+		{"negative_5byte", []byte{0x02, 0x05, 0xFF, 0x80, 0x00, 0x00, 0x00}},
+		{"oversized_6byte", []byte{0x02, 0x06, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x6D}},
+	}
+	for _, tc := range invalid {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := parseNTStatusStrict(tc.raw); err == nil {
+				t.Fatalf("parseNTStatusStrict(%x) succeeded, want error", tc.raw)
+			}
+			inner := append(encodeContextTag(0, encodeInteger(6)), encodeContextTag(4, tc.raw)...)
+			if _, err := DecodeTSRequest(encodeSequence(inner)); err == nil {
+				t.Fatalf("DecodeTSRequest(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
 func TestParseTagExactCanonicalAndEOF(t *testing.T) {
 	nonCanonical := [][]byte{
 		{0x04, 0x81, 0x05, 1, 2, 3, 4, 5}, // long form for length < 128
@@ -279,14 +335,26 @@ func TestGssDecryptSequenceVerification(t *testing.T) {
 		t.Fatalf("recvSeqNum = %d after tok1, want 2", receiver.recvSeqNum)
 	}
 
-	// Tampered checksum must fail and not increment recvSeqNum.
+	// Tampered checksum must fail, not increment recvSeqNum, and poison the
+	// receive context so subsequent calls fail closed.
 	tok2 := sender.GssEncrypt([]byte("third"))
-	tok2[4] ^= 0x01
-	if got := receiver.GssDecrypt(tok2); got != nil {
-		t.Fatalf("tampered GssDecrypt(tok2) = %q, want nil", got)
+	tok2Tampered := append([]byte(nil), tok2...)
+	tok2Tampered[4] ^= 0x01
+	if got := receiver.GssDecrypt(tok2Tampered); got != nil {
+		t.Fatalf("tampered GssDecrypt(tok2Tampered) = %q, want nil", got)
 	}
 	if receiver.recvSeqNum != 2 {
 		t.Fatalf("recvSeqNum = %d after tampered tok2, want 2", receiver.recvSeqNum)
+	}
+	if !receiver.recvFailed {
+		t.Fatal("expected recvFailed=true after MAC failure")
+	}
+	if got := receiver.GssDecrypt(tok2); got != nil {
+		t.Fatalf("GssDecrypt(tok2) after MAC failure = %q, want nil", got)
+	}
+	tok3 := sender.GssEncrypt([]byte("fourth"))
+	if got := receiver.GssDecrypt(tok3); got != nil {
+		t.Fatalf("GssDecrypt(tok3) after MAC failure = %q, want nil", got)
 	}
 }
 

@@ -3,6 +3,7 @@ package rdp
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -106,11 +107,13 @@ func (h *AudioHandler) GetSelectedFormat() *audio.AudioFormat {
 	// Prefer clientFormats (correct for FormatNo lookup after format exchange)
 	if h.selectedFormat >= 0 && h.selectedFormat < len(h.clientFormats) {
 		f := h.clientFormats[h.selectedFormat]
+		f.ExtraData = slices.Clone(f.ExtraData)
 		return &f
 	}
 	// Fall back to serverFormats (before format exchange completes)
 	if h.selectedFormat >= 0 && h.selectedFormat < len(h.serverFormats) {
 		f := h.serverFormats[h.selectedFormat]
+		f.ExtraData = slices.Clone(f.ExtraData)
 		return &f
 	}
 	return nil
@@ -286,14 +289,11 @@ func (h *AudioHandler) handleServerFormats(body []byte) error {
 	logging.Info("Audio: Selected format %d: %s", selectedIndex, serverFormats.Formats[selectedIndex].String())
 
 	// Send client response with supported formats
-	return h.sendClientFormats(serverFormats.Formats, serverFormats.Version)
+	return h.sendClientFormats(serverFormats.Formats, serverFormats.Version, preferPCM)
 }
 
 // sendClientFormats sends SNDC_FORMATS response to server
-func (h *AudioHandler) sendClientFormats(formats []audio.AudioFormat, version uint16) error {
-	h.mu.RLock()
-	preferPCM := h.preferPCM
-	h.mu.RUnlock()
+func (h *AudioHandler) sendClientFormats(formats []audio.AudioFormat, version uint16, preferPCM bool) error {
 
 	// Echo back the formats we take: with PCM preferred, PCM alone, which
 	// a client plays without a decoder, 16-bit stereo 44.1 kHz first; else

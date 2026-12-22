@@ -82,6 +82,12 @@ func (d *ChannelDefragmenter) Process(chunk *ChannelChunk) ([]byte, bool) {
 		d.buffer.Reset()
 		d.totalLen = 0
 		d.receiving = false
+		if uint64(chunk.Header.Length) > uint64(len(chunk.Data)) {
+			return nil, false
+		}
+		if chunk.Header.Length > 0 && uint64(chunk.Header.Length) < uint64(len(chunk.Data)) {
+			return chunk.Data[:chunk.Header.Length], true
+		}
 		return chunk.Data, true
 	}
 	if chunk.Header.IsFirst() {

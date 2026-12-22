@@ -2,14 +2,19 @@ package rdp
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"io"
 	"math/big"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/orkuhh/gordp/protocol/audio"
 	"github.com/orkuhh/gordp/protocol/drdynvc"
@@ -94,6 +99,8 @@ func TestNormalizeRDPAddrAndServerName(t *testing.T) {
 		{"[::1]", "[::1]:3389", "::1", ""},
 		{"[::1]:3390", "[::1]:3390", "::1", ""},
 		{"2001:db8::1", "[2001:db8::1]:3389", "2001:db8::1", ""},
+		{"fe80::1%en0", "[fe80::1%en0]:3389", "fe80::1%en0", ""},
+		{"[fe80::1%en0]:3390", "[fe80::1%en0]:3390", "fe80::1%en0", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
@@ -102,6 +109,50 @@ func TestNormalizeRDPAddrAndServerName(t *testing.T) {
 			assert.Equal(t, tt.wantHost, host)
 			c := &Client{dialHost: host}
 			assert.Equal(t, tt.wantSNI, c.getServerName())
+		})
+	}
+}
+
+type stubAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (s stubAddrConn) RemoteAddr() net.Addr { return s.remote }
+
+type stubAddr string
+
+func (a stubAddr) Network() string { return "tcp" }
+func (a stubAddr) String() string  { return string(a) }
+
+func TestResolveTLSServerName(t *testing.T) {
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	defer srv.Close()
+
+	tests := []struct {
+		name           string
+		tlsServerName  string
+		dialHost       string
+		conn           net.Conn
+		allowSynthetic bool
+		want           string
+	}{
+		{"explicit_override", "override.example", "fe80::1%en0", cli, false, "override.example"},
+		{"dns_host_strict", "", "rdp.example.com", cli, false, "rdp.example.com"},
+		{"ipv4_strict", "", "127.0.0.1", cli, false, "127.0.0.1"},
+		{"zoned_ipv6_strict_strips_zone", "", "fe80::1%en0", cli, false, "fe80::1"},
+		{"zoned_ipv6_synthetic_strips_zone", "", "fe80::1%en0", cli, true, "fe80::1"},
+		{"no_host_strict_no_synthetic", "", "", cli, false, ""},
+		{"no_host_allow_synthetic", "", "", cli, true, "rdp-server"},
+		{"remote_zoned_ipv6_strict", "", "", stubAddrConn{Conn: cli, remote: stubAddr("[fe80::1%en0]:3389")}, false, "fe80::1"},
+		{"remote_hostname_strict_ignored", "", "", stubAddrConn{Conn: cli, remote: stubAddr("host.example:3389")}, false, ""},
+		{"remote_hostname_synthetic_allowed", "", "", stubAddrConn{Conn: cli, remote: stubAddr("host.example:3389")}, true, "host.example"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{tlsServerName: tc.tlsServerName, dialHost: tc.dialHost}
+			assert.Equal(t, tc.want, c.resolveTLSServerName(tc.conn, tc.allowSynthetic))
 		})
 	}
 }
@@ -138,11 +189,61 @@ func TestParseRSAPublicKeyBlobValidation(t *testing.T) {
 		{"exp one", makeBlob(128, 1024, 1, mod)},
 		{"zero modulus", makeBlob(128, 1024, 65537, make([]byte, 128))},
 		{"too small modulus (<512 bits)", makeBlob(32, 256, 65537, big.NewInt(1).Lsh(big.NewInt(1), 255).FillBytes(make([]byte, 32)))},
+		{"oversized modulus (>16384 bits)", makeBlob(2049, 16392, 65537, big.NewInt(1).Lsh(big.NewInt(1), 16391).FillBytes(make([]byte, 2049)))},
 		{"truncated modulus", makeBlob(128, 1024, 65537, mod[:64])},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parseRSAPublicKeyBlob(tc.blob)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestParseServerCertificateV2RSAValidation(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "licensing-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	wrapV2 := func(der []byte) []byte {
+		out := make([]byte, 0, 12+len(der))
+		out = binary.LittleEndian.AppendUint32(out, certChainVersion2)
+		out = binary.LittleEndian.AppendUint32(out, 1)
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(der)))
+		return append(out, der...)
+	}
+
+	makeV2Cert := func(pub *rsa.PublicKey) []byte {
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, caKey)
+		require.NoError(t, err)
+		return wrapV2(der)
+	}
+
+	validKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	require.NoError(t, err)
+	got, err := parseServerCertificate(makeV2Cert(&validKey.PublicKey))
+	require.NoError(t, err)
+	assert.Equal(t, validKey.N, got.N)
+
+	smallMod := new(big.Int).Or(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
+	hugeMod := new(big.Int).Or(new(big.Int).Lsh(big.NewInt(1), 16391), big.NewInt(1))
+
+	invalid := []struct {
+		name string
+		pub  *rsa.PublicKey
+	}{
+		{"small_modulus_256", &rsa.PublicKey{N: smallMod, E: 65537}},
+		{"oversized_modulus_16392", &rsa.PublicKey{N: hugeMod, E: 65537}},
+		{"even_exponent", &rsa.PublicKey{N: validKey.N, E: 65536}},
+		{"exponent_one", &rsa.PublicKey{N: validKey.N, E: 1}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseServerCertificate(makeV2Cert(tc.pub))
 			require.Error(t, err)
 		})
 	}
@@ -201,11 +302,15 @@ func TestAudioHandlerSkipsVolumeForCompressedAndRaceSafe(t *testing.T) {
 	orig := []byte{1, 2, 3, 4}
 	assert.Equal(t, orig, ApplyPCMVolume(orig, 2, 24, 0x1000, 0x1000))
 
-	// GetSelectedFormat returns a copy so mutations don't affect internal state.
+	// GetSelectedFormat returns a deep copy so mutations (including ExtraData)
+	// don't affect internal state.
+	h.clientFormats[0].ExtraData = []byte{0xAA, 0xBB}
 	f := h.GetSelectedFormat()
 	require.NotNil(t, f)
 	f.Channels = 99
+	f.ExtraData[0] = 0x00
 	assert.Equal(t, uint16(2), h.GetSelectedFormat().Channels)
+	assert.Equal(t, []byte{0xAA, 0xBB}, h.GetSelectedFormat().ExtraData)
 
 	// EnableAudio initializes audioHandler even if rdpsnd is already in channels.
 	c2 := &Client{channels: []string{audio.ChannelRDPSND}}
@@ -283,6 +388,31 @@ func TestChannelDataNilHandlerOrphanAndTruncated(t *testing.T) {
 	handled, err = c.channelDataBytes(1008, mkPkt(10, ChannelFlagLast, []byte{3, 4}))
 	require.Error(t, err)
 	require.True(t, handled)
+
+	// Intermediate chunks exceeding declared total + padding cap fail closed
+	// rather than buffering up to maxDynamicMessage.
+	handled, err = c.channelDataBytes(1008, mkPkt(16, ChannelFlagFirst, bytes.Repeat([]byte{1}, 16)))
+	require.NoError(t, err)
+	require.True(t, handled)
+	handled, err = c.channelDataBytes(1008, mkPkt(16, 0, bytes.Repeat([]byte{2}, 4097)))
+	require.Error(t, err)
+	require.True(t, handled)
+	assert.False(t, c.staticByID[1008].active)
+	assert.Nil(t, c.staticByID[1008].buf)
+
+	// Minor trailing padding within the cap still reassembles and trims to total.
+	var reassembled []byte
+	c.AddChannel("padch", func(p []byte) { reassembled = append([]byte(nil), p...) })
+	c.channelIDMap["padch"] = 1010
+	c.rebuildStaticByID()
+	wantPayload := bytes.Repeat([]byte{0x42}, 16)
+	handled, err = c.channelDataBytes(1010, mkPkt(16, ChannelFlagFirst, wantPayload[:8]))
+	require.NoError(t, err)
+	require.True(t, handled)
+	handled, err = c.channelDataBytes(1010, mkPkt(16, ChannelFlagLast, append(append([]byte(nil), wantPayload[8:]...), 0xDE, 0xAD, 0xBE, 0xEF)))
+	require.NoError(t, err)
+	require.True(t, handled)
+	assert.Equal(t, wantPayload, reassembled)
 }
 
 func TestDisplayControlSingleChunkDataFirstTruncatesToTotal(t *testing.T) {
