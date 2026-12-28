@@ -14,14 +14,20 @@ const (
 // Close closes the RDP connection and releases resources. It is idempotent and
 // safe to call concurrently with writers; it does not write to the connection.
 func (c *Client) Close() error {
+	c.readWatchMu.Lock()
 	c.connMu.Lock()
 	if c.closed {
 		c.connMu.Unlock()
+		c.readWatchMu.Unlock()
 		return nil
 	}
 	c.closed = true
 	conn := c.conn
 	c.connMu.Unlock()
+	// Stop and release any cached ReadUpdate cancellation registration so a
+	// long-lived context cannot retain the client or fire after Close.
+	c.clearReadWatchLocked()
+	c.readWatchMu.Unlock()
 
 	var err error
 	if conn != nil {

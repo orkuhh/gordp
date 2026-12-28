@@ -34,6 +34,14 @@ type Client struct {
 	handshakeActive   bool
 	handshakeCanceled bool
 	readCtxActive     bool
+	// readCtxDepth counts active cancellable ReadUpdate calls. It mirrors
+	// readCtxActive for production callers without a connMu write on the hot
+	// path; readCtxActive remains honored for direct/test use.
+	readCtxDepth atomic.Int32
+	// readWatch caches the context.AfterFunc registration for ReadUpdate's
+	// current cancellation context; readWatchMu serializes only swaps/clears.
+	readWatchMu sync.Mutex
+	readWatch   atomic.Pointer[readCtxWatcher]
 
 	conn       net.Conn
 	buffReader *bufio.Reader
@@ -286,7 +294,7 @@ func (c *Client) applyFinalizationDeadline(conn net.Conn, timeout time.Duration)
 		c.connMu.Unlock()
 		return c.applyPhaseDeadline(conn, timeout)
 	}
-	if c.readCtxActive {
+	if c.readCtxActive || c.readCtxDepth.Load() > 0 {
 		c.connMu.Unlock()
 		return func() {}
 	}
@@ -294,7 +302,7 @@ func (c *Client) applyFinalizationDeadline(conn net.Conn, timeout time.Duration)
 	c.connMu.Unlock()
 	return func() {
 		c.connMu.Lock()
-		if !c.closed && !c.readCtxActive {
+		if !c.closed && !c.readCtxActive && c.readCtxDepth.Load() == 0 {
 			_ = conn.SetReadDeadline(time.Time{})
 		}
 		c.connMu.Unlock()

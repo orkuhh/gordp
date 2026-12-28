@@ -19,6 +19,186 @@ import (
 // updateCounter tracks total updates processed (for debugging/metrics)
 var updateCounter atomic.Int64
 
+// readCtxWatcher state machine.
+//
+// The hot path is:
+//
+//	idle --(ReadUpdate arms)--> reading --(ReadUpdate finishes)--> idle
+//	                                |
+//	                    (AfterFunc callback)
+//	                                v
+//	                           cancelling --(past deadline set)--> cancelled
+//	                                ^
+//	 (idle --(AfterFunc callback)--> firedIdle (no deadline touched))
+//
+// A cancellation callback racing a read either wins the reading->cancelling
+// CAS (and ReadUpdate waits for done before clearing the past deadline) or
+// ReadUpdate wins reading->idle (and the callback skips touching the deadline).
+// A callback that fires while no read is active moves idle->firedIdle without
+// touching the connection, so it cannot poison a later read with a stale past
+// deadline.
+const (
+	readWatchIdle int32 = iota
+	readWatchReading
+	readWatchCancelling
+	readWatchCancelled
+	readWatchFiredIdle
+)
+
+// readCtxWatcher is an immutable per-context registration for ReadUpdate
+// cancellation. It is created once per distinct ctx.Done() channel and reused
+// by every ReadUpdate call using that cancellation signal.
+type readCtxWatcher struct {
+	c      *Client
+	doneCh <-chan struct{}
+	stop   func() bool
+	done   chan struct{} // closed once the AfterFunc callback has returned
+	state  atomic.Int32
+}
+
+// cancel runs on the context.AfterFunc callback goroutine.
+func (w *readCtxWatcher) cancel() {
+	defer close(w.done)
+	for {
+		switch w.state.Load() {
+		case readWatchReading:
+			if w.state.CompareAndSwap(readWatchReading, readWatchCancelling) {
+				w.c.setReadDeadlinePast()
+				w.state.Store(readWatchCancelled)
+				return
+			}
+		case readWatchIdle:
+			if w.state.CompareAndSwap(readWatchIdle, readWatchFiredIdle) {
+				return
+			}
+		default:
+			// Already cancelling/cancelled/firedIdle: nothing to do.
+			return
+		}
+	}
+}
+
+func newReadCtxWatcher(c *Client, ctx context.Context, doneCh <-chan struct{}) *readCtxWatcher {
+	w := &readCtxWatcher{
+		c:      c,
+		doneCh: doneCh,
+		done:   make(chan struct{}),
+	}
+	w.stop = context.AfterFunc(ctx, w.cancel)
+	return w
+}
+
+// acquireReadWatch returns the cached watcher for doneCh, installing a new one
+// (and stopping any previous registration) when the context changes.
+func (c *Client) acquireReadWatch(ctx context.Context, doneCh <-chan struct{}) (*readCtxWatcher, error) {
+	c.readWatchMu.Lock()
+	defer c.readWatchMu.Unlock()
+
+	if w := c.readWatch.Load(); w != nil && w.doneCh == doneCh {
+		return w, nil
+	}
+	c.clearReadWatchLocked()
+
+	c.connMu.RLock()
+	closed := c.closed
+	c.connMu.RUnlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w := newReadCtxWatcher(c, ctx, doneCh)
+	c.readWatch.Store(w)
+	return w, nil
+}
+
+// clearReadWatchLocked stops the cached registration. Caller must hold
+// readWatchMu.
+func (c *Client) clearReadWatchLocked() {
+	w := c.readWatch.Swap(nil)
+	if w == nil {
+		return
+	}
+	if !w.stop() {
+		<-w.done
+	}
+	// A callback that fired while a read was active may have installed a past
+	// read deadline; clear it. A callback that fired while idle touched nothing.
+	if w.state.Load() == readWatchCancelled {
+		c.clearReadDeadline()
+	}
+}
+
+// dropReadWatch unregisters w if it is still the cached watcher and no read is
+// active on it.
+func (c *Client) dropReadWatch(w *readCtxWatcher) {
+	c.readWatchMu.Lock()
+	defer c.readWatchMu.Unlock()
+	if c.readWatch.Load() != w {
+		return
+	}
+	if st := w.state.Load(); st == readWatchReading || st == readWatchCancelling {
+		return
+	}
+	c.readWatch.Store(nil)
+	if !w.stop() {
+		<-w.done
+	}
+}
+
+// dropCancelledReadWatch releases a cached registration whose context is
+// already done, avoiding retaining a long-lived context (and its callback).
+func (c *Client) dropCancelledReadWatch(ctx context.Context) {
+	doneCh := ctx.Done()
+	if doneCh == nil {
+		return
+	}
+	w := c.readWatch.Load()
+	if w == nil || w.doneCh != doneCh {
+		return
+	}
+	c.dropReadWatch(w)
+}
+
+// settleCancelledReadWatch waits out an in-flight cancellation callback and
+// clears any past read deadline it installed.
+func (c *Client) settleCancelledReadWatch(w *readCtxWatcher) {
+	st := w.state.Load()
+	if st == readWatchCancelling {
+		<-w.done
+		st = w.state.Load()
+	}
+	if st == readWatchCancelled {
+		c.clearReadDeadline()
+		w.state.CompareAndSwap(readWatchCancelled, readWatchIdle)
+	}
+}
+
+// setReadDeadlinePast causes blocked reads on the current connection to fail
+// immediately. Callers rely solely on context.AfterFunc (never
+// conn.SetReadDeadline(ctxDeadline)) so ctx.Err() is guaranteed non-nil before
+// blocked reads unblock.
+func (c *Client) setReadDeadlinePast() {
+	c.connMu.Lock()
+	conn := c.conn
+	closed := c.closed
+	if !closed && conn != nil {
+		_ = conn.SetReadDeadline(time.Unix(1, 0))
+	}
+	c.connMu.Unlock()
+}
+
+func (c *Client) clearReadDeadline() {
+	c.connMu.Lock()
+	conn := c.conn
+	closed := c.closed
+	if !closed && conn != nil {
+		_ = conn.SetReadDeadline(time.Time{})
+	}
+	c.connMu.Unlock()
+}
+
 // ReadUpdate reads the next screen update from the RDP server, honoring ctx
 // cancellation and deadline via SetReadDeadline without affecting concurrent
 // writers. If ctx is canceled or expires after partial bytes of a PDU have been
@@ -30,46 +210,75 @@ func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		c.dropCancelledReadWatch(ctx)
 		return nil, err
 	}
-	if ctx.Done() == nil {
+	doneCh := ctx.Done()
+	if doneCh == nil {
 		return c.GetUpdate()
 	}
 
-	c.connMu.Lock()
-	c.readCtxActive = true
-	c.connMu.Unlock()
+	w := c.readWatch.Load()
+	cached := w != nil && w.doneCh == doneCh
+	if !cached {
+		var err error
+		w, err = c.acquireReadWatch(ctx, doneCh)
+		if err != nil {
+			return nil, err
+		}
+		cached = true
+	}
+	if !w.state.CompareAndSwap(readWatchIdle, readWatchReading) {
+		if err := ctx.Err(); err != nil {
+			c.settleCancelledReadWatch(w)
+			c.dropReadWatch(w)
+			return nil, err
+		}
+		// The cached watcher is busy (concurrent ReadUpdate) or still winding
+		// down. Use a private watcher for this call rather than contending.
+		w = newReadCtxWatcher(c, ctx, doneCh)
+		cached = false
+		for !w.state.CompareAndSwap(readWatchIdle, readWatchReading) {
+			if err := ctx.Err(); err != nil {
+				<-w.done
+				return nil, err
+			}
+		}
+	}
 
-	// Rely solely on context.AfterFunc (never conn.SetReadDeadline(ctxDeadline))
-	// so ctx.Err() is guaranteed non-nil before blocked reads unblock.
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		c.connMu.Lock()
-		conn := c.conn
-		closed := c.closed
-		if !closed && conn != nil {
-			_ = conn.SetReadDeadline(time.Unix(1, 0))
-		}
-		c.connMu.Unlock()
-	})
-	defer func() {
-		if !stop() {
-			<-done
-		}
-		c.connMu.Lock()
-		c.readCtxActive = false
-		conn := c.conn
-		closed := c.closed
-		if !closed && conn != nil {
-			_ = conn.SetReadDeadline(time.Time{})
-		}
-		c.connMu.Unlock()
-	}()
-
+	c.readCtxDepth.Add(1)
 	u, err := c.GetUpdate()
-	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	c.readCtxDepth.Add(-1)
+
+	if w.state.CompareAndSwap(readWatchReading, readWatchIdle) {
+		if !cached {
+			if !w.stop() {
+				<-w.done
+			}
+		}
+		if err != nil && ctx.Err() != nil {
+			c.dropReadWatch(w)
+			return nil, ctx.Err()
+		}
+		return u, err
+	}
+
+	// The cancellation callback won the race with our arm/disarm CAS. Wait
+	// for it to finish setting the past read deadline before clearing it, so
+	// the callback's deadline cannot land after our clear and poison the next
+	// read.
+	<-w.done
+	canceled := w.state.Load() == readWatchCancelled
+	if canceled {
+		c.clearReadDeadline()
+	}
+	w.state.Store(readWatchIdle)
+	ctxErr := ctx.Err()
+	if canceled || ctxErr != nil {
+		c.dropReadWatch(w)
+	}
+	if err != nil && ctxErr != nil {
+		return nil, ctxErr
 	}
 	return u, err
 }
