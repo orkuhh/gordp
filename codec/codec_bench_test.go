@@ -452,3 +452,136 @@ func BenchmarkPalette8ToRGBA_1080p(b *testing.B) {
 		pal.ToRGBA(src, dst)
 	}
 }
+
+// makeBenchAlphaRGBA builds a deterministic w×h RGBA frame with varying RGB and
+// alpha values suitable for alpha-path decode benchmarks.
+func makeBenchAlphaRGBA(w, h int) []byte {
+	rgba := make([]byte, w*h*4)
+	for y := range h {
+		for x := range w {
+			o := (y*w + x) * 4
+			rgba[o] = byte(x + y*3)
+			rgba[o+1] = byte(x/3 ^ y)
+			rgba[o+2] = byte(x ^ (y / 2))
+			rgba[o+3] = byte((x*255)/max(w-1, 1)) ^ byte(y*31)
+		}
+	}
+	return rgba
+}
+
+func benchmarkDecodePlanarIntoAlpha(b *testing.B, w, h int, o planarTestOpts) {
+	src := planarEncode(makeBenchAlphaRGBA(w, h), w, h, o)
+	dst := make([]byte, w*h*4)
+	if err := DecodePlanarInto(dst, w*4, src, w, h, false); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(w * h * 4))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := DecodePlanarInto(dst, w*4, src, w, h, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Raw (uncompressed) alpha planes: isolates Planar CLL=0 A/R/G/B interleave.
+func BenchmarkDecodePlanar_1080p_AlphaRaw(b *testing.B) {
+	benchmarkDecodePlanarIntoAlpha(b, 1920, 1080, planarTestOpts{rle: false, alpha: true, cs: false, cll: 0})
+}
+
+// Planar AYCoCg with chroma subsampling and alpha plane.
+func BenchmarkDecodePlanar_1080p_AlphaCS(b *testing.B) {
+	benchmarkDecodePlanarIntoAlpha(b, 1920, 1080, planarTestOpts{rle: false, alpha: true, cs: true, cll: 1})
+}
+
+// Planar AYCoCg 4:4:4 (CS=0) with alpha plane.
+func BenchmarkDecodePlanar_1080p_AlphaCS0(b *testing.B) {
+	benchmarkDecodePlanarIntoAlpha(b, 1920, 1080, planarTestOpts{rle: false, alpha: true, cs: false, cll: 1})
+}
+
+func makeBenchNSCodecRawAlphaStream(w, h int, colorLoss byte, subsampling bool) []byte {
+	rw := roundUpToMultiple(w, 8)
+	rh := roundUpToMultiple(h, 2)
+	ySize, coSize, cgSize, aSize := w*h, w*h, w*h, w*h
+	if subsampling {
+		ySize = rw * h
+		coSize = (rw / 2) * (rh / 2)
+		cgSize = coSize
+	}
+	mkPlane := func(n, seed int) []byte {
+		p := make([]byte, n)
+		for i := range p {
+			p[i] = byte(i*3 + seed*37)
+			if i%17 == 0 {
+				p[i] ^= 0x80
+			}
+		}
+		return p
+	}
+	planes := [4][]byte{
+		mkPlane(ySize, 1),
+		mkPlane(coSize, 2),
+		mkPlane(cgSize, 3),
+		mkPlane(aSize, 4),
+	}
+	hdr := make([]byte, 20)
+	for i, p := range planes {
+		binary.LittleEndian.PutUint32(hdr[4*i:], uint32(len(p)))
+	}
+	hdr[16] = colorLoss
+	if subsampling {
+		hdr[17] = 1
+	}
+	out := make([]byte, 0, len(hdr)+ySize+coSize+cgSize+aSize)
+	out = append(out, hdr...)
+	for _, p := range planes {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func benchmarkDecodeNSCodecIntoAlpha(b *testing.B, w, h int, subsampling bool) {
+	src := makeBenchNSCodecRawAlphaStream(w, h, 1, subsampling)
+	dst := make([]byte, w*h*4)
+	if err := DecodeNSCodecInto(dst, w*4, src, w, h, false); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(w * h * 4))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := DecodeNSCodecInto(dst, w*4, src, w, h, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodeNSCodec_1080p_AlphaCS(b *testing.B) {
+	benchmarkDecodeNSCodecIntoAlpha(b, 1920, 1080, true)
+}
+
+func BenchmarkDecodeNSCodec_1080p_Alpha444(b *testing.B) {
+	benchmarkDecodeNSCodecIntoAlpha(b, 1920, 1080, false)
+}
+
+// 4K (3840×2160) alpha paths.
+func BenchmarkDecodePlanar_4K_AlphaRaw(b *testing.B) {
+	benchmarkDecodePlanarIntoAlpha(b, 3840, 2160, planarTestOpts{rle: false, alpha: true, cs: false, cll: 0})
+}
+
+func BenchmarkDecodePlanar_4K_AlphaCS(b *testing.B) {
+	benchmarkDecodePlanarIntoAlpha(b, 3840, 2160, planarTestOpts{rle: false, alpha: true, cs: true, cll: 1})
+}
+
+func BenchmarkDecodePlanar_4K_AlphaCS0(b *testing.B) {
+	benchmarkDecodePlanarIntoAlpha(b, 3840, 2160, planarTestOpts{rle: false, alpha: true, cs: false, cll: 1})
+}
+
+func BenchmarkDecodeNSCodec_4K_AlphaCS(b *testing.B) {
+	benchmarkDecodeNSCodecIntoAlpha(b, 3840, 2160, true)
+}
+
+func BenchmarkDecodeNSCodec_4K_Alpha444(b *testing.B) {
+	benchmarkDecodeNSCodecIntoAlpha(b, 3840, 2160, false)
+}

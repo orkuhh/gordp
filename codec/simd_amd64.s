@@ -420,6 +420,259 @@ loopRGB:
 doneRGB:
 	RET
 
+// func yCoCg420RowAlphaAVX2(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+// Converts n16*16 pixels of 2:1 horizontally subsampled YCoCg + alpha -> RGBA.
+// shift8 = 8 + (colorLoss - 1). R = clamp(Y+Co-Cg), G = clamp(Y+Cg),
+// B = clamp(Y-Co-Cg); A is copied from aRow.
+TEXT ·yCoCg420RowAlphaAVX2(SB), NOSPLIT, $0-56
+	MOVQ  yRow+0(FP), SI
+	MOVQ  coRow+8(FP), DX
+	MOVQ  cgRow+16(FP), CX
+	MOVQ  aRow+24(FP), R10
+	MOVQ  out+32(FP), DI
+	MOVQ  n16+40(FP), R8
+	TESTQ R8, R8
+	JLE   done420A
+	VMOVQ shift8+48(FP), X14
+
+loop420A:
+	VPMOVZXBW (SI), Y0          // 16 x uint16 Y
+	VMOVQ     (DX), X1          // 8 x uint8 Co
+	VPUNPCKLBW X1, X1, X1       // 16 x uint8 Co duplicated
+	VPMOVZXBW X1, Y1
+	VPSLLW    X14, Y1, Y1
+	VPSRAW    $8, Y1, Y1        // 16 x int16 signed Co
+
+	VMOVQ     (CX), X2          // 8 x uint8 Cg
+	VPUNPCKLBW X2, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSLLW    X14, Y2, Y2
+	VPSRAW    $8, Y2, Y2        // 16 x int16 signed Cg
+
+	VPADDW Y2, Y0, Y3           // G = Y + Cg
+	VPSUBW Y2, Y0, Y4           // t = Y - Cg
+	VPADDW Y1, Y4, Y5           // R = t + Co
+	VPSUBW Y1, Y4, Y6           // B = t - Co
+
+	VPACKUSWB  Y5, Y5, Y5       // R8
+	VPACKUSWB  Y3, Y3, Y3       // G8
+	VPACKUSWB  Y6, Y6, Y6       // B8
+
+	// A: low lane low 8 bytes = a0..a7, high lane low 8 bytes = a8..a15.
+	VMOVQ      (R10), X13
+	VMOVQ      8(R10), X12
+	VINSERTI128 $1, X12, Y13, Y13
+
+	VPUNPCKLBW Y3, Y5, Y7       // RG
+	VPUNPCKLBW Y13, Y6, Y8      // BA
+	VPUNPCKLWD Y8, Y7, Y9       // [px0..3 | px8..11]
+	VPUNPCKHWD Y8, Y7, Y10      // [px4..7 | px12..15]
+	VPERM2I128 $0x20, Y10, Y9, Y11
+	VPERM2I128 $0x31, Y10, Y9, Y12
+	VMOVDQU    Y11, (DI)
+	VMOVDQU    Y12, 32(DI)
+
+	ADDQ $16, SI
+	ADDQ $8, DX
+	ADDQ $8, CX
+	ADDQ $16, R10
+	ADDQ $64, DI
+	DECQ R8
+	JNZ  loop420A
+	VZEROUPPER
+done420A:
+	RET
+
+// func yCoCg420Row2AlphaAVX2(yRow0, yRow1, coRow, cgRow, aRow0, aRow1, out0, out1 *byte, n16 int, shift8 uint64)
+// Converts TWO rows sharing the same 2x2 subsampled Co/Cg chroma row, with alpha.
+TEXT ·yCoCg420Row2AlphaAVX2(SB), NOSPLIT, $0-80
+	MOVQ  yRow0+0(FP), SI
+	MOVQ  yRow1+8(FP), R10
+	MOVQ  coRow+16(FP), DX
+	MOVQ  cgRow+24(FP), CX
+	MOVQ  aRow0+32(FP), R12
+	MOVQ  aRow1+40(FP), R13
+	MOVQ  out0+48(FP), DI
+	MOVQ  out1+56(FP), R11
+	MOVQ  n16+64(FP), R8
+	TESTQ R8, R8
+	JLE   done420_2A
+	VMOVQ shift8+72(FP), X14
+
+loop420_2A:
+	VMOVQ      (DX), X1
+	VPUNPCKLBW X1, X1, X1
+	VPMOVZXBW  X1, Y1
+	VPSLLW     X14, Y1, Y1
+	VPSRAW     $8, Y1, Y1       // Co
+
+	VMOVQ      (CX), X2
+	VPUNPCKLBW X2, X2, X2
+	VPMOVZXBW  X2, Y2
+	VPSLLW     X14, Y2, Y2
+	VPSRAW     $8, Y2, Y2       // Cg
+
+	// Row 0
+	VPMOVZXBW  (SI), Y0
+	VPADDW     Y2, Y0, Y3
+	VPSUBW     Y2, Y0, Y4
+	VPADDW     Y1, Y4, Y5
+	VPSUBW     Y1, Y4, Y6
+	VPACKUSWB  Y5, Y5, Y5
+	VPACKUSWB  Y3, Y3, Y3
+	VPACKUSWB  Y6, Y6, Y6
+	VMOVQ      (R12), X13
+	VMOVQ      8(R12), X12
+	VINSERTI128 $1, X12, Y13, Y13
+	VPUNPCKLBW Y3, Y5, Y7
+	VPUNPCKLBW Y13, Y6, Y8
+	VPUNPCKLWD Y8, Y7, Y9
+	VPUNPCKHWD Y8, Y7, Y10
+	VPERM2I128 $0x20, Y10, Y9, Y11
+	VPERM2I128 $0x31, Y10, Y9, Y12
+	VMOVDQU    Y11, (DI)
+	VMOVDQU    Y12, 32(DI)
+
+	// Row 1 (reusing Y1=Co, Y2=Cg)
+	VPMOVZXBW  (R10), Y0
+	VPADDW     Y2, Y0, Y3
+	VPSUBW     Y2, Y0, Y4
+	VPADDW     Y1, Y4, Y5
+	VPSUBW     Y1, Y4, Y6
+	VPACKUSWB  Y5, Y5, Y5
+	VPACKUSWB  Y3, Y3, Y3
+	VPACKUSWB  Y6, Y6, Y6
+	VMOVQ      (R13), X13
+	VMOVQ      8(R13), X12
+	VINSERTI128 $1, X12, Y13, Y13
+	VPUNPCKLBW Y3, Y5, Y7
+	VPUNPCKLBW Y13, Y6, Y8
+	VPUNPCKLWD Y8, Y7, Y9
+	VPUNPCKHWD Y8, Y7, Y10
+	VPERM2I128 $0x20, Y10, Y9, Y11
+	VPERM2I128 $0x31, Y10, Y9, Y12
+	VMOVDQU    Y11, (R11)
+	VMOVDQU    Y12, 32(R11)
+
+	ADDQ $16, SI
+	ADDQ $16, R10
+	ADDQ $8, DX
+	ADDQ $8, CX
+	ADDQ $16, R12
+	ADDQ $16, R13
+	ADDQ $64, DI
+	ADDQ $64, R11
+	DECQ R8
+	JNZ  loop420_2A
+	VZEROUPPER
+done420_2A:
+	RET
+
+// func yCoCg444RowAlphaAVX2(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+// Converts n16*16 pixels of 4:4:4 YCoCg + alpha -> RGBA.
+TEXT ·yCoCg444RowAlphaAVX2(SB), NOSPLIT, $0-56
+	MOVQ  yRow+0(FP), SI
+	MOVQ  coRow+8(FP), DX
+	MOVQ  cgRow+16(FP), CX
+	MOVQ  aRow+24(FP), R10
+	MOVQ  out+32(FP), DI
+	MOVQ  n16+40(FP), R8
+	TESTQ R8, R8
+	JLE   done444A
+	VMOVQ shift8+48(FP), X14
+
+loop444A:
+	VPMOVZXBW (SI), Y0
+	VPMOVZXBW (DX), Y1
+	VPSLLW    X14, Y1, Y1
+	VPSRAW    $8, Y1, Y1
+	VPMOVZXBW (CX), Y2
+	VPSLLW    X14, Y2, Y2
+	VPSRAW    $8, Y2, Y2
+
+	VPADDW Y2, Y0, Y3
+	VPSUBW Y2, Y0, Y4
+	VPADDW Y1, Y4, Y5
+	VPSUBW Y1, Y4, Y6
+
+	VPACKUSWB  Y5, Y5, Y5
+	VPACKUSWB  Y3, Y3, Y3
+	VPACKUSWB  Y6, Y6, Y6
+
+	VMOVQ      (R10), X13
+	VMOVQ      8(R10), X12
+	VINSERTI128 $1, X12, Y13, Y13
+
+	VPUNPCKLBW Y3, Y5, Y7
+	VPUNPCKLBW Y13, Y6, Y8
+	VPUNPCKLWD Y8, Y7, Y9
+	VPUNPCKHWD Y8, Y7, Y10
+	VPERM2I128 $0x20, Y10, Y9, Y11
+	VPERM2I128 $0x31, Y10, Y9, Y12
+	VMOVDQU    Y11, (DI)
+	VMOVDQU    Y12, 32(DI)
+
+	ADDQ $16, SI
+	ADDQ $16, DX
+	ADDQ $16, CX
+	ADDQ $16, R10
+	ADDQ $64, DI
+	DECQ R8
+	JNZ  loop444A
+	VZEROUPPER
+done444A:
+	RET
+
+// func planarRGBARowAVX2(rRow, gRow, bRow, aRow, out *byte, n16 int)
+// Packs n16*16 planar R, G, B, A bytes into interleaved RGBA.
+TEXT ·planarRGBARowAVX2(SB), NOSPLIT, $0-48
+	MOVQ  rRow+0(FP), SI
+	MOVQ  gRow+8(FP), DX
+	MOVQ  bRow+16(FP), CX
+	MOVQ  aRow+24(FP), R10
+	MOVQ  out+32(FP), DI
+	MOVQ  n16+40(FP), R8
+	TESTQ R8, R8
+	JLE   doneRGBA
+
+loopRGBA:
+	VMOVQ      (SI), X0
+	VMOVQ      8(SI), X3
+	VINSERTI128 $1, X3, Y0, Y0 // R: [r0..7, 0 | r8..15, 0]
+
+	VMOVQ      (DX), X1
+	VMOVQ      8(DX), X4
+	VINSERTI128 $1, X4, Y1, Y1 // G
+
+	VMOVQ      (CX), X2
+	VMOVQ      8(CX), X5
+	VINSERTI128 $1, X5, Y2, Y2 // B
+
+	VMOVQ      (R10), X6
+	VMOVQ      8(R10), X7
+	VINSERTI128 $1, X7, Y6, Y6 // A
+
+	VPUNPCKLBW Y1, Y0, Y8      // RG
+	VPUNPCKLBW Y6, Y2, Y9      // BA
+	VPUNPCKLWD Y9, Y8, Y10     // [px0..3 | px8..11]
+	VPUNPCKHWD Y9, Y8, Y11     // [px4..7 | px12..15]
+	VPERM2I128 $0x20, Y11, Y10, Y8
+	VPERM2I128 $0x31, Y11, Y10, Y9
+	VMOVDQU    Y8, (DI)
+	VMOVDQU    Y9, 32(DI)
+
+	ADDQ $16, SI
+	ADDQ $16, DX
+	ADDQ $16, CX
+	ADDQ $16, R10
+	ADDQ $64, DI
+	DECQ R8
+	JNZ  loopRGBA
+
+	VZEROUPPER
+doneRGBA:
+	RET
+
 // func bgra32ToRGBAAVX2(src, dst *byte, n8 int)
 // Swizzles n8*8 BGRA32 pixels (32 bytes/iter) -> opaque RGBA32.
 TEXT ·bgra32ToRGBAAVX2(SB), NOSPLIT, $0-24

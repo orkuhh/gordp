@@ -23,6 +23,18 @@ func yCoCg444RowOpaqueAVX2(yRow, coRow, cgRow, out *byte, n16 int, shift8 uint64
 func planarRGBRowOpaqueAVX2(rRow, gRow, bRow, out *byte, n16 int)
 
 //go:noescape
+func yCoCg420RowAlphaAVX2(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+
+//go:noescape
+func yCoCg420Row2AlphaAVX2(yRow0, yRow1, coRow, cgRow, aRow0, aRow1, out0, out1 *byte, n16 int, shift8 uint64)
+
+//go:noescape
+func yCoCg444RowAlphaAVX2(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+
+//go:noescape
+func planarRGBARowAVX2(rRow, gRow, bRow, aRow, out *byte, n16 int)
+
+//go:noescape
 func bgra32ToRGBAAVX2(src, dst *byte, n8 int)
 
 // Caller guarantees at least 16 readable bytes at src for the final 4-pixel group.
@@ -53,6 +65,22 @@ func yCoCg444RowOpaqueSIMD(yRow, coRow, cgRow, out *byte, n16 int, shift8 uint64
 
 func planarRGBRowOpaqueSIMD(rRow, gRow, bRow, out *byte, n16 int) {
 	planarRGBRowOpaqueAVX2(rRow, gRow, bRow, out, n16)
+}
+
+func yCoCg420RowAlphaSIMD(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64) {
+	yCoCg420RowAlphaAVX2(yRow, coRow, cgRow, aRow, out, n16, shift8)
+}
+
+func yCoCg420Row2AlphaSIMD(yRow0, yRow1, coRow, cgRow, aRow0, aRow1, out0, out1 *byte, n16 int, shift8 uint64) {
+	yCoCg420Row2AlphaAVX2(yRow0, yRow1, coRow, cgRow, aRow0, aRow1, out0, out1, n16, shift8)
+}
+
+func yCoCg444RowAlphaSIMD(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64) {
+	yCoCg444RowAlphaAVX2(yRow, coRow, cgRow, aRow, out, n16, shift8)
+}
+
+func planarRGBARowSIMD(rRow, gRow, bRow, aRow, out *byte, n16 int) {
+	planarRGBARowAVX2(rRow, gRow, bRow, aRow, out, n16)
 }
 
 func bgra32ToRGBASIMD(src, dst *byte, n8 int) {

@@ -218,7 +218,12 @@ func decodePlanarInto(out []byte, stride int, src []byte, width, height int, vFl
 			outRow := out[dstY*stride : dstY*stride+width*4]
 			if pA != nil {
 				pARow := pA.data[srcOff : srcOff+width]
-				for x := range width {
+				x := 0
+				if useSIMD && n16 > 0 {
+					planarRGBARowSIMD(&p0Row[0], &p1Row[0], &p2Row[0], &pARow[0], &outRow[0], n16)
+					x = vecEnd
+				}
+				for ; x < width; x++ {
 					binary.LittleEndian.PutUint32(outRow[x*4:], uint32(p0Row[x])|uint32(p1Row[x])<<8|uint32(p2Row[x])<<16|uint32(pARow[x])<<24)
 				}
 			} else {
@@ -245,50 +250,11 @@ func decodePlanarInto(out []byte, stride int, src []byte, width, height int, vFl
 
 	shift := uint(cll - 1)
 	if pA != nil {
-		for y := range height {
-			dstY := y
-			if vFlip {
-				dstY = height - 1 - y
-			}
-			srcOff := y * width
-			yRow := p0.data[srcOff : srcOff+width]
-			aRow := pA.data[srcOff : srcOff+width]
-			outRow := out[dstY*stride : dstY*stride+width*4]
-			if cs {
-				cOff := (y >> 1) * cw
-				coRow := p1.data[cOff : cOff+cw]
-				cgRow := p2.data[cOff : cOff+cw]
-				x := 0
-				for ; x+1 < width; x += 2 {
-					cx := x >> 1
-					co := int(int8(coRow[cx] << shift))
-					cg := int(int8(cgRow[cx] << shift))
-					rb, gb, bb := 512+co-cg, 512+cg, 512-co-cg
-					yb := yRow[x : x+2 : x+2]
-					ab := aRow[x : x+2 : x+2]
-					y0, y1 := int(yb[0]), int(yb[1])
-					p0v := uint64(nsClampLUT[uint(y0+rb)&1023]) | uint64(nsClampLUT[uint(y0+gb)&1023])<<8 | uint64(nsClampLUT[uint(y0+bb)&1023])<<16 | uint64(ab[0])<<24
-					p1v := uint64(nsClampLUT[uint(y1+rb)&1023]) | uint64(nsClampLUT[uint(y1+gb)&1023])<<8 | uint64(nsClampLUT[uint(y1+bb)&1023])<<16 | uint64(ab[1])<<24
-					binary.LittleEndian.PutUint64(outRow[x*4:], p0v|p1v<<32)
-				}
-				if x < width {
-					cx := x >> 1
-					co := int(int8(coRow[cx] << shift))
-					cg := int(int8(cgRow[cx] << shift))
-					yy := 512 + int(yRow[x])
-					binary.LittleEndian.PutUint32(outRow[x*4:], uint32(nsClampLUT[uint(yy+co-cg)&1023])|uint32(nsClampLUT[uint(yy+cg)&1023])<<8|uint32(nsClampLUT[uint(yy-co-cg)&1023])<<16|uint32(aRow[x])<<24)
-				}
-			} else {
-				coRow := p1.data[srcOff : srcOff+width]
-				cgRow := p2.data[srcOff : srcOff+width]
-				for x := range width {
-					yy := 512 + int(yRow[x])
-					co := int(int8(coRow[x] << shift))
-					cg := int(int8(cgRow[x] << shift))
-					binary.LittleEndian.PutUint32(outRow[x*4:], uint32(nsClampLUT[uint(yy+co-cg)&1023])|uint32(nsClampLUT[uint(yy+cg)&1023])<<8|uint32(nsClampLUT[uint(yy-co-cg)&1023])<<16|uint32(aRow[x])<<24)
-				}
-			}
+		cStride := width
+		if cs {
+			cStride = cw
 		}
+		ycocgPlanesToRGBAAlpha(p0.data, p1.data, p2.data, pA.data, width, cStride, width, width, height, out, stride, shift, cs, vFlip)
 		return nil
 	}
 
@@ -444,6 +410,115 @@ func ycocgPlanesToRGBAOpaque(yPlane, coPlane, cgPlane []byte, yStride, cStride, 
 				cg := int(int8(cgRow[x] << shift))
 				binary.LittleEndian.PutUint32(outRow[x*4:], uint32(nsClampLUT[uint(yy+co-cg)&1023])|uint32(nsClampLUT[uint(yy+cg)&1023])<<8|uint32(nsClampLUT[uint(yy-co-cg)&1023])<<16|0xFF000000)
 			}
+		}
+	}
+}
+
+// ycocgPlanesToRGBAAlpha converts Y, Co, Cg and A planes to RGBA into dst
+// with row stride dstStride. Supports 2x2 chroma subsampling (cs=true) and
+// vertical flip (vFlip=true). R = clamp(Y+Co-Cg), G = clamp(Y+Cg),
+// B = clamp(Y-Co-Cg); alpha comes from the A plane.
+func ycocgPlanesToRGBAAlpha(yPlane, coPlane, cgPlane, aPlane []byte, yStride, cStride, aStride, width, height int, dst []byte, dstStride int, shift uint, cs, vFlip bool) {
+	n16 := width >> 4
+	vecEnd := n16 << 4
+	shift8 := uint64(8 + shift)
+
+	if cs {
+		// Process 2 rows at a time sharing the same subsampled Co/Cg chroma row.
+		y := 0
+		for ; y+1 < height; y += 2 {
+			dstY0, dstY1 := y, y+1
+			if vFlip {
+				dstY0, dstY1 = height-1-y, height-2-y
+			}
+			yRow0 := yPlane[y*yStride : y*yStride+width]
+			yRow1 := yPlane[(y+1)*yStride : (y+1)*yStride+width]
+			aRow0 := aPlane[y*aStride : y*aStride+width]
+			aRow1 := aPlane[(y+1)*aStride : (y+1)*aStride+width]
+			cOff := (y >> 1) * cStride
+			coRow := coPlane[cOff : cOff+(width+1)>>1]
+			cgRow := cgPlane[cOff : cOff+(width+1)>>1]
+			out0 := dst[dstY0*dstStride : dstY0*dstStride+width*4]
+			out1 := dst[dstY1*dstStride : dstY1*dstStride+width*4]
+
+			x := 0
+			if useSIMD && n16 > 0 {
+				yCoCg420Row2AlphaSIMD(&yRow0[0], &yRow1[0], &coRow[0], &cgRow[0], &aRow0[0], &aRow1[0], &out0[0], &out1[0], n16, shift8)
+				x = vecEnd
+			}
+			for ; x+1 < width; x += 2 {
+				cx := x >> 1
+				co := int(int8(coRow[cx] << shift))
+				cg := int(int8(cgRow[cx] << shift))
+				rb, gb, bb := 512+co-cg, 512+cg, 512-co-cg
+				ya0, ya1 := int(yRow0[x]), int(yRow0[x+1])
+				p0 := uint64(nsClampLUT[uint(ya0+rb)&1023]) | uint64(nsClampLUT[uint(ya0+gb)&1023])<<8 | uint64(nsClampLUT[uint(ya0+bb)&1023])<<16 | uint64(aRow0[x])<<24
+				p1 := uint64(nsClampLUT[uint(ya1+rb)&1023]) | uint64(nsClampLUT[uint(ya1+gb)&1023])<<8 | uint64(nsClampLUT[uint(ya1+bb)&1023])<<16 | uint64(aRow0[x+1])<<24
+				binary.LittleEndian.PutUint64(out0[x*4:], p0|p1<<32)
+				yb0, yb1 := int(yRow1[x]), int(yRow1[x+1])
+				q0 := uint64(nsClampLUT[uint(yb0+rb)&1023]) | uint64(nsClampLUT[uint(yb0+gb)&1023])<<8 | uint64(nsClampLUT[uint(yb0+bb)&1023])<<16 | uint64(aRow1[x])<<24
+				q1 := uint64(nsClampLUT[uint(yb1+rb)&1023]) | uint64(nsClampLUT[uint(yb1+gb)&1023])<<8 | uint64(nsClampLUT[uint(yb1+bb)&1023])<<16 | uint64(aRow1[x+1])<<24
+				binary.LittleEndian.PutUint64(out1[x*4:], q0|q1<<32)
+			}
+			if x < width {
+				cx := x >> 1
+				co := int(int8(coRow[cx] << shift))
+				cg := int(int8(cgRow[cx] << shift))
+				ya := 512 + int(yRow0[x])
+				yb := 512 + int(yRow1[x])
+				binary.LittleEndian.PutUint32(out0[x*4:], uint32(nsClampLUT[uint(ya+co-cg)&1023])|uint32(nsClampLUT[uint(ya+cg)&1023])<<8|uint32(nsClampLUT[uint(ya-co-cg)&1023])<<16|uint32(aRow0[x])<<24)
+				binary.LittleEndian.PutUint32(out1[x*4:], uint32(nsClampLUT[uint(yb+co-cg)&1023])|uint32(nsClampLUT[uint(yb+cg)&1023])<<8|uint32(nsClampLUT[uint(yb-co-cg)&1023])<<16|uint32(aRow1[x])<<24)
+			}
+		}
+		// Odd trailing row if height is odd.
+		if y < height {
+			dstY := y
+			if vFlip {
+				dstY = height - 1 - y
+			}
+			yRow := yPlane[y*yStride : y*yStride+width]
+			aRow := aPlane[y*aStride : y*aStride+width]
+			cOff := (y >> 1) * cStride
+			coRow := coPlane[cOff : cOff+(width+1)>>1]
+			cgRow := cgPlane[cOff : cOff+(width+1)>>1]
+			outRow := dst[dstY*dstStride : dstY*dstStride+width*4]
+			x := 0
+			if useSIMD && n16 > 0 {
+				yCoCg420RowAlphaSIMD(&yRow[0], &coRow[0], &cgRow[0], &aRow[0], &outRow[0], n16, shift8)
+				x = vecEnd
+			}
+			for ; x < width; x++ {
+				cx := x >> 1
+				co := int(int8(coRow[cx] << shift))
+				cg := int(int8(cgRow[cx] << shift))
+				yy := 512 + int(yRow[x])
+				binary.LittleEndian.PutUint32(outRow[x*4:], uint32(nsClampLUT[uint(yy+co-cg)&1023])|uint32(nsClampLUT[uint(yy+cg)&1023])<<8|uint32(nsClampLUT[uint(yy-co-cg)&1023])<<16|uint32(aRow[x])<<24)
+			}
+		}
+		return
+	}
+
+	// 4:4:4 YCoCg with alpha.
+	for y := range height {
+		dstY := y
+		if vFlip {
+			dstY = height - 1 - y
+		}
+		yRow := yPlane[y*yStride : y*yStride+width]
+		coRow := coPlane[y*cStride : y*cStride+width]
+		cgRow := cgPlane[y*cStride : y*cStride+width]
+		aRow := aPlane[y*aStride : y*aStride+width]
+		outRow := dst[dstY*dstStride : dstY*dstStride+width*4]
+		x := 0
+		if useSIMD && n16 > 0 {
+			yCoCg444RowAlphaSIMD(&yRow[0], &coRow[0], &cgRow[0], &aRow[0], &outRow[0], n16, shift8)
+			x = vecEnd
+		}
+		for ; x < width; x++ {
+			yy := 512 + int(yRow[x])
+			co := int(int8(coRow[x] << shift))
+			cg := int(int8(cgRow[x] << shift))
+			binary.LittleEndian.PutUint32(outRow[x*4:], uint32(nsClampLUT[uint(yy+co-cg)&1023])|uint32(nsClampLUT[uint(yy+cg)&1023])<<8|uint32(nsClampLUT[uint(yy-co-cg)&1023])<<16|uint32(aRow[x])<<24)
 		}
 	}
 }

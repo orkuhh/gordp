@@ -225,70 +225,16 @@ func DecodeNSCodecInto(dst []byte, dstStride int, data []byte, width, height int
 
 	hasAlpha := counts[3] != 0
 	yPlane, coPlane, cgPlane, aPlane := planes[0], planes[1], planes[2], planes[3]
+	yStride, cStride := width, width
+	if subsampling {
+		yStride = rw
+		cStride = rw >> 1
+	}
 	if !hasAlpha {
-		yStride, cStride := width, width
-		if subsampling {
-			yStride = rw
-			cStride = rw >> 1
-		}
 		ycocgPlanesToRGBAOpaque(yPlane, coPlane, cgPlane, yStride, cStride, width, height, dst, dstStride, shift, subsampling, vFlip, false)
 		return nil
 	}
-
-	if subsampling {
-		cw := rw >> 1
-		for y := range height {
-			dstY := y
-			if vFlip {
-				dstY = height - 1 - y
-			}
-			yRow := yPlane[y*rw : y*rw+width]
-			coRow := coPlane[(y>>1)*cw : (y>>1)*cw+(width+1)>>1]
-			cgRow := cgPlane[(y>>1)*cw : (y>>1)*cw+(width+1)>>1]
-			aRow := aPlane[y*width : (y+1)*width]
-			out := dst[dstY*dstStride : dstY*dstStride+width*4]
-			x := 0
-			for ; x+1 < width; x += 2 {
-				ci := x >> 1
-				co := int(int8(coRow[ci] << shift))
-				cg := int(int8(cgRow[ci] << shift))
-				rb, gb, bb := 512+co-cg, 512+cg, 512-co-cg
-				yb := yRow[x : x+2 : x+2]
-				ab := aRow[x : x+2 : x+2]
-				y0, y1 := int(yb[0]), int(yb[1])
-				p0 := uint64(nsClampLUT[uint(y0+rb)&1023]) | uint64(nsClampLUT[uint(y0+gb)&1023])<<8 | uint64(nsClampLUT[uint(y0+bb)&1023])<<16 | uint64(ab[0])<<24
-				p1 := uint64(nsClampLUT[uint(y1+rb)&1023]) | uint64(nsClampLUT[uint(y1+gb)&1023])<<8 | uint64(nsClampLUT[uint(y1+bb)&1023])<<16 | uint64(ab[1])<<24
-				binary.LittleEndian.PutUint64(out[x*4:], p0|p1<<32)
-			}
-			if x < width {
-				ci := x >> 1
-				co := int(int8(coRow[ci] << shift))
-				cg := int(int8(cgRow[ci] << shift))
-				yv := 512 + int(yRow[x])
-				binary.LittleEndian.PutUint32(out[x*4:], uint32(nsClampLUT[uint(yv+co-cg)&1023])|uint32(nsClampLUT[uint(yv+cg)&1023])<<8|uint32(nsClampLUT[uint(yv-co-cg)&1023])<<16|uint32(aRow[x])<<24)
-			}
-		}
-		return nil
-	}
-
-	for y := range height {
-		dstY := y
-		if vFlip {
-			dstY = height - 1 - y
-		}
-		off := y * width
-		yRow := yPlane[off : off+width]
-		coRow := coPlane[off : off+width]
-		cgRow := cgPlane[off : off+width]
-		aRow := aPlane[off : off+width]
-		out := dst[dstY*dstStride : dstY*dstStride+width*4]
-		for x := range width {
-			yv := 512 + int(yRow[x])
-			co := int(int8(coRow[x] << shift))
-			cg := int(int8(cgRow[x] << shift))
-			binary.LittleEndian.PutUint32(out[x*4:], uint32(nsClampLUT[uint(yv+co-cg)&1023])|uint32(nsClampLUT[uint(yv+cg)&1023])<<8|uint32(nsClampLUT[uint(yv-co-cg)&1023])<<16|uint32(aRow[x])<<24)
-		}
-	}
+	ycocgPlanesToRGBAAlpha(yPlane, coPlane, cgPlane, aPlane, yStride, cStride, width, width, height, dst, dstStride, shift, subsampling, vFlip)
 	return nil
 }
 
