@@ -269,6 +269,19 @@ func (b *SVCBatch) Flush() error {
 	return nil
 }
 
+// Discard releases an active batch without writing buffered chunks. It is a
+// safe no-op after Flush has already completed, and is meant to be deferred so
+// an early return or panic in the transport still releases the transmit lock.
+func (b *SVCBatch) Discard() {
+	if b == nil || b.closed {
+		return
+	}
+	b.closed = true
+	if b.batched {
+		b.inner.Discard()
+	}
+}
+
 // SendSVCChunks sends data on a static virtual channel in chunks of at most
 // chunkSize bytes, setting First on the first chunk and Last on the last.
 // baseFlags is ORed into every chunk's flags. Chunks are coalesced into
@@ -286,6 +299,7 @@ func (p *Protocol) SendSVCChunks(t *tpkt.Protocol, userID, channelID uint16, bas
 	if err != nil {
 		return err
 	}
+	defer batch.Discard()
 	totalLen := uint32(len(data)) // #nosec G115 -- PDU length field is 32-bit
 	for off := 0; off < len(data); off += chunkSize {
 		end := min(off+chunkSize, len(data))

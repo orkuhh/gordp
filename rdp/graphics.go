@@ -236,6 +236,7 @@ func (h *DisplayControlHandler) sendDynamicLocked(channelID uint32, drdynvcCh ui
 		if err != nil {
 			return err
 		}
+		defer batch.Discard()
 		first := true
 		for len(data) > 0 {
 			var hn int

@@ -108,6 +108,29 @@ func (c *batchTestConn) clearFailure() {
 	c.failAfter = -1
 }
 
+type panicWriteNetConn struct {
+	writes int
+	value  any
+}
+
+func (c *panicWriteNetConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c *panicWriteNetConn) Close() error                     { return nil }
+func (c *panicWriteNetConn) LocalAddr() net.Addr              { return batchTestAddr("local") }
+func (c *panicWriteNetConn) RemoteAddr() net.Addr             { return batchTestAddr("remote") }
+func (c *panicWriteNetConn) SetDeadline(time.Time) error      { return nil }
+func (c *panicWriteNetConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *panicWriteNetConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *panicWriteNetConn) Write([]byte) (int, error) {
+	c.writes++
+	panic(c.value)
+}
+
+func catchBatchPanic(fn func()) (got any) {
+	defer func() { got = recover() }()
+	fn()
+	return nil
+}
+
 func newBatchTestClient(conn net.Conn) *Client {
 	c := &Client{
 		conn:         conn,
@@ -813,6 +836,91 @@ func TestBatchConcurrentCallers(t *testing.T) {
 				t.Fatalf("write %d routed to unexpected channel %d", i, f.channelID)
 			}
 		}
+	}
+}
+
+func TestBatchPanicReleasesTransportLock(t *testing.T) {
+	fresh := batchTestData(3000)
+	cases := []struct {
+		name   string
+		size   int
+		sender func(c *Client) func([]byte) error
+		want   func([]byte) []byte
+	}{
+		{
+			name: "SendChannel_final_flush",
+			size: 3000,
+			sender: func(c *Client) func([]byte) error {
+				return func(d []byte) error { return c.SendChannel("cliprdr", d) }
+			},
+			want: func(d []byte) []byte { return refSendChannelWire(1001, 1004, d, channelChunkLength, true) },
+		},
+		{
+			name: "SendChannel_auto_flush",
+			size: 1 << 20,
+			sender: func(c *Client) func([]byte) error {
+				return func(d []byte) error { return c.SendChannel("cliprdr", d) }
+			},
+			want: func(d []byte) []byte { return refSendChannelWire(1001, 1004, d, channelChunkLength, true) },
+		},
+		{
+			name: "sendDRDYNVC_auto_flush",
+			size: 1 << 20,
+			sender: func(c *Client) func([]byte) error {
+				h := NewDisplayControlHandler(c)
+				h.Initialize(1005)
+				return h.sendDRDYNVC
+			},
+			want: func(d []byte) []byte { return refSendChannelWire(1001, 1005, d, channelChunkLength, false) },
+		},
+		{
+			name: "sendDynamic_final_flush",
+			size: 5000,
+			sender: func(c *Client) func([]byte) error {
+				h := NewDisplayControlHandler(c)
+				h.Initialize(1005)
+				return func(d []byte) error { return h.sendDynamic(5, d) }
+			},
+			want: func(d []byte) []byte { return refSendDynamicWire(1001, 1005, 5, d, channelChunkLength) },
+		},
+		{
+			name: "sendDynamic_auto_flush",
+			size: 262144,
+			sender: func(c *Client) func([]byte) error {
+				h := NewDisplayControlHandler(c)
+				h.Initialize(1005)
+				return func(d []byte) error { return h.sendDynamic(5, d) }
+			},
+			want: func(d []byte) []byte { return refSendDynamicWire(1001, 1005, 5, d, channelChunkLength) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pw := &panicWriteNetConn{value: "write panic"}
+			c := newBatchTestClient(pw)
+			send := tc.sender(c)
+			if got := catchBatchPanic(func() { _ = send(batchTestData(tc.size)) }); got != "write panic" {
+				t.Fatalf("panic = %v, want write panic", got)
+			}
+			if pw.writes != 1 {
+				t.Fatalf("panic writer writes = %d, want 1", pw.writes)
+			}
+			// The transmit mutex must have been released on panic: retry through
+			// the same client with a healthy writer and verify a clean message.
+			good := newBatchTestConn()
+			c.conn = good
+			if err := send(fresh); err != nil {
+				t.Fatalf("send after panic: %v", err)
+			}
+			if good.writes != 1 {
+				t.Fatalf("healthy retry writes = %d, want 1", good.writes)
+			}
+			got := good.bytes()
+			want := tc.want(fresh)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("wire after panic differs: %s", firstDiff(got, want))
+			}
+		})
 	}
 }
 

@@ -141,6 +141,24 @@ func (c *zeroWriteConn) Write(p []byte) (int, error) {
 	return 0, nil
 }
 
+type panicWriteConn struct {
+	writes int
+	value  any
+}
+
+func (c *panicWriteConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *panicWriteConn) Close() error             { return nil }
+func (c *panicWriteConn) Write(p []byte) (int, error) {
+	c.writes++
+	panic(c.value)
+}
+
+func catchPanic(fn func()) (got any) {
+	defer func() { got = recover() }()
+	fn()
+	return nil
+}
+
 type frameSpec struct {
 	h1      [3]byte
 	h1Len   int
@@ -465,6 +483,108 @@ func TestTxBatchWriteErrorResetsState(t *testing.T) {
 	if !bytes.Equal(gotConn.buf.Bytes(), refSingle.buf.Bytes()) {
 		t.Fatal("stream after Append error contains stale buffered frames")
 	}
+}
+
+func TestTxBatchPanicReleasesLock(t *testing.T) {
+	frames := testFrames()
+
+	t.Run("Flush", func(t *testing.T) {
+		pw := &panicWriteConn{value: "flush panic"}
+		p := New(pw)
+		b := p.BeginBatch()
+		appendFrames(t, &b, frames[:1])
+		if got := catchPanic(func() { _ = b.Flush() }); got != "flush panic" {
+			t.Fatalf("Flush panic = %v, want flush panic", got)
+		}
+		if pw.writes != 1 {
+			t.Fatalf("panic writer writes = %d, want 1", pw.writes)
+		}
+		// Flush already marked the batch inactive; Discard must be a safe no-op.
+		b.Discard()
+		if p.txUsed != 0 {
+			t.Fatalf("txUsed = %d after panicking Flush", p.txUsed)
+		}
+		// The transmit lock must be free: reuse the protocol with a healthy writer.
+		good := newBatchTestConn()
+		p.conn = good
+		b2 := p.BeginBatch()
+		appendFrames(t, &b2, frames)
+		if err := b2.Flush(); err != nil {
+			t.Fatalf("Flush after panicking Flush: %v", err)
+		}
+		ref := newBatchTestConn()
+		sendFramesRef(t, New(ref), frames)
+		if !bytes.Equal(good.buf.Bytes(), ref.buf.Bytes()) {
+			t.Fatal("recovered stream differs after panicking Flush")
+		}
+	})
+
+	t.Run("AppendAutoFlush", func(t *testing.T) {
+		pw := &panicWriteConn{value: "append panic"}
+		p := New(pw)
+		payload := bytes.Repeat([]byte{0x44}, 1600)
+		b := p.BeginBatch()
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+				b.Discard()
+			}()
+			for i := 0; i < 300; i++ {
+				if err := b.AppendFixedHeaders([3]byte{2, 0xF0, 0x80}, 3, [8]byte{}, 8, [18]byte{}, 10, payload); err != nil {
+					t.Fatalf("append %d: %v", i, err)
+				}
+			}
+		}()
+		if !panicked {
+			t.Fatal("expected panic from auto-flush inside AppendFixedHeaders")
+		}
+		if pw.writes != 1 {
+			t.Fatalf("panic writer writes = %d, want 1", pw.writes)
+		}
+		if p.txUsed != 0 {
+			t.Fatalf("txUsed = %d after Discard, want 0", p.txUsed)
+		}
+		good := newBatchTestConn()
+		p.conn = good
+		b2 := p.BeginBatch()
+		appendFrames(t, &b2, frames[:1])
+		if err := b2.Flush(); err != nil {
+			t.Fatalf("Flush after panicking auto-flush: %v", err)
+		}
+		ref := newBatchTestConn()
+		sendFramesRef(t, New(ref), frames[:1])
+		if !bytes.Equal(good.buf.Bytes(), ref.buf.Bytes()) {
+			t.Fatal("recovered stream differs after panicking auto-flush")
+		}
+	})
+
+	t.Run("DiscardDropsWithoutWriting", func(t *testing.T) {
+		conn := newBatchTestConn()
+		p := New(conn)
+		b := p.BeginBatch()
+		appendFrames(t, &b, frames)
+		b.Discard()
+		b.Discard() // idempotent
+		if conn.writes != 0 {
+			t.Fatalf("Discard wrote %d times, want 0", conn.writes)
+		}
+		if p.txUsed != 0 {
+			t.Fatalf("txUsed = %d after Discard", p.txUsed)
+		}
+		b2 := p.BeginBatch()
+		appendFrames(t, &b2, frames[:1])
+		if err := b2.Flush(); err != nil {
+			t.Fatalf("Flush after Discard: %v", err)
+		}
+		ref := newBatchTestConn()
+		sendFramesRef(t, New(ref), frames[:1])
+		if !bytes.Equal(conn.buf.Bytes(), ref.buf.Bytes()) {
+			t.Fatal("stream after Discard differs")
+		}
+	})
 }
 
 func TestTxBatchValidation(t *testing.T) {

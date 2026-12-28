@@ -134,15 +134,32 @@ func (b *TxBatch) AppendFixedHeaders(h1 [3]byte, h1Len int, h2 [8]byte, h2Len in
 
 // Flush writes any buffered packets and releases the transmit lock. It is
 // safe to call Flush more than once; only the first call flushes and unlocks.
+// The lock is released even if the underlying Write panics.
 func (b *TxBatch) Flush() error {
 	if b == nil || !b.active {
 		return nil
 	}
 	b.active = false
 	p := b.p
-	err := p.flushTxLocked()
+	defer p.txMu.Unlock()
+	return p.flushTxLocked()
+}
+
+// Discard releases an active batch without writing any buffered packets. It
+// is a safe no-op after Flush has already completed. Discard is intended for
+// deferred cleanup so the transmit lock is released if a Write panics or a
+// send exits early.
+func (b *TxBatch) Discard() {
+	if b == nil || !b.active {
+		return
+	}
+	b.active = false
+	p := b.p
+	p.txUsed = 0
+	if cap(p.txBuf) > txBatchLimit {
+		p.txBuf = nil
+	}
 	p.txMu.Unlock()
-	return err
 }
 
 // SendChunks writes a TPKT header, optional protocol header, and payload as a
