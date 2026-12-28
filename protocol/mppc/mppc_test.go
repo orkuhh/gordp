@@ -2,6 +2,7 @@ package mppc
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 )
 
@@ -97,5 +98,130 @@ func TestCorrupt(t *testing.T) {
 	var e Decompressor
 	for i := range islandRDP5 {
 		_, _ = e.Decompress(islandRDP5[:i], Compressed|AtFront|Type64K)
+	}
+}
+
+func TestWrappedSourceMatches(t *testing.T) {
+	for _, big := range []bool{false, true} {
+		kind, hLen, maxLen := "8K", 8<<10, 8191
+		if big {
+			kind, hLen, maxLen = "64K", 64<<10, 65535
+		}
+		hist := testHistory(hLen, 42)
+		offsets := []int{1, 2, 4, 8, 4095}
+		if big {
+			offsets = append(offsets, 65535)
+		}
+		for _, offset := range offsets {
+			// length > offset: overlapping wrapped source.
+			l := max(3, offset+1)
+			if l > offset && l <= maxLen && l <= hLen {
+				checkParity(t, fmt.Sprintf("%s wrap off=%d len=%d overlap", kind, offset, l),
+					big, hist, 0, matchPacket(big, offset, l))
+			}
+			// length <= offset: non-overlapping wrapped source (minimum match
+			// length is 3, so this is only encodable for offset >= 3).
+			if offset >= 3 {
+				l = min(offset, maxLen)
+				if l <= offset && l >= 3 && l <= hLen {
+					checkParity(t, fmt.Sprintf("%s wrap off=%d len=%d no-overlap", kind, offset, l),
+						big, hist, 0, matchPacket(big, offset, l))
+				}
+			}
+		}
+
+		// Wrapped source with pos > 0 exercises both the h[src:] and h[:...]
+		// pieces, including dst overlapping the first source piece.
+		type wrapCase struct{ pos, offset, length int }
+		cases := []wrapCase{
+			{0, 1, 9},         // wrapped byte fill
+			{1, 2, 5},         // offset 2 seed crosses wrap, short run
+			{1, 2, 9},         // offset 2 seed crosses wrap, 8-byte seed
+			{3, 4, 5},         // offset 4 seed crosses wrap, short run
+			{3, 4, 9},         // offset 4 seed crosses wrap, 8-byte seed
+			{100, 200, 150},   // length <= offset, wraps past hLen
+			{100, 200, 300},   // length > offset, wraps past hLen
+			{1000, 6000, 7000}, // length > offset, seed crosses the wrap
+		}
+		if big {
+			cases = append(cases, wrapCase{1000, 60000, 62000}) // length > offset, large piece
+		} else {
+			cases = append(cases, wrapCase{5000, 6000, 3000}) // source overlaps dst near end
+		}
+		for _, c := range cases {
+			checkParity(t, fmt.Sprintf("%s wrap pos=%d off=%d len=%d", kind, c.pos, c.offset, c.length),
+				big, hist, c.pos, matchPacket(big, c.offset, c.length))
+		}
+
+		// Offsets at or beyond the history size use the reference ring formula.
+		var badOffsets []int
+		if big {
+			badOffsets = []int{65536, 66000, 67903}
+		} else {
+			badOffsets = []int{8192, 8200, 8500}
+		}
+		for _, offset := range badOffsets {
+			for _, length := range []int{3, 200} {
+				checkParity(t, fmt.Sprintf("%s wrap off=%d len=%d >=hLen", kind, offset, length),
+					big, hist, 0, matchPacket(big, offset, length))
+				if length <= hLen-100 {
+					checkParity(t, fmt.Sprintf("%s wrap pos=100 off=%d len=%d >=hLen", kind, offset, length),
+						big, hist, 100, matchPacket(big, offset, length))
+				}
+			}
+		}
+	}
+}
+
+func TestOffset1Runs(t *testing.T) {
+	for _, big := range []bool{false, true} {
+		kind, hLen := "8K", 8<<10
+		if big {
+			kind, hLen = "64K", 64<<10
+		}
+		hist := make([]byte, hLen)
+		for n := 3; n <= 17; n++ {
+			w := &bitWriter{}
+			putLiteral(w, 'A')
+			putMatch(w, big, 1, n)
+			checkParity(t, fmt.Sprintf("%s offset=1 len=%d", kind, n), big, hist, 0, w.flush())
+		}
+	}
+	w := &bitWriter{}
+	putLiteral(w, 'A')
+	putMatch(w, true, 1, 60000)
+	got := func() []byte {
+		var d Decompressor
+		out, err := d.Decompress(w.flush(), Compressed|AtFront|Type64K)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}()
+	if len(got) != 60001 {
+		t.Fatalf("offset=1 len=60000: got %d bytes", len(got))
+	}
+	for i, b := range got {
+		if b != 'A' {
+			t.Fatalf("offset=1 len=60000: byte %d = %q", i, b)
+		}
+	}
+	checkParity(t, "64K offset=1 len=60000", true, make([]byte, 64<<10), 0, w.flush())
+}
+
+func TestFillByteLengths(t *testing.T) {
+	lengths := make([]int, 0, 18)
+	for n := 1; n <= 17; n++ {
+		lengths = append(lengths, n)
+	}
+	lengths = append(lengths, 60000)
+	for _, n := range lengths {
+		dst := make([]byte, n)
+		fillByte(dst, 0xa5)
+		for i, b := range dst {
+			if b != 0xa5 {
+				t.Fatalf("fillByte len=%d: dst[%d] = %#x, want 0xa5", n, i, b)
+			}
+		}
 	}
 }

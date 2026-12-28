@@ -115,25 +115,18 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 			dst := h[pos:end]
 			switch offset {
 			case 1:
-				b := h[src]
-				for i := range dst {
-					dst[i] = b
-				}
+				fillByte(dst, h[src])
 			case 2:
 				if length >= 2 {
 					dst[0], dst[1] = h[src], h[src+1]
-					for copied := 2; copied < length; {
-						copied += copy(dst[copied:], dst[:copied])
-					}
+					doubleCopy(dst, 2)
 				} else {
 					dst[0] = h[src]
 				}
 			case 4:
 				if length >= 4 {
 					copy(dst[:4], h[src:pos])
-					for copied := 4; copied < length; {
-						copied += copy(dst[copied:], dst[:copied])
-					}
+					doubleCopy(dst, 4)
 				} else {
 					copy(dst, h[src:src+length])
 				}
@@ -142,14 +135,64 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 					copy(dst, h[src:src+length])
 				} else {
 					copied := copy(dst, h[src:pos])
-					for copied < length {
-						copied += copy(dst[copied:], dst[:copied])
-					}
+					doubleCopy(dst, copied)
 				}
 			}
 			pos = end
 			continue
 		}
+		if offset < hLen {
+			src += hLen
+			dst := h[pos : pos+length]
+			if length <= offset {
+				n1 := min(length, hLen-src)
+				copy(dst[:n1], h[src:src+n1])
+				if n1 < length {
+					copy(dst[n1:], h[:length-n1])
+				}
+			} else {
+				switch offset {
+				case 1:
+					fillByte(dst, h[src])
+				case 2:
+					n1 := min(2, hLen-src)
+					copy(dst[:n1], h[src:src+n1])
+					if n1 < 2 {
+						copy(dst[n1:2], h[:2-n1])
+					}
+					if length >= 8 {
+						v := uint64(binary.LittleEndian.Uint16(dst[:2])) * 0x0001000100010001
+						binary.LittleEndian.PutUint64(dst, v)
+						doubleCopy(dst, 8)
+					} else {
+						doubleCopy(dst, 2)
+					}
+				case 4:
+					n1 := min(4, hLen-src)
+					copy(dst[:n1], h[src:src+n1])
+					if n1 < 4 {
+						copy(dst[n1:4], h[:4-n1])
+					}
+					if length >= 8 {
+						p := uint64(binary.LittleEndian.Uint32(dst[:4]))
+						binary.LittleEndian.PutUint64(dst, p|p<<32)
+						doubleCopy(dst, 8)
+					} else {
+						doubleCopy(dst, 4)
+					}
+				default:
+					n1 := min(offset, hLen-src)
+					copy(dst[:n1], h[src:src+n1])
+					if n1 < offset {
+						copy(dst[n1:offset], h[:offset-n1])
+					}
+					doubleCopy(dst, offset)
+				}
+			}
+			pos += length
+			continue
+		}
+		// Offsets past the history size keep the reference ring formula.
 		for i := 0; i < length; i++ {
 			h[pos] = h[(src+i)&mask]
 			pos++
@@ -157,6 +200,27 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	}
 	d.pos = pos
 	return h[start:pos], nil
+}
+
+// fillByte fills dst with b.
+func fillByte(dst []byte, b byte) {
+	n := len(dst)
+	if n < 8 {
+		for i := range dst {
+			dst[i] = b
+		}
+		return
+	}
+	v := uint64(b) * 0x0101010101010101
+	binary.LittleEndian.PutUint64(dst, v)
+	doubleCopy(dst, 8)
+}
+
+// doubleCopy repeats the already-filled prefix dst[:copied] across dst.
+func doubleCopy(dst []byte, copied int) {
+	for copied < len(dst) {
+		copied += copy(dst[copied:], dst[:copied])
+	}
 }
 
 func (d *Decompressor) setType(big bool) {
