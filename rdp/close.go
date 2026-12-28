@@ -18,6 +18,7 @@ func (c *Client) Close() error {
 	c.connMu.Lock()
 	if c.closed {
 		c.connMu.Unlock()
+		c.lastReadDoneCh = nil
 		c.readWatchMu.Unlock()
 		return nil
 	}
@@ -27,6 +28,7 @@ func (c *Client) Close() error {
 	// Stop and release any cached ReadUpdate cancellation registration so a
 	// long-lived context cannot retain the client or fire after Close.
 	c.clearReadWatchLocked()
+	c.lastReadDoneCh = nil
 	c.readWatchMu.Unlock()
 
 	var err error

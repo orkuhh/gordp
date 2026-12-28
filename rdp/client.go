@@ -39,9 +39,14 @@ type Client struct {
 	// path; readCtxActive remains honored for direct/test use.
 	readCtxDepth atomic.Int32
 	// readWatch caches the context.AfterFunc registration for ReadUpdate's
-	// current cancellation context; readWatchMu serializes only swaps/clears.
-	readWatchMu sync.Mutex
-	readWatch   atomic.Pointer[readCtxWatcher]
+	// current cancellation context after a 2-hit promotion; readWatchMu
+	// serializes only swaps/clears. One-shot contexts run on a reusable
+	// uncached watcher instead of lingering in the cache.
+	readWatchMu    sync.Mutex
+	readWatch      atomic.Pointer[readCtxWatcher]
+	lastReadDoneCh <-chan struct{} // guarded by readWatchMu
+	uncachedBusy   atomic.Bool
+	uncachedWatch  readCtxWatcher
 
 	conn       net.Conn
 	buffReader *bufio.Reader

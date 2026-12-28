@@ -505,8 +505,12 @@ func BenchmarkWire_ReadUpdate_SessionCancelCtx(b *testing.B) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if _, err := c.ReadUpdate(ctx); err != nil {
-		b.Fatal(err)
+	// Two warmups: the first seeds the cancellation-key cache; the second
+	// promotes the session context onto the lock-free cached fast path.
+	for range 2 {
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			b.Fatal(err)
+		}
 	}
 
 	b.SetBytes(int64(len(pkt)))

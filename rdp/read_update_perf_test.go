@@ -550,6 +550,98 @@ func TestClientReadByteBeforeAfterTLSAndClosed(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
+// TestReadWatchStoppedPreventsRacingArm verifies that detaching a watcher marks
+// it stopped before stopping its AfterFunc, so a racing ReadUpdate that loaded
+// the old pointer cannot arm a dead registration.
+func TestReadWatchStoppedPreventsRacingArm(t *testing.T) {
+	pkt := makeFastPathUpdatePDU(64)
+	c := newBenchRDPClient(&benchLoopConn{stream: pkt})
+	defer c.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Seed the cancellation key, then promote it to the cached fast path.
+	for range 2 {
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			t.Fatalf("warmup ReadUpdate: %v", err)
+		}
+	}
+	w := c.readWatch.Load()
+	require.NotNil(t, w)
+	require.Equal(t, int32(readWatchIdle), w.state.Load())
+
+	c.readWatchMu.Lock()
+	c.clearReadWatchLocked()
+	c.readWatchMu.Unlock()
+	require.Nil(t, c.readWatch.Load())
+	require.Equal(t, int32(readWatchStopped), w.state.Load())
+	assert.False(t, w.state.CompareAndSwap(readWatchIdle, readWatchReading),
+		"a stopped watcher must never be armable by a racing ReadUpdate")
+
+	// Same invariant on the dropReadWatch path.
+	if _, err := c.ReadUpdate(ctx); err != nil {
+		t.Fatalf("ReadUpdate after clear: %v", err)
+	}
+	w2 := c.readWatch.Load()
+	require.NotNil(t, w2)
+	require.NotEqual(t, w, w2)
+	c.dropReadWatch(w2)
+	require.Nil(t, c.readWatch.Load())
+	require.Equal(t, int32(readWatchStopped), w2.state.Load())
+	assert.False(t, w2.state.CompareAndSwap(readWatchIdle, readWatchReading),
+		"a dropped watcher must never be armable by a racing ReadUpdate")
+}
+
+// TestClearReadWatchLeavesLiveReadingWatcherRunning verifies that detaching a
+// watcher while a read is active does not stop its cancellation callback; the
+// read still unblocks on cancel and the finish path stops the detached watcher.
+func TestClearReadWatchLeavesLiveReadingWatcherRunning(t *testing.T) {
+	cliConn, srvConn := net.Pipe()
+	defer srvConn.Close()
+
+	rsc := &readSignalConn{Conn: cliConn, started: make(chan struct{}, 1)}
+	c := &Client{conn: rsc}
+	c.initProtocolLayers()
+	defer c.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	payload := rdpFastPathPayload()
+	for range 2 {
+		rdpRequireFrameDelivered(t, srvConn, c, ctx, payload, "seed+promote")
+	}
+	w := c.readWatch.Load()
+	require.NotNil(t, w)
+	require.Equal(t, int32(readWatchIdle), w.state.Load())
+
+	rdpDrainReadSignal(rsc.started)
+	resCh := make(chan error, 1)
+	go func() {
+		_, err := c.ReadUpdate(ctx)
+		resCh <- err
+	}()
+	rdpWaitSignal(t, rsc.started, "blocked cached ReadUpdate")
+	require.Equal(t, int32(readWatchReading), w.state.Load())
+
+	c.readWatchMu.Lock()
+	c.clearReadWatchLocked()
+	c.readWatchMu.Unlock()
+	require.Nil(t, c.readWatch.Load())
+	require.Equal(t, int32(readWatchReading), w.state.Load(),
+		"clear must not stop a live reading watcher underneath its reader")
+
+	cancel()
+	select {
+	case err := <-resCh:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation callback was stopped; blocked read did not unblock")
+	}
+	require.Equal(t, int32(readWatchStopped), w.state.Load())
+
+	rdpRequireFrameDelivered(t, srvConn, c, context.Background(), payload, "after detached cancel")
+}
+
 // TestReadUpdateSessionCtxZeroAllocs verifies a reused session context keeps
 // ReadUpdate at zero allocations per call.
 func TestReadUpdateSessionCtxZeroAllocs(t *testing.T) {
@@ -559,8 +651,10 @@ func TestReadUpdateSessionCtxZeroAllocs(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := c.ReadUpdate(ctx); err != nil {
-		t.Fatalf("warmup ReadUpdate: %v", err)
+	for range 2 {
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			t.Fatalf("warmup ReadUpdate: %v", err)
+		}
 	}
 
 	allocs := testing.AllocsPerRun(100, func() {

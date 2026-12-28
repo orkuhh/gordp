@@ -36,13 +36,16 @@ var updateCounter atomic.Int64
 // ReadUpdate wins reading->idle (and the callback skips touching the deadline).
 // A callback that fires while no read is active moves idle->firedIdle without
 // touching the connection, so it cannot poison a later read with a stale past
-// deadline.
+// deadline. Detaching a watcher from c.readWatch moves idle->stopped BEFORE
+// calling stop(), so a racing ReadUpdate that loaded the old watcher can never
+// arm a dead AfterFunc registration.
 const (
 	readWatchIdle int32 = iota
 	readWatchReading
 	readWatchCancelling
 	readWatchCancelled
 	readWatchFiredIdle
+	readWatchStopped
 )
 
 // readCtxWatcher is an immutable per-context registration for ReadUpdate
@@ -54,6 +57,7 @@ type readCtxWatcher struct {
 	stop   func() bool
 	done   chan struct{} // closed once the AfterFunc callback has returned
 	state  atomic.Int32
+	pooled bool // true when this is the reusable one-shot scratch watcher
 }
 
 // cancel runs on the context.AfterFunc callback goroutine.
@@ -88,14 +92,16 @@ func newReadCtxWatcher(c *Client, ctx context.Context, doneCh <-chan struct{}) *
 	return w
 }
 
-// acquireReadWatch returns the cached watcher for doneCh, installing a new one
-// (and stopping any previous registration) when the context changes.
-func (c *Client) acquireReadWatch(ctx context.Context, doneCh <-chan struct{}) (*readCtxWatcher, error) {
+// acquireReadWatch handles a cache miss for doneCh. The first consecutive call
+// with a cancellation channel runs with a one-shot watcher that is stopped
+// before ReadUpdate returns; the second consecutive call promotes that channel
+// to the cached lock-free fast path used by session loops.
+func (c *Client) acquireReadWatch(ctx context.Context, doneCh <-chan struct{}) (*readCtxWatcher, bool, error) {
 	c.readWatchMu.Lock()
 	defer c.readWatchMu.Unlock()
 
 	if w := c.readWatch.Load(); w != nil && w.doneCh == doneCh {
-		return w, nil
+		return w, true, nil
 	}
 	c.clearReadWatchLocked()
 
@@ -103,31 +109,106 @@ func (c *Client) acquireReadWatch(ctx context.Context, doneCh <-chan struct{}) (
 	closed := c.closed
 	c.connMu.RUnlock()
 	if closed {
-		return nil, net.ErrClosed
+		return nil, false, net.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	w := newReadCtxWatcher(c, ctx, doneCh)
-	c.readWatch.Store(w)
-	return w, nil
+
+	promote := c.lastReadDoneCh == doneCh
+	c.lastReadDoneCh = doneCh
+	if promote {
+		w := newReadCtxWatcher(c, ctx, doneCh)
+		c.readWatch.Store(w)
+		return w, true, nil
+	}
+	if c.uncachedBusy.CompareAndSwap(false, true) {
+		w := &c.uncachedWatch
+		w.c = c
+		w.doneCh = doneCh
+		w.done = make(chan struct{})
+		w.state.Store(readWatchIdle)
+		w.pooled = true
+		w.stop = nil
+		w.stop = context.AfterFunc(ctx, w.cancel)
+		return w, false, nil
+	}
+	return newReadCtxWatcher(c, ctx, doneCh), false, nil
 }
 
-// clearReadWatchLocked stops the cached registration. Caller must hold
-// readWatchMu.
+// retireDetachedReadWatch disarms a watcher that has already been removed from
+// c.readWatch. An idle watcher is marked stopped BEFORE stop() so a racing
+// ReadUpdate that loaded it fails CAS(idle, reading) and never arms a dead
+// AfterFunc registration. A live reading watcher is left alone; its reader's
+// finish path notices it is detached and stops it.
+func (c *Client) retireDetachedReadWatch(w *readCtxWatcher) {
+	for {
+		switch w.state.Load() {
+		case readWatchIdle:
+			if w.state.CompareAndSwap(readWatchIdle, readWatchStopped) {
+				if !w.stop() {
+					<-w.done
+				}
+				return
+			}
+		case readWatchFiredIdle:
+			<-w.done
+			w.state.CompareAndSwap(readWatchFiredIdle, readWatchStopped)
+			return
+		case readWatchStopped:
+			return
+		case readWatchReading:
+			// A racing ReadUpdate armed this watcher before it was detached.
+			// Do not prevent its cancellation callback from firing; the read's
+			// finish path will stop it once it completes.
+			return
+		case readWatchCancelling:
+			<-w.done
+		case readWatchCancelled:
+			// A callback that fired while a read was active may have installed
+			// a past read deadline; clear it. A callback that fired while idle
+			// touched nothing.
+			c.clearReadDeadline()
+			if w.state.CompareAndSwap(readWatchCancelled, readWatchStopped) {
+				return
+			}
+		}
+	}
+}
+
+// stopFinishedReadWatch stops a one-shot or detached watcher after a normal
+// reading->idle transition. State is already idle, so a racing callback can
+// only observe idle/stopped and never touches the connection.
+func (c *Client) stopFinishedReadWatch(w *readCtxWatcher) {
+	for {
+		switch w.state.Load() {
+		case readWatchIdle:
+			if w.state.CompareAndSwap(readWatchIdle, readWatchStopped) {
+				if !w.stop() {
+					<-w.done
+				}
+				return
+			}
+		case readWatchFiredIdle:
+			<-w.done
+			w.state.CompareAndSwap(readWatchFiredIdle, readWatchStopped)
+			return
+		case readWatchStopped:
+			return
+		default:
+			return
+		}
+	}
+}
+
+// clearReadWatchLocked detaches and disarms the cached registration. Caller
+// must hold readWatchMu.
 func (c *Client) clearReadWatchLocked() {
 	w := c.readWatch.Swap(nil)
 	if w == nil {
 		return
 	}
-	if !w.stop() {
-		<-w.done
-	}
-	// A callback that fired while a read was active may have installed a past
-	// read deadline; clear it. A callback that fired while idle touched nothing.
-	if w.state.Load() == readWatchCancelled {
-		c.clearReadDeadline()
-	}
+	c.retireDetachedReadWatch(w)
 }
 
 // dropReadWatch unregisters w if it is still the cached watcher and no read is
@@ -142,9 +223,7 @@ func (c *Client) dropReadWatch(w *readCtxWatcher) {
 		return
 	}
 	c.readWatch.Store(nil)
-	if !w.stop() {
-		<-w.done
-	}
+	c.retireDetachedReadWatch(w)
 }
 
 // dropCancelledReadWatch releases a cached registration whose context is
@@ -222,20 +301,29 @@ func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 	cached := w != nil && w.doneCh == doneCh
 	if !cached {
 		var err error
-		w, err = c.acquireReadWatch(ctx, doneCh)
+		w, cached, err = c.acquireReadWatch(ctx, doneCh)
 		if err != nil {
 			return nil, err
 		}
-		cached = true
 	}
 	if !w.state.CompareAndSwap(readWatchIdle, readWatchReading) {
 		if err := ctx.Err(); err != nil {
-			c.settleCancelledReadWatch(w)
-			c.dropReadWatch(w)
+			if cached {
+				c.settleCancelledReadWatch(w)
+				c.dropReadWatch(w)
+			} else {
+				// A one-shot watcher whose callback fired while idle; wait for
+				// it to finish before the reusable scratch watcher is recycled.
+				<-w.done
+				w.state.CompareAndSwap(readWatchFiredIdle, readWatchStopped)
+				if w.pooled {
+					c.uncachedBusy.Store(false)
+				}
+			}
 			return nil, err
 		}
-		// The cached watcher is busy (concurrent ReadUpdate) or still winding
-		// down. Use a private watcher for this call rather than contending.
+		// The cached watcher is busy (concurrent ReadUpdate) or stopped. Use a
+		// private watcher for this call rather than contending.
 		w = newReadCtxWatcher(c, ctx, doneCh)
 		cached = false
 		for !w.state.CompareAndSwap(readWatchIdle, readWatchReading) {
@@ -251,9 +339,13 @@ func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 	c.readCtxDepth.Add(-1)
 
 	if w.state.CompareAndSwap(readWatchReading, readWatchIdle) {
-		if !cached {
-			if !w.stop() {
-				<-w.done
+		if !cached || c.readWatch.Load() != w {
+			// One-shot watcher, or cached watcher detached while this read was
+			// active: stop its AfterFunc before returning. State is already
+			// idle, so a racing callback never touches the connection.
+			c.stopFinishedReadWatch(w)
+			if w.pooled {
+				c.uncachedBusy.Store(false)
 			}
 		}
 		if err != nil && ctx.Err() != nil {
@@ -268,14 +360,27 @@ func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 	// the callback's deadline cannot land after our clear and poison the next
 	// read.
 	<-w.done
-	canceled := w.state.Load() == readWatchCancelled
-	if canceled {
+	st := w.state.Load()
+	if st == readWatchCancelled {
 		c.clearReadDeadline()
+		w.state.CompareAndSwap(readWatchCancelled, readWatchIdle)
 	}
-	w.state.Store(readWatchIdle)
 	ctxErr := ctx.Err()
-	if canceled || ctxErr != nil {
-		c.dropReadWatch(w)
+	if cached {
+		if st == readWatchCancelled || ctxErr != nil {
+			c.dropReadWatch(w)
+		}
+		if c.readWatch.Load() != w {
+			w.state.CompareAndSwap(readWatchIdle, readWatchStopped)
+		}
+	} else {
+		// Callback already ran (so stop is a no-op cleanup); mark stopped
+		// before recycling a pooled one-shot watcher.
+		w.stop()
+		w.state.Store(readWatchStopped)
+		if w.pooled {
+			c.uncachedBusy.Store(false)
+		}
 	}
 	if err != nil && ctxErr != nil {
 		return nil, ctxErr
