@@ -199,8 +199,28 @@ func (z *Decompressor) DecompressAppend(dst, data []byte) ([]byte, error) {
 			if out, err = z.segment(out, rest[4:4+n], false); err != nil {
 				return nil, err
 			}
-			if uint64(len(out)-baseLen) > size {
+			produced := len(out) - baseLen
+			if uint64(produced) > size {
 				return nil, ErrCorrupt
+			}
+			// Once real decoded output exists, reserve ahead in bounded
+			// doubling steps so highly compressed multipart frames do not
+			// pay for dozens of small append regrowths. Capacity never
+			// exceeds the declared total, which was validated above.
+			if produced >= 32768 && uint64(produced) < size {
+				need := min(uint64(maxSegment), size-uint64(produced))
+				if uint64(cap(out)-len(out)) < need {
+					want := uint64(cap(out)) * 2
+					if alt := uint64(len(out)) + need; alt > want {
+						want = alt
+					}
+					if limit := uint64(baseLen) + size; want > limit {
+						want = limit
+					}
+					grown := make([]byte, len(out), int(want))
+					copy(grown, out)
+					out = grown
+				}
 			}
 			rest = rest[4+n:]
 		}
@@ -502,47 +522,53 @@ func (z *Decompressor) segment(out, seg []byte, exactAlloc bool) ([]byte, error)
 				}
 				pos += n
 			} else {
-				// Overlapping repeat (distance < n): fast path for distance 1/2/4, else doubling copy.
+				// Overlapping repeat (distance < n): seed an 8-byte repeated
+				// pattern for distance 1/2/4 and double it with copy; other
+				// distances double from the contiguous history prefix.
 				end := pos + n
+				d := h[pos:end]
 				switch distance {
 				case 1:
 					b := h[src]
 					if n >= 8 {
-						v64 := uint64(b) * 0x0101010101010101
-						d := h[pos:end]
-						k := 0
-						for ; k+8 <= n; k += 8 {
-							binary.LittleEndian.PutUint64(d[k:], v64)
+						binary.LittleEndian.PutUint64(d, uint64(b)*0x0101010101010101)
+						copied := 8
+						for copied < n {
+							copied += copy(d[copied:], d[:copied])
 						}
-						binary.LittleEndian.PutUint64(d[n-8:], v64)
 					} else {
-						for ; pos < end; pos++ {
-							h[pos] = b
+						for i := range d {
+							d[i] = b
 						}
 					}
 					pos = end
 				case 2:
 					v16 := uint64(binary.LittleEndian.Uint16(h[src:]))
-					v64 := v16 | v16<<16 | v16<<32 | v16<<48
-					d := h[pos:end]
-					k := 0
-					for ; k+8 <= n; k += 8 {
-						binary.LittleEndian.PutUint64(d[k:], v64)
-					}
-					for ; k < n; k++ {
-						d[k] = byte(v16 >> ((k & 1) * 8))
+					if n >= 8 {
+						v64 := v16 | v16<<16 | v16<<32 | v16<<48
+						binary.LittleEndian.PutUint64(d, v64)
+						copied := 8
+						for copied < n {
+							copied += copy(d[copied:], d[:copied])
+						}
+					} else {
+						for i := range d {
+							d[i] = byte(v16 >> ((i & 1) * 8))
+						}
 					}
 					pos = end
 				case 4:
 					v32 := uint64(binary.LittleEndian.Uint32(h[src:]))
-					v64 := v32 | v32<<32
-					d := h[pos:end]
-					k := 0
-					for ; k+8 <= n; k += 8 {
-						binary.LittleEndian.PutUint64(d[k:], v64)
-					}
-					for ; k < n; k++ {
-						d[k] = byte(v32 >> ((k & 3) * 8))
+					if n >= 8 {
+						binary.LittleEndian.PutUint64(d, v32|v32<<32)
+						copied := 8
+						for copied < n {
+							copied += copy(d[copied:], d[:copied])
+						}
+					} else {
+						for i := range d {
+							d[i] = byte(v32 >> ((i & 3) * 8))
+						}
 					}
 					pos = end
 				default:
@@ -556,15 +582,37 @@ func (z *Decompressor) segment(out, seg []byte, exactAlloc bool) ([]byte, error)
 			}
 		} else {
 			rem := n
-			for rem > 0 {
-				k := min(rem, distance, historySize-src, historySize-pos)
-				copy(h[pos:pos+k], h[src:src+k])
-				rem -= k
-				if src += k; src == historySize {
-					src = 0
+			if distance >= rem {
+				// Non-overlapping match: copy contiguous runs, splitting
+				// only where the source or destination wraps the ring.
+				for rem > 0 {
+					k := min(rem, historySize-src, historySize-pos)
+					copy(h[pos:pos+k], h[src:src+k])
+					rem -= k
+					if src += k; src == historySize {
+						src = 0
+					}
+					if pos += k; pos == historySize {
+						pos = 0
+					}
 				}
-				if pos += k; pos == historySize {
-					pos = 0
+			} else {
+				// Overlapping repeat across one or more ring wraps: fill
+				// each contiguous destination chunk from its pattern seed
+				// and double it with copy.
+				for rem > 0 {
+					k := min(rem, historySize-pos)
+					fillOverlapChunk(h[pos:pos+k], h, src, distance)
+					rem -= k
+					if pos += k; pos == historySize {
+						pos = 0
+						src = historySize - distance
+						if src == historySize {
+							src = 0
+						}
+					} else if src += k; src >= historySize {
+						src -= historySize
+					}
 				}
 			}
 		}
@@ -573,6 +621,68 @@ func (z *Decompressor) segment(out, seg []byte, exactAlloc bool) ([]byte, error)
 
 	z.pos = pos
 	return appendHistory(out, h, segStart, pos, segLen, exactAlloc), nil
+}
+
+// repeatPattern64 returns the 8-byte repeated pattern of an overlapping
+// match with distance 1, 2, or 4 starting at src in h, wrapping cleanly.
+func repeatPattern64(h []byte, src, distance int) uint64 {
+	switch distance {
+	case 1:
+		return uint64(h[src]) * 0x0101010101010101
+	case 2:
+		var v uint64
+		if src+2 <= len(h) {
+			v = uint64(binary.LittleEndian.Uint16(h[src:]))
+		} else {
+			v = uint64(h[src]) | uint64(h[0])<<8
+		}
+		return v | v<<16 | v<<32 | v<<48
+	case 4:
+		var v uint64
+		if src+4 <= len(h) {
+			v = uint64(binary.LittleEndian.Uint32(h[src:]))
+		} else {
+			var b [4]byte
+			for i := range b {
+				p := src + i
+				if p >= len(h) {
+					p -= len(h)
+				}
+				b[i] = h[p]
+			}
+			v = uint64(binary.LittleEndian.Uint32(b[:]))
+		}
+		return v | v<<32
+	}
+	return 0
+}
+
+// copyCircular copies n bytes from h starting at src into dst[:n], wrapping
+// at len(h).
+func copyCircular(dst, h []byte, src, n int) {
+	if src+n <= len(h) {
+		copy(dst[:n], h[src:src+n])
+		return
+	}
+	first := len(h) - src
+	copy(dst[:first], h[src:])
+	copy(dst[first:n], h[:n-first])
+}
+
+// fillOverlapChunk fills one contiguous destination chunk d with an
+// overlapping repeat of the distance bytes before it in h starting at src.
+func fillOverlapChunk(d, h []byte, src, distance int) {
+	copied := 0
+	if (distance == 1 || distance == 2 || distance == 4) && len(d) >= 8 {
+		binary.LittleEndian.PutUint64(d, repeatPattern64(h, src, distance))
+		copied = 8
+	} else {
+		copied = min(distance, len(d))
+		copyCircular(d[:copied], h, src, copied)
+	}
+	for copied < len(d) {
+		copied += copy(d[copied:], d[:copied])
+	}
 }
 
 func writeHistory(h []byte, pos int, p []byte) int {
