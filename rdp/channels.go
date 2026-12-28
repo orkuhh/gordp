@@ -130,24 +130,7 @@ func (c *Client) SendChannel(name string, data []byte) error {
 	defer c.chanWriteMu.Unlock()
 
 	if mp, ok := c.mcsLayer.(*mcs.Protocol); ok {
-		var zeroPrefix [10]byte
-		for off := 0; off == 0 || off < len(data); off += chunkLen {
-			end := min(off+chunkLen, len(data))
-			flags := show
-			if off == 0 {
-				flags |= ChannelFlagFirst
-			}
-			if end == len(data) {
-				flags |= ChannelFlagLast
-			}
-			if err := mp.SendSVCChunk(userID, id, uint32(len(data)), uint32(flags), zeroPrefix, 0, data[off:end]); err != nil { // #nosec G115
-				return err
-			}
-			if len(data) == 0 {
-				break
-			}
-		}
-		return nil
+		return mp.SendSVCChunks(c.tpktLayer, userID, id, uint32(show), chunkLen, data)
 	}
 
 	for off := 0; off == 0 || off < len(data); off += chunkLen {

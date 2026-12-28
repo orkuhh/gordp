@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/orkuhh/gordp/protocol/encoding"
+	"github.com/orkuhh/gordp/protocol/tpkt"
 )
 
 // ClientSendDataRequest represents an MCS Send Data Request PDU (T.125).
@@ -179,4 +180,127 @@ func (p *Protocol) SendSVCChunk(userID, channelID uint16, totalLen, flags uint32
 	copy(buf, extra[:8+prefixLen])
 	copy(buf[8+prefixLen:], payload)
 	return p.Send(userID, channelID, buf)
+}
+
+// Static virtual channel flags from MS-RDPBCGR 2.2.6.1.1.
+const (
+	svcFlagFirst uint32 = 0x00000001
+	svcFlagLast  uint32 = 0x00000002
+)
+
+// x224DataHeader is the X.224 Data TPDU header (LI=2, DTROA=0xF0, NREOT=0x80)
+// that the x224 layer normally prepends to each TPKT frame.
+var x224DataHeader = [3]byte{0x02, 0xF0, 0x80}
+
+// SVCBatch accumulates multiple static virtual channel chunks into bounded
+// TPKT writes. Use BeginSVCBatch to create one and always finish with Flush.
+type SVCBatch struct {
+	p         *Protocol
+	inner     tpkt.TxBatch
+	batched   bool
+	closed    bool
+	userID    uint16
+	channelID uint16
+}
+
+// BeginSVCBatch starts a batched sequence of static virtual channel chunks on
+// channelID. When t is non-nil, framed chunks are coalesced into bounded TPKT
+// writes through t; otherwise each Append falls back to SendSVCChunk.
+// The caller must call Flush to release the transmit path.
+func (p *Protocol) BeginSVCBatch(t *tpkt.Protocol, userID, channelID uint16) (SVCBatch, error) {
+	if userID < 1001 {
+		return SVCBatch{}, fmt.Errorf("client MCS send data request: invalid user ID %d", userID)
+	}
+	b := SVCBatch{p: p, userID: userID, channelID: channelID}
+	if t != nil {
+		b.inner = t.BeginBatch()
+		b.batched = true
+	}
+	return b, nil
+}
+
+// Append adds one static virtual channel chunk to the batch.
+func (b *SVCBatch) Append(totalLen, flags uint32, prefix [10]byte, prefixLen int, payload []byte) error {
+	if b.p == nil {
+		return fmt.Errorf("client MCS send data request: batch is not initialized")
+	}
+	if b.closed {
+		return fmt.Errorf("client MCS send data request: batch is closed")
+	}
+	if prefixLen < 0 || prefixLen > len(prefix) {
+		return fmt.Errorf("client MCS send data request: invalid prefix length %d", prefixLen)
+	}
+	pduLen := 8 + prefixLen + len(payload)
+	if pduLen > 0x3fff {
+		return fmt.Errorf("client MCS send data request: payload too large (%d bytes)", pduLen)
+	}
+	if !b.batched {
+		return b.p.SendSVCChunk(b.userID, b.channelID, totalLen, flags, prefix, prefixLen, payload)
+	}
+	var mcsHdr [8]byte
+	mcsHdr[0] = uint8(SendDataRequest << 2)
+	n := 1 + encodeSendDataHeader(mcsHdr[1:], b.userID, b.channelID, pduLen)
+
+	var extra [18]byte
+	binary.LittleEndian.PutUint32(extra[0:4], totalLen)
+	binary.LittleEndian.PutUint32(extra[4:8], flags)
+	if prefixLen > 0 {
+		copy(extra[8:], prefix[:prefixLen])
+	}
+	if err := b.inner.AppendFixedHeaders(x224DataHeader, len(x224DataHeader), mcsHdr, n, extra, 8+prefixLen, payload); err != nil {
+		return fmt.Errorf("client MCS send data request: %w", err)
+	}
+	return nil
+}
+
+// Flush writes any buffered chunks and releases the underlying transmit lock.
+// It is safe to call more than once.
+func (b *SVCBatch) Flush() error {
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	if !b.batched {
+		return nil
+	}
+	if err := b.inner.Flush(); err != nil {
+		return fmt.Errorf("client MCS send data request: %w", err)
+	}
+	return nil
+}
+
+// SendSVCChunks sends data on a static virtual channel in chunks of at most
+// chunkSize bytes, setting First on the first chunk and Last on the last.
+// baseFlags is ORed into every chunk's flags. Chunks are coalesced into
+// bounded transport writes when t is non-nil; a single-chunk message uses the
+// existing zero-allocation SendSVCChunk path.
+func (p *Protocol) SendSVCChunks(t *tpkt.Protocol, userID, channelID uint16, baseFlags uint32, chunkSize int, data []byte) error {
+	if chunkSize <= 0 {
+		return fmt.Errorf("client MCS send data request: invalid chunk size %d", chunkSize)
+	}
+	if len(data) <= chunkSize {
+		var zero [10]byte
+		return p.SendSVCChunk(userID, channelID, uint32(len(data)), baseFlags|svcFlagFirst|svcFlagLast, zero, 0, data) // #nosec G115 -- len(data) <= chunkSize
+	}
+	batch, err := p.BeginSVCBatch(t, userID, channelID)
+	if err != nil {
+		return err
+	}
+	totalLen := uint32(len(data)) // #nosec G115 -- PDU length field is 32-bit
+	for off := 0; off < len(data); off += chunkSize {
+		end := min(off+chunkSize, len(data))
+		flags := baseFlags
+		if off == 0 {
+			flags |= svcFlagFirst
+		}
+		if end == len(data) {
+			flags |= svcFlagLast
+		}
+		var zero [10]byte
+		if err := batch.Append(totalLen, flags, zero, 0, data[off:end]); err != nil {
+			_ = batch.Flush()
+			return err
+		}
+	}
+	return batch.Flush()
 }

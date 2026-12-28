@@ -2,8 +2,15 @@ package rdp
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"io"
+	"math/big"
 	"math/rand"
 	"net"
 	"testing"
@@ -608,5 +615,223 @@ func BenchmarkWire_GraphicsPoolDataPtr(b *testing.B) {
 		if err := g.receive(msg); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// benchWriteCounter wraps a net.Conn and counts application Write calls so
+// benchmarks can report writes/op alongside latency and throughput.
+type benchWriteCounter struct {
+	net.Conn
+	writes int64
+	bytes  int64
+}
+
+func (c *benchWriteCounter) Write(p []byte) (int, error) {
+	c.writes++
+	c.bytes += int64(len(p))
+	return c.Conn.Write(p)
+}
+
+// newBenchSelfSignedTLS builds an in-memory server TLS config for loopback
+// benchmarks (ECDSA P-256, TLS 1.2 as RDP negotiates).
+func newBenchSelfSignedTLS(tb testing.TB) *tls.Config {
+	tb.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		tb.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "gordp-bench"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		tb.Fatalf("create certificate: %v", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+	}
+}
+
+// newBenchLoopbackConn opens a loopback TCP connection (TCP_NODELAY enabled on
+// both ends), optionally wrapped in TLS, with a server goroutine draining all
+// writes so the benchmark measures the client outbound path.
+func newBenchLoopbackConn(tb testing.TB, useTLS bool) (*benchWriteCounter, func()) {
+	tb.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatalf("listen: %v", err)
+	}
+	var serverTLS *tls.Config
+	if useTLS {
+		serverTLS = newBenchSelfSignedTLS(tb)
+	}
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		var rw net.Conn = conn
+		if serverTLS != nil {
+			tc := tls.Server(conn, serverTLS)
+			if err := tc.Handshake(); err != nil {
+				return
+			}
+			rw = tc
+		}
+		_, _ = io.Copy(io.Discard, rw)
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		tb.Fatalf("dial: %v", err)
+	}
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	var client net.Conn = raw
+	if useTLS {
+		cfg := &tls.Config{
+			InsecureSkipVerify: true, // #nosec G402 -- in-memory self-signed benchmark cert
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS12,
+		}
+		tlsClient := tls.Client(raw, cfg)
+		if err := tlsClient.Handshake(); err != nil {
+			_ = raw.Close()
+			_ = ln.Close()
+			tb.Fatalf("tls handshake: %v", err)
+		}
+		client = tlsClient
+	}
+	counter := &benchWriteCounter{Conn: client}
+	cleanup := func() {
+		_ = raw.Close()
+		_ = ln.Close()
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return counter, cleanup
+}
+
+func benchSendChannelLoopback(b *testing.B, useTLS bool, size int) {
+	b.Helper()
+	conn, cleanup := newBenchLoopbackConn(b, useTLS)
+	defer cleanup()
+	c := newBenchRDPClient(conn)
+	payload := makeBenchUILike(size, 42)
+	if err := c.SendChannel("cliprdr", payload); err != nil {
+		b.Fatal(err)
+	}
+	conn.writes, conn.bytes = 0, 0
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := c.SendChannel("cliprdr", payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(conn.writes)/float64(b.N), "writes/op")
+}
+
+func benchSendDynamicLoopback(b *testing.B, useTLS bool, size int) {
+	b.Helper()
+	conn, cleanup := newBenchLoopbackConn(b, useTLS)
+	defer cleanup()
+	c := newBenchRDPClient(conn)
+	c.EnableGraphics(GraphicsHandler{})
+	c.displayControl = NewDisplayControlHandler(c)
+	c.displayControl.Initialize(1005)
+	c.displayControl.gfxChannelID = 5
+	payload := makeBenchUILike(size, 43)
+	if err := c.SendGraphics(payload); err != nil {
+		b.Fatal(err)
+	}
+	conn.writes, conn.bytes = 0, 0
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := c.SendGraphics(payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(conn.writes)/float64(b.N), "writes/op")
+}
+
+func BenchmarkWire_SendChannel_TCP(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"16KB", 16 << 10},
+		{"256KB", 256 << 10},
+		{"1MB", 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchSendChannelLoopback(b, false, tc.size)
+		})
+	}
+}
+
+func BenchmarkWire_SendChannel_TLS(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"16KB", 16 << 10},
+		{"256KB", 256 << 10},
+		{"1MB", 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchSendChannelLoopback(b, true, tc.size)
+		})
+	}
+}
+
+func BenchmarkWire_SendDynamic_TCP(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"256KB", 256 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchSendDynamicLoopback(b, false, tc.size)
+		})
+	}
+}
+
+func BenchmarkWire_SendDynamic_TLS(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"256KB", 256 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchSendDynamicLoopback(b, true, tc.size)
+		})
 	}
 }

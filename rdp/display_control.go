@@ -585,24 +585,7 @@ func (h *DisplayControlHandler) sendDRDYNVCLocked(data []byte) error {
 		chunkLen = pdu.MaxVCChunkSize
 	}
 	if mp, ok := client.mcsLayer.(*mcs.Protocol); ok {
-		var zeroPrefix [10]byte
-		for off := 0; off == 0 || off < len(data); off += chunkLen {
-			end := min(off+chunkLen, len(data))
-			var flags ChannelFlag
-			if off == 0 {
-				flags |= ChannelFlagFirst
-			}
-			if end == len(data) {
-				flags |= ChannelFlagLast
-			}
-			if err := mp.SendSVCChunk(userID, channelID, uint32(len(data)), uint32(flags), zeroPrefix, 0, data[off:end]); err != nil { // #nosec G115
-				return err
-			}
-			if len(data) == 0 {
-				break
-			}
-		}
-		return nil
+		return mp.SendSVCChunks(client.tpktLayer, userID, channelID, 0, chunkLen, data)
 	}
 
 	for off := 0; off == 0 || off < len(data); off += chunkLen {

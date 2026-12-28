@@ -166,11 +166,21 @@ func (f *framingConn) Write(p []byte) (int, error) {
 	if f.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	// Validate TPKT or fast-path input frame boundary is intact.
+	// Validate TPKT or fast-path input frame boundaries are intact. A write
+	// may carry multiple coalesced TPKT packets; record each as its own frame.
 	if len(p) >= 4 && p[0] == 0x03 && p[1] == 0x00 {
-		if int(binary.BigEndian.Uint16(p[2:4])) != len(p) {
-			return 0, errors.New("corrupt TPKT length")
+		for off := 0; off < len(p); {
+			if len(p)-off < 4 || p[off] != 0x03 || p[off+1] != 0x00 {
+				return 0, errors.New("corrupt TPKT header")
+			}
+			n := int(binary.BigEndian.Uint16(p[off+2 : off+4]))
+			if n < 4 || off+n > len(p) {
+				return 0, errors.New("corrupt TPKT length")
+			}
+			f.frames = append(f.frames, append([]byte(nil), p[off:off+n]...))
+			off += n
 		}
+		return len(p), nil
 	}
 	cp := append([]byte(nil), p...)
 	f.frames = append(f.frames, cp)

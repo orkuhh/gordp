@@ -232,6 +232,10 @@ func (h *DisplayControlHandler) sendDynamicLocked(channelID uint32, drdynvcCh ui
 			hn := drdynvc.EncodeDataHeader(&dynHdr, channelID)
 			return mp.SendSVCChunk(userID, drdynvcCh, uint32(hn+len(data)), uint32(ChannelFlagFirst|ChannelFlagLast), dynHdr, hn, data) // #nosec G115
 		}
+		batch, err := mp.BeginSVCBatch(client.tpktLayer, userID, drdynvcCh)
+		if err != nil {
+			return err
+		}
 		first := true
 		for len(data) > 0 {
 			var hn int
@@ -241,12 +245,13 @@ func (h *DisplayControlHandler) sendDynamicLocked(channelID uint32, drdynvcCh ui
 				hn = drdynvc.EncodeDataHeader(&dynHdr, channelID)
 			}
 			n := min(len(data), room-hn)
-			if err := mp.SendSVCChunk(userID, drdynvcCh, uint32(hn+n), uint32(ChannelFlagFirst|ChannelFlagLast), dynHdr, hn, data[:n]); err != nil { // #nosec G115
+			if err := batch.Append(uint32(hn+n), uint32(ChannelFlagFirst|ChannelFlagLast), dynHdr, hn, data[:n]); err != nil { // #nosec G115
+				_ = batch.Flush()
 				return err
 			}
 			data, first = data[n:], false
 		}
-		return nil
+		return batch.Flush()
 	}
 
 	if len(data) <= room {
