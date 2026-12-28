@@ -241,9 +241,32 @@ func (c *Client) channelDataFor(ch *staticChannel, data []byte) (bool, error) {
 	if ch.total > 0 {
 		bufLimit = min(ch.total+maxChannelChunkPadding, maxDynamicMessage)
 	}
-	if uint64(len(ch.buf))+uint64(len(chunk)) > uint64(bufLimit) {
+	need64 := uint64(len(ch.buf)) + uint64(len(chunk))
+	if need64 > uint64(bufLimit) {
 		ch.buf, ch.total, ch.active = nil, 0, false
 		return true, fmt.Errorf("channel %s: reassembled PDU exceeds limit %d bytes", ch.name, bufLimit)
+	}
+	need := int(need64) // bounded by bufLimit <= maxDynamicMessage
+	// Once at least maxChannelBufRetain bytes have actually arrived on the
+	// wire, jump straight to the declared total (bounded by 32x received
+	// bytes, total, and maxDynamicMessage) instead of geometric append
+	// growth. A tiny hostile first chunk claiming 64 MiB still only gets the
+	// 256 KiB initial allocation above. If total is smaller than the bytes
+	// actually sent (padding/malformed input), fall back to append so the
+	// existing bufLimit checks and truncation semantics are preserved.
+	if need > cap(ch.buf) && ch.total > cap(ch.buf) && need <= ch.total && need >= maxChannelBufRetain {
+		target := int64(need) * 32
+		if target > int64(ch.total) {
+			target = int64(ch.total)
+		}
+		if target > int64(maxDynamicMessage) {
+			target = int64(maxDynamicMessage)
+		}
+		if int(target) > cap(ch.buf) {
+			grown := make([]byte, len(ch.buf), int(target))
+			copy(grown, ch.buf)
+			ch.buf = grown
+		}
 	}
 	ch.buf = append(ch.buf, chunk...)
 	if flags&ChannelFlagLast != 0 {
