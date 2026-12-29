@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/orkuhh/gordp/codec/rfx"
 )
@@ -92,7 +93,7 @@ type Decoder struct {
 	blocks  []tileBlock
 	jobs    []job
 	clipBuf clipScratch
-	scratch *scratch // for single-worker (<4 tiles) inline path
+	scratch *scratch // per-Decoder working memory for inline and caller drains
 }
 
 // clipScratch holds reusable clipping work slices (one per worker + one on Decoder).
@@ -449,6 +450,12 @@ type jobRunner struct {
 }
 
 func (jr *jobRunner) runJob(j *job, sc *scratch) {
+	defer func() {
+		if r := recover(); r != nil {
+			j.err = fmt.Errorf("progressive: tile decode panic: %v", r)
+			j.ok = false
+		}
+	}()
 	for i := j.head; i >= 0; i = jr.blocks[i].next {
 		b := &jr.blocks[i]
 		var err error
@@ -468,90 +475,256 @@ func (jr *jobRunner) runJob(j *job, sc *scratch) {
 	}
 }
 
-func (jr *jobRunner) drain(sc *scratch) {
+// progBatch is one in-flight progressive decode batch. Batches are pooled by
+// progWorkerPool; refs counts the calling goroutine plus every helper that has
+// claimed the batch, so the owner cannot return or reuse the batch until all
+// participants have finished touching it.
+type progBatch struct {
+	jr        jobRunner
+	helpers   int // helpers requested by this batch, for wake accounting
+	refs      atomic.Int32
+	done      chan struct{}
+	nextBatch *progBatch // intrusive active-batch list, guarded by pool.mu
+}
+
+func (b *progBatch) drain(sc *scratch) {
 	for {
-		i := int(jr.next.Add(1) - 1)
-		if i >= len(jr.jobs) {
+		i := int(b.jr.next.Add(1) - 1)
+		if i >= len(b.jr.jobs) {
 			return
 		}
-		jr.runJob(&jr.jobs[i], sc)
+		b.jr.runJob(&b.jr.jobs[i], sc)
 	}
 }
 
-// progWorkerPool runs progressive tile decode+blit batches across persistent
-// goroutines with zero per-frame goroutine spawns or closure allocations.
-type progWorkerPool struct {
-	mu     sync.Mutex
-	wake   []chan struct{}
-	done   chan struct{}
-	rem    atomic.Int32
-	caller scratch
-	jr     jobRunner
+func (b *progBatch) release() {
+	if b.refs.Add(-1) == 0 {
+		b.done <- struct{}{}
+	}
 }
+
+// clear drops references so surface/dst slices aren't pinned across idle periods.
+func (b *progBatch) clear() {
+	b.jr.surf = nil
+	b.jr.jobs = nil
+	b.jr.blocks = nil
+	b.jr.reg = nil
+	b.jr.dst = nil
+	b.helpers = 0
+	b.nextBatch = nil
+}
+
+// progWorkerPool shares a bounded set of persistent helpers (at most
+// GOMAXPROCS-1) across concurrent Decoders. The pool mutex only guards the
+// active-batch list and idle-helper bookkeeping; it is never held while tiles
+// are decoded, so independent Decoders decode concurrently.
+type progWorkerPool struct {
+	mu          sync.Mutex
+	wake        []chan struct{}
+	parked      []bool // helper i is blocked on its empty wake channel
+	parkedCount int
+	want        int // helper slots requested by active batches
+	active      *progBatch
+	free        []*progBatch
+	hasActive   atomic.Bool
+}
+
+const (
+	maxPooledProgBatches = 64
+	// Small batches keep their helpers hot briefly between back-to-back
+	// updates; without this, OS thread wake latency can dominate 2-3 tile
+	// batches on some platforms. Large batches park helpers immediately.
+	smallBatchSpinTiles = 4
+	helperSpinWindow    = 100 * time.Microsecond
+)
 
 var tilePool progWorkerPool
 
-func (p *progWorkerPool) ensureHelpers(need int) {
-	if p.done == nil {
-		p.done = make(chan struct{}, 1)
-	}
-	for len(p.wake) < need {
-		ch := make(chan struct{}, 1)
-		p.wake = append(p.wake, ch)
-		go func(wake <-chan struct{}) {
-			var sc scratch
-			for range wake {
-				p.jr.drain(&sc)
-				if p.rem.Add(-1) == 0 {
-					p.done <- struct{}{}
-				}
+func (p *progWorkerPool) helper(id int, wake <-chan struct{}) {
+	var sc scratch
+	for {
+		<-wake
+		deadline := time.Time{}
+		for {
+			var b *progBatch
+			if p.hasActive.Load() && p.mu.TryLock() {
+				b = p.claimLocked()
+				p.mu.Unlock()
 			}
-		}(ch)
+			if b == nil && (deadline.IsZero() || time.Now().After(deadline)) {
+				p.mu.Lock()
+				b = p.claimLocked()
+				if b == nil {
+					if !p.parked[id] {
+						p.parked[id] = true
+						p.parkedCount++
+					}
+					p.mu.Unlock()
+					break
+				}
+				p.mu.Unlock()
+			}
+			if b != nil {
+				small := len(b.jr.jobs) <= smallBatchSpinTiles
+				p.runOnBatch(b, &sc)
+				if small {
+					deadline = time.Now().Add(helperSpinWindow)
+				} else {
+					deadline = time.Time{}
+				}
+				continue
+			}
+			// Brief hot poll for back-to-back small updates; bounded by the
+			// deadline above, after which this helper parks on its channel.
+		}
 	}
 }
 
-func (p *progWorkerPool) run(s *surface, jobs []job, blocks []tileBlock, r *region, dst []byte, stride, workers int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *progWorkerPool) runOnBatch(b *progBatch, sc *scratch) {
+	defer b.release()
+	b.drain(sc)
+}
 
-	helpers := workers - 1
-	p.ensureHelpers(helpers)
-
-	p.jr.surf = s
-	p.jr.jobs = jobs
-	p.jr.blocks = blocks
-	p.jr.reg = r
-	p.jr.dst = dst
-	p.jr.stride = stride
-	p.jr.next.Store(0)
-	p.rem.Store(int32(helpers))
-
-	for w := 0; w < helpers; w++ {
-		p.wake[w] <- struct{}{}
+// ensureHelpersLocked creates the bounded pool of up to GOMAXPROCS-1
+// persistent helpers on first parallel use. Extra helpers stay parked on their
+// wake channels until a caller has tiles for them.
+func (p *progWorkerPool) ensureHelpersLocked() {
+	maxHelpers := max(0, runtime.GOMAXPROCS(0)-1)
+	for len(p.wake) < maxHelpers {
+		id := len(p.wake)
+		ch := make(chan struct{}, 1)
+		p.wake = append(p.wake, ch)
+		p.parked = append(p.parked, true)
+		p.parkedCount++
+		go p.helper(id, ch)
 	}
-	p.jr.drain(&p.caller)
-	<-p.done
+}
 
-	// Clear references so surface/dst slices aren't pinned across idle periods.
-	p.jr.surf = nil
-	p.jr.jobs = nil
-	p.jr.blocks = nil
-	p.jr.reg = nil
-	p.jr.dst = nil
+// claimLocked returns an active batch with unclaimed jobs, taking a reference
+// so the batch cannot be reused before this worker finishes. p.mu must be held.
+func (p *progWorkerPool) claimLocked() *progBatch {
+	for b := p.active; b != nil; b = b.nextBatch {
+		if b.jr.next.Load() < int64(len(b.jr.jobs)) {
+			b.refs.Add(1)
+			return b
+		}
+	}
+	return nil
+}
+
+// wakeLocked ensures at least min(want, len(wake)) helpers are awake, waking
+// lowest-index parked helpers first. Busy/spinning helpers already count as
+// awake and will poll the active list for new work. p.mu must be held.
+func (p *progWorkerPool) wakeLocked() {
+	need := min(p.want, len(p.wake))
+	awake := len(p.wake) - p.parkedCount
+	for i := 0; i < len(p.wake) && awake < need; i++ {
+		if !p.parked[i] {
+			continue
+		}
+		p.parked[i] = false
+		p.parkedCount--
+		select {
+		case p.wake[i] <- struct{}{}:
+		default:
+		}
+		awake++
+	}
+}
+
+func (p *progWorkerPool) acquireLocked() *progBatch {
+	if n := len(p.free); n > 0 {
+		b := p.free[n-1]
+		p.free[n-1] = nil
+		p.free = p.free[:n-1]
+		return b
+	}
+	return &progBatch{done: make(chan struct{}, 1)}
+}
+
+func (p *progWorkerPool) releaseBatch(b *progBatch) {
+	p.mu.Lock()
+	if len(p.free) < maxPooledProgBatches {
+		p.free = append(p.free, b)
+	}
+	p.mu.Unlock()
+}
+
+func (p *progWorkerPool) unlink(b *progBatch) {
+	p.mu.Lock()
+	for pp := &p.active; *pp != nil; pp = &(*pp).nextBatch {
+		if *pp == b {
+			*pp = b.nextBatch
+			break
+		}
+	}
+	p.want = max(0, p.want-b.helpers)
+	p.hasActive.Store(p.active != nil)
+	p.mu.Unlock()
+}
+
+func (p *progWorkerPool) run(s *surface, jobs []job, blocks []tileBlock, r *region, dst []byte, stride int, caller *scratch, workers int) {
+	helpers := min(workers-1, runtime.GOMAXPROCS(0)-1)
+	if helpers < 0 {
+		helpers = 0
+	}
+
+	p.mu.Lock()
+	b := p.acquireLocked()
+	b.jr.surf = s
+	b.jr.jobs = jobs
+	b.jr.blocks = blocks
+	b.jr.reg = r
+	b.jr.dst = dst
+	b.jr.stride = stride
+	b.jr.next.Store(0)
+	b.helpers = helpers
+	b.refs.Store(1) // the calling goroutine participates in draining
+	b.nextBatch = p.active
+	p.active = b
+	p.hasActive.Store(true)
+	p.want += helpers
+	if helpers > 0 {
+		p.ensureHelpersLocked()
+		p.wakeLocked()
+	}
+	p.mu.Unlock()
+
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		// Unexpected panic while draining: unlink and release our reference so
+		// helpers can finish and the pool stays usable; the panic propagates.
+		p.unlink(b)
+		b.release()
+		<-b.done
+		b.clear()
+		p.releaseBatch(b)
+	}()
+
+	b.drain(caller)
+	finished = true
+	p.unlink(b)
+	b.release()
+	<-b.done
+	b.clear()
+	p.releaseBatch(b)
 }
 
 // decodeAndBlitJobs decodes each job's blocks and immediately blits the
-// freshly decoded RGBA output onto its disjoint patch of dst. Tiny regions
-// (<4 tiles) run inline to avoid wakeup overhead.
+// freshly decoded RGBA output onto its disjoint patch of dst. Single-tile
+// regions run inline to avoid wakeup overhead.
 func (d *Decoder) decodeAndBlitJobs(s *surface, jobs []job, blocks []tileBlock, r *region, dst []byte, stride int) {
 	if len(jobs) == 0 {
 		return
 	}
+	if d.scratch == nil {
+		d.scratch = new(scratch)
+	}
 	workers := max(1, min(runtime.GOMAXPROCS(0), len(jobs)))
-	if len(jobs) < 4 || workers == 1 {
-		if d.scratch == nil {
-			d.scratch = new(scratch)
-		}
+	if len(jobs) < 2 || workers == 1 {
 		jr := jobRunner{
 			surf:   s,
 			jobs:   jobs,
@@ -565,7 +738,7 @@ func (d *Decoder) decodeAndBlitJobs(s *surface, jobs []job, blocks []tileBlock, 
 		}
 		return
 	}
-	tilePool.run(s, jobs, blocks, r, dst, stride, workers)
+	tilePool.run(s, jobs, blocks, r, dst, stride, d.scratch, workers)
 }
 
 // blitTile copies the clipped parts of a freshly decoded tile's RGBA buffer

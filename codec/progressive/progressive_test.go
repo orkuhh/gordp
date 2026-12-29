@@ -3,9 +3,14 @@ package progressive
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand"
+	"runtime"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/orkuhh/gordp/codec/rfx"
 )
@@ -694,6 +699,193 @@ func FuzzDecode(f *testing.F) {
 		_ = d.Decode(0, data, s.pix, s.stride, nil)
 		_ = d.Decode(0, data, s.pix, s.stride, nil)
 	})
+}
+
+type progDecodedFrame struct {
+	pix   []byte
+	rects []xywh
+}
+
+// Eight goroutines decode independent Decoders concurrently across 1/2/3/4/16/64
+// tile workloads plus mixed per-tile failures; updated rects and every pixel in
+// each updated rect must match a sequential reference.
+func TestConcurrentDecodersMatchSequential(t *testing.T) {
+	rng := rand.New(rand.NewSource(601))
+	u := newUpgradeSequence(rng, 0, 0, 0)
+	z := encodeComponent(make([]int16, 4096), true)
+	badUpg := func(x, y int) []byte {
+		return upgradeTile([3]uint8{}, x, y, 0xFF, [3][]byte{z, z, z}, [3][]byte{})
+	}
+	type workload struct {
+		name        string
+		data        []byte
+		wantTileErr bool
+	}
+	workloads := []workload{
+		{"first-1tile", buildBenchProgressiveGrid(u, 0, 1, 1), false},
+		{"first-2tiles", buildBenchProgressiveGrid(u, 0, 2, 1), false},
+		{"first-3tiles", buildBenchProgressiveGrid(u, 0, 3, 1), false},
+		{"first-4tiles", buildBenchProgressiveGrid(u, 0, 2, 2), false},
+		{"first-16tiles", buildBenchProgressiveGrid(u, 0, 4, 4), false},
+		{"first-64tiles", buildBenchProgressiveGrid(u, 0, 8, 8), false},
+		// xIdx 8 is FreeRDP's extra edge column (gridW=9 for a 512px
+		// surface), so no earlier workload has ever sent a first pass for it.
+		{"bad-upgrade-2tiles", message(regionBlock(regionSpec{
+			rects:  []xywh{{0, 0, 4096, 4096}},
+			quants: []quant{uniformQuant(6)},
+			flags:  dwtReduceExtrapolate,
+			tiles:  [][]byte{solidTile(0, 0), badUpg(8, 0)},
+		})), true},
+		{"bad-upgrade-4tiles", message(regionBlock(regionSpec{
+			rects:  []xywh{{0, 0, 4096, 4096}},
+			quants: []quant{uniformQuant(6)},
+			flags:  dwtReduceExtrapolate,
+			tiles:  [][]byte{solidTile(0, 0), solidTile(1, 0), badUpg(8, 0), solidTile(0, 1)},
+		})), true},
+	}
+
+	const size = 512
+	refDecoder := NewDecoder()
+	refDecoder.CreateSurface(0, size, size)
+	refBuf := newSurfaceBuf(size, size)
+	refs := make([]progDecodedFrame, len(workloads))
+	for i, wl := range workloads {
+		var up []xywh
+		err := refDecoder.Decode(0, wl.data, refBuf.pix, refBuf.stride, func(x, y, w, h int) {
+			up = append(up, xywh{x, y, w, h})
+		})
+		if wl.wantTileErr {
+			if !errors.Is(err, ErrTile) || !errors.Is(err, ErrUpgrade) {
+				t.Fatalf("%s reference: got %v, want ErrTile wrapping ErrUpgrade", wl.name, err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s reference: %v", wl.name, err)
+		}
+		refs[i] = progDecodedFrame{pix: append([]byte(nil), refBuf.pix...), rects: up}
+	}
+
+	const goroutines = 8
+	const rounds = 6
+	start := make(chan struct{})
+	errCh := make(chan error, goroutines*rounds*len(workloads))
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			d := NewDecoder()
+			d.CreateSurface(0, size, size)
+			s := newSurfaceBuf(size, size)
+			<-start
+			for r := 0; r < rounds; r++ {
+				for wi, wl := range workloads {
+					var up []xywh
+					err := d.Decode(0, wl.data, s.pix, s.stride, func(x, y, w, h int) {
+						up = append(up, xywh{x, y, w, h})
+					})
+					ref := refs[wi]
+					if wl.wantTileErr {
+						if !errors.Is(err, ErrTile) || !errors.Is(err, ErrUpgrade) {
+							errCh <- fmt.Errorf("g%d r%d %s: err %v, want ErrTile wrapping ErrUpgrade", g, r, wl.name, err)
+						}
+					} else if err != nil {
+						errCh <- fmt.Errorf("g%d r%d %s: %v", g, r, wl.name, err)
+						continue
+					}
+					if !slices.Equal(up, ref.rects) {
+						errCh <- fmt.Errorf("g%d r%d %s: updated %v, want %v", g, r, wl.name, up, ref.rects)
+					}
+					mismatch := false
+					for _, rc := range up {
+						for y := rc.y; y < rc.y+rc.h && !mismatch; y++ {
+							a := s.pix[y*s.stride+rc.x*4 : y*s.stride+(rc.x+rc.w)*4]
+							b := ref.pix[y*refBuf.stride+rc.x*4 : y*refBuf.stride+(rc.x+rc.w)*4]
+							if !bytes.Equal(a, b) {
+								mismatch = true
+							}
+						}
+						if mismatch {
+							break
+						}
+					}
+					if mismatch {
+						errCh <- fmt.Errorf("g%d r%d %s: pixel mismatch in updated rect", g, r, wl.name)
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
+
+func TestWorkerPoolPanicDoesNotHang(t *testing.T) {
+	msg := message(regionBlock(regionSpec{
+		rects:  []xywh{{0, 0, 128, 64}},
+		quants: []quant{uniformQuant(6)},
+		flags:  dwtReduceExtrapolate,
+		tiles:  [][]byte{solidTile(0, 0), solidTile(1, 0)},
+	}))
+	d := NewDecoder()
+	d.CreateSurface(0, 128, 64)
+	s := newSurfaceBuf(128, 64)
+	if err := d.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.jobs) != 2 {
+		t.Fatalf("%d jobs", len(d.jobs))
+	}
+	// A tiny destination makes blitTile's bounds-checked slice panic; the
+	// worker must recover, record the job error, and never hang the caller.
+	tiny := make([]byte, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.decodeAndBlitJobs(d.surfaces[0], d.jobs, d.blocks, &d.reg, tiny, s.stride)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("decodeAndBlitJobs hung after worker panic")
+	}
+	if d.jobs[0].err == nil && d.jobs[1].err == nil {
+		t.Fatal("panic was not recorded as a job error")
+	}
+	if err := d.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+		t.Fatalf("decode after panic: %v", err)
+	}
+}
+
+func TestNoGoroutineLeakPerDecoder(t *testing.T) {
+	// Warm the pool to its full GOMAXPROCS-1 helper bound.
+	rng := rand.New(rand.NewSource(611))
+	u := newUpgradeSequence(rng, 0, 0, 0)
+	warm := buildBenchProgressiveGrid(u, 0, 4, 4)
+	d := NewDecoder()
+	d.CreateSurface(0, 512, 512)
+	s := newSurfaceBuf(512, 512)
+	if err := d.Decode(0, warm, s.pix, s.stride, nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	base := runtime.NumGoroutine()
+
+	msg := buildBenchProgressiveGrid(u, 0, 2, 2)
+	for i := 0; i < 64; i++ {
+		d2 := NewDecoder()
+		d2.CreateSurface(0, 512, 512)
+		if err := d2.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	if after := runtime.NumGoroutine(); after > base+2 {
+		t.Fatalf("goroutines grew from %d to %d after creating 64 decoders", base, after)
+	}
 }
 
 // A 1080p screen of upgrades, as a server refines a full desktop.

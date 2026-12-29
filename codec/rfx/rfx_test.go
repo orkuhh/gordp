@@ -4,8 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // decodeSample parses data, failing the test on an error.
@@ -532,6 +538,202 @@ func BenchmarkFrame510Tiles(b *testing.B) {
 		if _, err := ParseRFXMessage(data, ctx); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// corruptFirstTileY copies a bench frame and zeroes the first tile's Y
+// component length, so decoding that tile fails with ErrRLGRDecodeError.
+func corruptFirstTileY(t *testing.T, data []byte) []byte {
+	t.Helper()
+	out := append([]byte(nil), data...)
+	for off := 0; off+6 <= len(out); {
+		typ := binary.LittleEndian.Uint16(out[off:])
+		n := int(binary.LittleEndian.Uint32(out[off+2:]))
+		if n < 6 || off+n > len(out) {
+			t.Fatalf("bad block length %d at offset %d", n, off)
+		}
+		if typ == BlockExtension {
+			body := off + 6
+			// body: codec/channel (2), subtype (2), idx (2), props (2),
+			// numQuant (1), tileSize (1), numTiles (2), tilesDataSize (4).
+			if body+16 > len(out) {
+				t.Fatal("short tileset")
+			}
+			numQuant := int(out[body+8])
+			tile := body + 16 + 5*numQuant
+			if tile+19 > len(out) {
+				t.Fatal("short tile")
+			}
+			// Tile header: blockType (2), blockLen (4), quantIdx (3),
+			// xIdx (2), yIdx (2), yLen (2), cbLen (2), crLen (2).
+			binary.LittleEndian.PutUint16(out[tile+13:], 0)
+			return out
+		}
+		off += n
+	}
+	t.Fatal("no tileset block")
+	return nil
+}
+
+type rfxDecodedFrame struct {
+	tiles []*Tile
+	rects []Rect
+}
+
+func decodeRFXRef(t *testing.T, data []byte) rfxDecodedFrame {
+	t.Helper()
+	frame, err := ParseRFXMessage(data, NewContext())
+	if err != nil {
+		t.Fatalf("reference decode: %v", err)
+	}
+	out := rfxDecodedFrame{
+		tiles: make([]*Tile, len(frame.Tiles)),
+		rects: append([]Rect(nil), frame.Rects...),
+	}
+	for i, tl := range frame.Tiles {
+		out.tiles[i] = &Tile{X: tl.X, Y: tl.Y, RGBA: append([]byte(nil), tl.RGBA...)}
+	}
+	return out
+}
+
+// Eight goroutines decode independent Contexts concurrently, mixing 1/2/3/4/16/64
+// tile workloads and a frame that fails mid-tile-decode; every output must be
+// bit-exact with a sequential decode and the pool must stay usable after errors.
+func TestConcurrentDecodersMatchSequential(t *testing.T) {
+	type workload struct {
+		name    string
+		data    []byte
+		wantErr error
+	}
+	workloads := []workload{
+		{"rlgr1-1tile", buildBenchRFXFrame(RLGR1, 1, false, 801), nil},
+		{"rlgr1-2tiles", buildBenchRFXFrame(RLGR1, 2, false, 802), nil},
+		{"rlgr1-3tiles", buildBenchRFXFrame(RLGR1, 3, false, 803), nil},
+		{"rlgr1-4tiles", buildBenchRFXFrame(RLGR1, 4, false, 804), nil},
+		{"rlgr3-16tiles", buildBenchRFXFrame(RLGR3, 16, false, 805), nil},
+		{"rlgr3-sparse-64tiles", buildBenchRFXFrame(RLGR3, 64, true, 806), nil},
+	}
+	bad := corruptFirstTileY(t, buildBenchRFXFrame(RLGR1, 4, false, 807))
+	workloads = append(workloads, workload{"bad-rlgr1-4tiles", bad, ErrRLGRDecodeError})
+
+	refs := make([]rfxDecodedFrame, len(workloads))
+	for i, wl := range workloads {
+		if wl.wantErr != nil {
+			if _, err := ParseRFXMessage(wl.data, NewContext()); !errors.Is(err, wl.wantErr) {
+				t.Fatalf("%s reference: got %v, want %v", wl.name, err, wl.wantErr)
+			}
+			continue
+		}
+		refs[i] = decodeRFXRef(t, wl.data)
+	}
+
+	const goroutines = 8
+	const rounds = 12
+	start := make(chan struct{})
+	errCh := make(chan error, goroutines*rounds*len(workloads))
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			ctx := NewContext()
+			<-start
+			for r := 0; r < rounds; r++ {
+				for wi, wl := range workloads {
+					frame, err := ParseRFXMessage(wl.data, ctx)
+					if wl.wantErr != nil {
+						if !errors.Is(err, wl.wantErr) {
+							errCh <- fmt.Errorf("g%d r%d %s: err %v, want %v", g, r, wl.name, err, wl.wantErr)
+						}
+						if frame != nil {
+							errCh <- fmt.Errorf("g%d r%d %s: non-nil frame on error", g, r, wl.name)
+						}
+						continue
+					}
+					if err != nil {
+						errCh <- fmt.Errorf("g%d r%d %s: %v", g, r, wl.name, err)
+						continue
+					}
+					ref := refs[wi]
+					if len(frame.Tiles) != len(ref.tiles) {
+						errCh <- fmt.Errorf("g%d r%d %s: %d tiles, want %d", g, r, wl.name, len(frame.Tiles), len(ref.tiles))
+						continue
+					}
+					if !slices.Equal(frame.Rects, ref.rects) {
+						errCh <- fmt.Errorf("g%d r%d %s: rects %v, want %v", g, r, wl.name, frame.Rects, ref.rects)
+					}
+					for ti, tl := range frame.Tiles {
+						rt := ref.tiles[ti]
+						if tl.X != rt.X || tl.Y != rt.Y || !bytes.Equal(tl.RGBA, rt.RGBA) {
+							errCh <- fmt.Errorf("g%d r%d %s: tile %d mismatch", g, r, wl.name, ti)
+							break
+						}
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
+
+func TestWorkerPoolPanicDoesNotHang(t *testing.T) {
+	ctx := NewContext()
+	ctx.EntropyMode = RLGR1
+	data := buildBenchRFXFrame(RLGR1, 4, false, 901)
+	if _, err := ParseRFXMessage(data, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(ctx.jobs) != 4 {
+		t.Fatalf("%d jobs", len(ctx.jobs))
+	}
+	// Nil *Tile pointers force a safe, recoverable panic in decodeOne.
+	tiles := make([]*Tile, len(ctx.jobs))
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer close(done)
+		err = tilePool.run(ctx.jobs, tiles, ctx.scratch, 4)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("tilePool.run hung after worker panic")
+	}
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("got err %v, want panic-derived error", err)
+	}
+	// The pool must stay usable for later frames.
+	if _, err := ParseRFXMessage(buildBenchRFXFrame(RLGR1, 4, false, 902), ctx); err != nil {
+		t.Fatalf("decode after panic: %v", err)
+	}
+}
+
+func TestNoGoroutineLeakPerContext(t *testing.T) {
+	// Warm the pool to its full GOMAXPROCS-1 helper bound.
+	ctx := NewContext()
+	ctx.EntropyMode = RLGR1
+	if _, err := ParseRFXMessage(buildBenchRFXFrame(RLGR1, 16, false, 911), ctx); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	base := runtime.NumGoroutine()
+
+	data := buildBenchRFXFrame(RLGR1, 4, false, 912)
+	for i := 0; i < 64; i++ {
+		c := NewContext()
+		c.EntropyMode = RLGR1
+		if _, err := ParseRFXMessage(data, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	if after := runtime.NumGoroutine(); after > base+2 {
+		t.Fatalf("goroutines grew from %d to %d after creating 64 contexts", base, after)
 	}
 }
 

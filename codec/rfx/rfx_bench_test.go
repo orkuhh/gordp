@@ -3,6 +3,7 @@ package rfx
 import (
 	"encoding/binary"
 	"math/rand"
+	"sync"
 	"testing"
 )
 
@@ -202,6 +203,91 @@ func BenchmarkRFX_Frame_SparseText_64Tiles(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		if _, err := ParseRFXMessage(data, ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Small dirty-rect RLGR1 frames (2-4 tiles).
+func benchRFXFrameTiles(b *testing.B, mode uint8, numTiles int, seed int64) {
+	ctx := NewContext()
+	ctx.EntropyMode = mode
+	data := buildBenchRFXFrame(mode, numTiles, false, seed)
+	if _, err := ParseRFXMessage(data, ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(numTiles) * TileRGBASize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := ParseRFXMessage(data, ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRFX_Frame_RLGR1_2Tiles(b *testing.B) {
+	benchRFXFrameTiles(b, RLGR1, 2, 303)
+}
+
+func BenchmarkRFX_Frame_RLGR1_3Tiles(b *testing.B) {
+	benchRFXFrameTiles(b, RLGR1, 3, 303)
+}
+
+func BenchmarkRFX_Frame_RLGR1_4Tiles(b *testing.B) {
+	benchRFXFrameTiles(b, RLGR1, 4, 303)
+}
+
+// Four independent decoders on separate Contexts decoding a 4-tile frame
+// concurrently: measures multi-decoder throughput sharing the worker pool.
+func BenchmarkRFX_Concurrent4Decoders_4Tiles(b *testing.B) {
+	data := buildBenchRFXFrame(RLGR1, 4, false, 304)
+	const nDecoders = 4
+	contexts := make([]*Context, nDecoders)
+	for i := range contexts {
+		ctx := NewContext()
+		ctx.EntropyMode = RLGR1
+		if _, err := ParseRFXMessage(data, ctx); err != nil {
+			b.Fatal(err)
+		}
+		contexts[i] = ctx
+	}
+	var (
+		start [nDecoders]chan struct{}
+		done  [nDecoders]chan struct{}
+		errs  [nDecoders]error
+		wg    sync.WaitGroup
+	)
+	for i := range nDecoders {
+		start[i] = make(chan struct{})
+		done[i] = make(chan struct{})
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for range start[i] {
+				_, errs[i] = ParseRFXMessage(data, contexts[i])
+				done[i] <- struct{}{}
+			}
+		}(i)
+	}
+	b.SetBytes(nDecoders * 4 * TileRGBASize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for i := range nDecoders {
+			start[i] <- struct{}{}
+		}
+		for i := range nDecoders {
+			<-done[i]
+		}
+	}
+	b.StopTimer()
+	for i := range nDecoders {
+		close(start[i])
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			b.Fatal(err)
 		}
 	}
