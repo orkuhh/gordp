@@ -401,6 +401,520 @@ func TestYCoCgAndPlanarRGB_SIMDMatchesReference(t *testing.T) {
 	}
 }
 
+func ycocgAlphaTestPixel(y, coByte, cgByte, a byte, shift uint) (byte, byte, byte, byte) {
+	yy := 512 + int(y)
+	co := int(int8(coByte << shift))
+	cg := int(int8(cgByte << shift))
+	return nsClampLUT[uint(yy+co-cg)&1023],
+		nsClampLUT[uint(yy+cg)&1023],
+		nsClampLUT[uint(yy-co-cg)&1023],
+		a
+}
+
+func fillAlphaTestPlane(rng *rand.Rand, p []byte, phase int) {
+	ext := [...]byte{0x00, 0x7F, 0x80, 0xFF}
+	for i := range p {
+		if (i+phase)%7 < 3 {
+			p[i] = ext[(i+phase)%4]
+		} else {
+			p[i] = byte(rng.Intn(256))
+		}
+	}
+}
+
+func checkAlphaSIMDPrefix(t *testing.T, name string, got, want []byte, vecBytes int) {
+	t.Helper()
+	if !bytes.Equal(got[:vecBytes], want[:vecBytes]) {
+		for i := 0; i < vecBytes; i++ {
+			if got[i] != want[i] {
+				t.Fatalf("%s: byte %d got %#x want %#x", name, i, got[i], want[i])
+			}
+		}
+	}
+	for i := vecBytes; i < len(got); i++ {
+		if got[i] != 0xCC {
+			t.Fatalf("%s: wrote past SIMD prefix at byte %d (prefix bytes %d)", name, i, vecBytes)
+		}
+	}
+}
+
+// TestYCoCgAlphaAndPlanarRGBARowSIMDMatchesReference checks all four new
+// alpha kernels word-for-word against the scalar formula for every width
+// 1..129, all shift values 0..6, extreme byte values, and random data.
+func TestYCoCgAlphaAndPlanarRGBARowSIMDMatchesReference(t *testing.T) {
+	if !useSIMD {
+		t.Skip("SIMD not available")
+	}
+	rng := rand.New(rand.NewSource(20261229))
+	const guard = 64
+	for _, mode := range []string{"extremes", "random"} {
+		for w := 1; w <= 129; w++ {
+			n16 := w >> 4
+			vecEnd := n16 << 4
+			vecBytes := vecEnd * 4
+			cw := (w + 1) >> 1
+			y0 := make([]byte, w)
+			y1 := make([]byte, w)
+			a0 := make([]byte, w)
+			a1 := make([]byte, w)
+			co420 := make([]byte, cw)
+			cg420 := make([]byte, cw)
+			co444 := make([]byte, w)
+			cg444 := make([]byte, w)
+			rRow := make([]byte, w)
+			gRow := make([]byte, w)
+			bRow := make([]byte, w)
+			if mode == "extremes" {
+				ext := [...]byte{0x00, 0x7F, 0x80, 0xFF}
+				fill := func(p []byte, phase int) {
+					for i := range p {
+						p[i] = ext[(i+phase)%4]
+					}
+				}
+				fill(y0, 0)
+				fill(y1, 1)
+				fill(a0, 2)
+				fill(a1, 3)
+				fill(co420, 1)
+				fill(cg420, 3)
+				fill(co444, 2)
+				fill(cg444, 0)
+				fill(rRow, 0)
+				fill(gRow, 1)
+				fill(bRow, 2)
+			} else {
+				for _, p := range [][]byte{y0, y1, a0, a1, co420, cg420, co444, cg444, rRow, gRow, bRow} {
+					rng.Read(p)
+				}
+			}
+
+			if n16 > 0 {
+				gotRGBA := bytes.Repeat([]byte{0xCC}, w*4+guard)
+				wantRGBA := make([]byte, w*4)
+				for x := 0; x < vecEnd; x++ {
+					wantRGBA[4*x+0] = rRow[x]
+					wantRGBA[4*x+1] = gRow[x]
+					wantRGBA[4*x+2] = bRow[x]
+					wantRGBA[4*x+3] = a0[x]
+				}
+				planarRGBARowSIMD(&rRow[0], &gRow[0], &bRow[0], &a0[0], &gotRGBA[0], n16)
+				checkAlphaSIMDPrefix(t, "planarRGBARowSIMD", gotRGBA, wantRGBA, vecBytes)
+			}
+
+			for shift := uint(0); shift <= 6; shift++ {
+				shift8 := uint64(8 + shift)
+				want0 := make([]byte, w*4)
+				want1 := make([]byte, w*4)
+				want444 := make([]byte, w*4)
+				for x := 0; x < vecEnd; x++ {
+					r, g, b, a := ycocgAlphaTestPixel(y0[x], co420[x>>1], cg420[x>>1], a0[x], shift)
+					want0[4*x+0], want0[4*x+1], want0[4*x+2], want0[4*x+3] = r, g, b, a
+					r, g, b, a = ycocgAlphaTestPixel(y1[x], co420[x>>1], cg420[x>>1], a1[x], shift)
+					want1[4*x+0], want1[4*x+1], want1[4*x+2], want1[4*x+3] = r, g, b, a
+					r, g, b, a = ycocgAlphaTestPixel(y0[x], co444[x], cg444[x], a0[x], shift)
+					want444[4*x+0], want444[4*x+1], want444[4*x+2], want444[4*x+3] = r, g, b, a
+				}
+				if n16 == 0 {
+					continue
+				}
+
+				got420 := bytes.Repeat([]byte{0xCC}, w*4+guard)
+				yCoCg420RowAlphaSIMD(&y0[0], &co420[0], &cg420[0], &a0[0], &got420[0], n16, shift8)
+				checkAlphaSIMDPrefix(t, "yCoCg420RowAlphaSIMD", got420, want0, vecBytes)
+
+				got0 := bytes.Repeat([]byte{0xCC}, w*4+guard)
+				got1 := bytes.Repeat([]byte{0xCC}, w*4+guard)
+				yCoCg420Row2AlphaSIMD(&y0[0], &y1[0], &co420[0], &cg420[0], &a0[0], &a1[0], &got0[0], &got1[0], n16, shift8)
+				checkAlphaSIMDPrefix(t, "yCoCg420Row2AlphaSIMD row0", got0, want0, vecBytes)
+				checkAlphaSIMDPrefix(t, "yCoCg420Row2AlphaSIMD row1", got1, want1, vecBytes)
+
+				got444 := bytes.Repeat([]byte{0xCC}, w*4+guard)
+				yCoCg444RowAlphaSIMD(&y0[0], &co444[0], &cg444[0], &a0[0], &got444[0], n16, shift8)
+				checkAlphaSIMDPrefix(t, "yCoCg444RowAlphaSIMD", got444, want444, vecBytes)
+			}
+		}
+	}
+}
+
+// TestYCoCgAlphaKernelsExhaustiveByteValues sweeps every byte value 0..255
+// through each of Y, Co, Cg, and A across all shifts 0..6.
+func TestYCoCgAlphaKernelsExhaustiveByteValues(t *testing.T) {
+	if !useSIMD {
+		t.Skip("SIMD not available")
+	}
+	const n = 512 // 512 pixels -> 256 4:2:0 chroma samples, covering every byte value
+	const n16 = n / 16
+	ext := [...]byte{0x00, 0x7F, 0x80, 0xFF}
+	rng := rand.New(rand.NewSource(424242))
+	y := make([]byte, n)
+	a := make([]byte, n)
+	co420 := make([]byte, n/2)
+	cg420 := make([]byte, n/2)
+	co444 := make([]byte, n)
+	cg444 := make([]byte, n)
+	for shift := uint(0); shift <= 6; shift++ {
+		shift8 := uint64(8 + shift)
+		// Each sweep runs every byte value 0..255 through one channel while
+		// the other channels cover extremes / complementary values.
+		for sweep := 0; sweep < 6; sweep++ {
+			switch sweep {
+			case 0: // Y and A sweeps (all 0..255 values in both channels)
+				for i := 0; i < n; i++ {
+					y[i] = byte(i)
+					a[i] = byte(255 - i)
+					co444[i] = ext[(i+1)%4]
+					cg444[i] = ext[(i+3)%4]
+				}
+				for i := range co420 {
+					co420[i] = ext[(i+1)%4]
+					cg420[i] = ext[(i+3)%4]
+				}
+			case 1: // Co sweep
+				for i := 0; i < n; i++ {
+					y[i] = ext[i%4]
+					a[i] = ext[(i*3)%4]
+					co444[i] = byte(i)
+					cg444[i] = byte(255 - i)
+				}
+				for i := range co420 {
+					co420[i] = byte(i)
+					cg420[i] = byte(255 - i)
+				}
+			case 2: // Cg sweep
+				for i := 0; i < n; i++ {
+					y[i] = ext[(i*3)%4]
+					a[i] = ext[(i+1)%4]
+					cg444[i] = byte(i)
+					co444[i] = byte(255 - i)
+				}
+				for i := range cg420 {
+					cg420[i] = byte(i)
+					co420[i] = byte(255 - i)
+				}
+			case 3: // A sweep
+				for i := 0; i < n; i++ {
+					a[i] = byte(i)
+					y[i] = ext[(i+2)%4]
+					co444[i] = byte(i * 37)
+					cg444[i] = byte(i * 91)
+				}
+				for i := range co420 {
+					co420[i] = byte(i * 37)
+					cg420[i] = byte(i * 91)
+				}
+			case 4: // all channels sweeping together
+				for i := 0; i < n; i++ {
+					y[i] = byte(i)
+					a[i] = byte(i * 71)
+					co444[i] = byte(i * 29)
+					cg444[i] = byte(i * 53)
+				}
+				for i := range co420 {
+					co420[i] = byte(i * 29)
+					cg420[i] = byte(i * 53)
+				}
+			case 5: // random fuzz
+				rng.Read(y)
+				rng.Read(a)
+				rng.Read(co420)
+				rng.Read(cg420)
+				rng.Read(co444)
+				rng.Read(cg444)
+			}
+			want420 := make([]byte, n*4)
+			want444 := make([]byte, n*4)
+			for x := 0; x < n; x++ {
+				r, g, b, al := ycocgAlphaTestPixel(y[x], co444[x], cg444[x], a[x], shift)
+				want444[4*x+0], want444[4*x+1], want444[4*x+2], want444[4*x+3] = r, g, b, al
+				r, g, b, al = ycocgAlphaTestPixel(y[x], co420[x>>1], cg420[x>>1], a[x], shift)
+				want420[4*x+0], want420[4*x+1], want420[4*x+2], want420[4*x+3] = r, g, b, al
+			}
+			got420 := make([]byte, n*4)
+			yCoCg420RowAlphaSIMD(&y[0], &co420[0], &cg420[0], &a[0], &got420[0], n16, shift8)
+			if !bytes.Equal(got420, want420) {
+				t.Fatalf("420RowAlpha sweep=%d shift=%d mismatch", sweep, shift)
+			}
+			got444 := make([]byte, n*4)
+			yCoCg444RowAlphaSIMD(&y[0], &co444[0], &cg444[0], &a[0], &got444[0], n16, shift8)
+			if !bytes.Equal(got444, want444) {
+				t.Fatalf("444RowAlpha sweep=%d shift=%d mismatch", sweep, shift)
+			}
+			// Row2 must agree with two single-row conversions.
+			got0 := make([]byte, n*4)
+			got1 := make([]byte, n*4)
+			yCoCg420Row2AlphaSIMD(&y[0], &y[0], &co420[0], &cg420[0], &a[0], &a[0], &got0[0], &got1[0], n16, shift8)
+			if !bytes.Equal(got0, want420) || !bytes.Equal(got1, want420) {
+				t.Fatalf("420Row2Alpha sweep=%d shift=%d mismatch", sweep, shift)
+			}
+		}
+	}
+}
+
+func TestAlphaSIMDKernelZeroAndNegativeCountNoop(t *testing.T) {
+	if !useSIMD {
+		t.Skip("SIMD not available")
+	}
+	sentinel := bytes.Repeat([]byte{0xCC}, 64)
+	dst := bytes.Clone(sentinel)
+	buf := make([]byte, 64)
+	for _, n := range []int{0, -1, -16} {
+		yCoCg420RowAlphaSIMD(&buf[0], &buf[0], &buf[0], &buf[0], &dst[0], n, 8)
+		yCoCg420Row2AlphaSIMD(&buf[0], &buf[0], &buf[0], &buf[0], &buf[0], &buf[0], &dst[0], &dst[0], n, 8)
+		yCoCg444RowAlphaSIMD(&buf[0], &buf[0], &buf[0], &buf[0], &dst[0], n, 8)
+		planarRGBARowSIMD(&buf[0], &buf[0], &buf[0], &buf[0], &dst[0], n)
+		if !bytes.Equal(dst, sentinel) {
+			t.Fatalf("alpha SIMD kernel mutated dst for count=%d", n)
+		}
+	}
+}
+
+func makeRawPlanarStream(header byte, planes ...[]byte) []byte {
+	n := 1
+	for _, p := range planes {
+		n += len(p)
+	}
+	out := make([]byte, 0, n)
+	out = append(out, header)
+	for _, p := range planes {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func planarAlphaRef(mode int, w, h int, shift uint, cs, vFlip bool, planes [4][]byte, dst []byte, dstStride int) {
+	cw := w
+	if cs {
+		cw = (w + 1) / 2
+	}
+	for y := 0; y < h; y++ {
+		dstY := y
+		if vFlip {
+			dstY = h - 1 - y
+		}
+		out := dst[dstY*dstStride : dstY*dstStride+w*4]
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			if mode == 0 {
+				out[4*x+0] = planes[1][idx]
+				out[4*x+1] = planes[2][idx]
+				out[4*x+2] = planes[3][idx]
+				out[4*x+3] = planes[0][idx]
+				continue
+			}
+			var coB, cgB byte
+			if cs {
+				ci := (y>>1)*cw + (x >> 1)
+				coB, cgB = planes[2][ci], planes[3][ci]
+			} else {
+				coB, cgB = planes[2][idx], planes[3][idx]
+			}
+			r, g, b, a := ycocgAlphaTestPixel(planes[1][idx], coB, cgB, planes[0][idx], shift)
+			out[4*x+0], out[4*x+1], out[4*x+2], out[4*x+3] = r, g, b, a
+		}
+	}
+}
+
+func checkPaddedRows(t *testing.T, name string, dst []byte, dstStride, w, h, pad int, sentinel byte) {
+	t.Helper()
+	for y := 0; y < h; y++ {
+		for x := w * 4; x < dstStride; x++ {
+			if dst[y*dstStride+x] != sentinel {
+				t.Fatalf("%s: clobbered stride padding row %d off %d", name, y, x)
+			}
+		}
+	}
+}
+
+// TestPlanarAlphaDecodeSIMDMatchesReference exercises Planar CLL=0 alpha and
+// AYCoCg CS/CS0 alpha decode end-to-end, including odd widths/heights, every
+// color-loss level, padded source/destination strides, and vFlip.
+func TestPlanarAlphaDecodeSIMDMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(8080))
+	widths := []int{1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129}
+	heights := []int{1, 2, 3, 4, 5, 17}
+	for _, w := range widths {
+		for _, h := range heights {
+			cw, ch := (w+1)/2, (h+1)/2
+			aLen := w * h
+			var planes444 [4][]byte
+			for i := range planes444 {
+				planes444[i] = make([]byte, aLen)
+				fillAlphaTestPlane(rng, planes444[i], i)
+			}
+			// Planes for AYCoCg alpha: A, Y, Co, Cg.
+			planesCS := [4][]byte{
+				planes444[0],
+				planes444[1],
+				make([]byte, cw*ch),
+				make([]byte, cw*ch),
+			}
+			fillAlphaTestPlane(rng, planesCS[2], 11)
+			fillAlphaTestPlane(rng, planesCS[3], 12)
+
+			for _, vFlip := range []bool{false, true} {
+				pad := 4 + (w % 7)
+				dstStride := w*4 + pad
+				const sentinel = byte(0xA5)
+				got := bytes.Repeat([]byte{sentinel}, h*dstStride)
+				want := bytes.Repeat([]byte{sentinel}, h*dstStride)
+
+				// CLL=0 raw A/R/G/B planes.
+				src := makeRawPlanarStream(0, planes444[:]...)
+				planarAlphaRef(0, w, h, 0, false, vFlip, planes444, want, dstStride)
+				if err := DecodePlanarInto(got, dstStride, src, w, h, vFlip); err != nil {
+					t.Fatalf("CLL0 alpha w=%d h=%d vFlip=%v: %v", w, h, vFlip, err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("CLL0 alpha mismatch w=%d h=%d vFlip=%v", w, h, vFlip)
+				}
+				checkPaddedRows(t, "CLL0 alpha", got, dstStride, w, h, pad, sentinel)
+
+				// AYCoCg alpha, both CS and 4:4:4, all CLL 1..7.
+				for cll := 1; cll <= 7; cll++ {
+					shift := uint(cll - 1)
+					for _, cs := range []bool{false, true} {
+						header := byte(cll)
+						if cs {
+							header |= PlanarFlagCS
+						}
+						var src []byte
+						ps := planes444
+						if cs {
+							src = makeRawPlanarStream(header, planesCS[:]...)
+							ps = planesCS
+						} else {
+							src = makeRawPlanarStream(header, planes444[:]...)
+						}
+						clear(want)
+						for i := range want {
+							want[i] = sentinel
+						}
+						planarAlphaRef(1, w, h, shift, cs, vFlip, ps, want, dstStride)
+						for i := range got {
+							got[i] = sentinel
+						}
+						if err := DecodePlanarInto(got, dstStride, src, w, h, vFlip); err != nil {
+							t.Fatalf("AYCoCg alpha w=%d h=%d cll=%d cs=%v vFlip=%v: %v", w, h, cll, cs, vFlip, err)
+						}
+						if !bytes.Equal(got, want) {
+							t.Fatalf("AYCoCg alpha mismatch w=%d h=%d cll=%d cs=%v vFlip=%v", w, h, cll, cs, vFlip)
+						}
+						checkPaddedRows(t, "AYCoCg alpha", got, dstStride, w, h, pad, sentinel)
+					}
+				}
+			}
+		}
+	}
+}
+
+func makeRawNSCodecStream(colorLoss byte, subsampling bool, planes [4][]byte) []byte {
+	n := 20
+	for _, p := range planes {
+		n += len(p)
+	}
+	out := make([]byte, 0, n)
+	hdr := make([]byte, 20)
+	for i, p := range planes {
+		binary.LittleEndian.PutUint32(hdr[4*i:], uint32(len(p)))
+	}
+	hdr[16] = colorLoss
+	if subsampling {
+		hdr[17] = 1
+	}
+	out = append(out, hdr...)
+	for _, p := range planes {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func nscodecAlphaRef(w, h int, shift uint, subsampling bool, planes [4][]byte, dst []byte, dstStride int, vFlip bool) {
+	yStride, cStride := w, w
+	if subsampling {
+		yStride = roundUpToMultiple(w, 8)
+		cStride = yStride / 2
+	}
+	for y := 0; y < h; y++ {
+		dstY := y
+		if vFlip {
+			dstY = h - 1 - y
+		}
+		out := dst[dstY*dstStride : dstY*dstStride+w*4]
+		for x := 0; x < w; x++ {
+			var coB, cgB byte
+			if subsampling {
+				ci := (y>>1)*cStride + (x >> 1)
+				coB = planes[1][ci]
+				cgB = planes[2][ci]
+			} else {
+				ci := y*w + x
+				coB = planes[1][ci]
+				cgB = planes[2][ci]
+			}
+			r, g, b, a := ycocgAlphaTestPixel(planes[0][y*yStride+x], coB, cgB, planes[3][y*w+x], shift)
+			out[4*x+0], out[4*x+1], out[4*x+2], out[4*x+3] = r, g, b, a
+		}
+	}
+}
+
+// TestNSCodecAlphaDecodeSIMDMatchesReference exercises NSCodec 4:2:0 and
+// 4:4:4 alpha decode end-to-end including padded luma rows, odd sizes, every
+// color-loss level, padded destination strides, and vFlip.
+func TestNSCodecAlphaDecodeSIMDMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(9090))
+	widths := []int{1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129}
+	heights := []int{1, 2, 3, 4, 5, 17}
+	for _, w := range widths {
+		for _, h := range heights {
+			rw := roundUpToMultiple(w, 8)
+			rh := roundUpToMultiple(h, 2)
+			planes444 := [4][]byte{
+				make([]byte, w*h),
+				make([]byte, w*h),
+				make([]byte, w*h),
+				make([]byte, w*h),
+			}
+			for i := range planes444 {
+				fillAlphaTestPlane(rng, planes444[i], i)
+			}
+			planesCS := [4][]byte{
+				make([]byte, rw*h),
+				make([]byte, (rw/2)*(rh/2)),
+				make([]byte, (rw/2)*(rh/2)),
+				make([]byte, w*h),
+			}
+			for i := range planesCS {
+				fillAlphaTestPlane(rng, planesCS[i], i+7)
+			}
+			for _, vFlip := range []bool{false, true} {
+				pad := 4 + (w % 7)
+				dstStride := w*4 + pad
+				const sentinel = byte(0x5A)
+				for cll := 1; cll <= 7; cll++ {
+					shift := uint(cll - 1)
+					for _, subsampling := range []bool{false, true} {
+						planes := planes444
+						if subsampling {
+							planes = planesCS
+						}
+						src := makeRawNSCodecStream(byte(cll), subsampling, planes)
+						got := bytes.Repeat([]byte{sentinel}, h*dstStride)
+						want := bytes.Repeat([]byte{sentinel}, h*dstStride)
+						nscodecAlphaRef(w, h, shift, subsampling, planes, want, dstStride, vFlip)
+						if err := DecodeNSCodecInto(got, dstStride, src, w, h, vFlip); err != nil {
+							t.Fatalf("NSCodec alpha w=%d h=%d cll=%d sub=%v vFlip=%v: %v", w, h, cll, subsampling, vFlip, err)
+						}
+						if !bytes.Equal(got, want) {
+							t.Fatalf("NSCodec alpha mismatch w=%d h=%d cll=%d sub=%v vFlip=%v", w, h, cll, subsampling, vFlip)
+						}
+						checkPaddedRows(t, "NSCodec alpha", got, dstStride, w, h, pad, sentinel)
+					}
+				}
+			}
+		}
+	}
+}
+
 func planarEncodePlaneRLETest(plane []byte, w, h int) []byte {
 	var out []byte
 	emit := func(vals []byte) {

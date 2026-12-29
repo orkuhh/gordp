@@ -361,6 +361,216 @@ loopRGB:
 doneRGB:
 	RET
 
+// func yCoCg420RowAlphaSIMD(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+// Converts n16*16 pixels of 2:1 horizontally subsampled YCoCg + alpha -> RGBA.
+// shift8 = 8 + (colorLoss - 1). R = clamp(Y+Co-Cg), G = clamp(Y+Cg),
+// B = clamp(Y-Co-Cg); A is copied from aRow.
+TEXT ·yCoCg420RowAlphaSIMD(SB), NOSPLIT, $0-56
+	MOVD yRow+0(FP), R0
+	MOVD coRow+8(FP), R1
+	MOVD cgRow+16(FP), R2
+	MOVD aRow+24(FP), R3
+	MOVD out+32(FP), R4
+	MOVD n16+40(FP), R5
+	CMP  $0, R5
+	BLE  done420A
+	MOVD shift8+48(FP), R6
+	SUB  $8, R6, R6
+	VDUP R6, V28.B8
+
+loop420A:
+	VLD1.P 16(R0), [V0.B16]
+	VLD1.P 8(R1), [V1.B8]
+	VLD1.P 8(R2), [V2.B8]
+	VLD1.P 16(R3), [V27.B16]
+
+	VUSHL   V28.B8, V1.B8, V1.B8
+	VUSHL   V28.B8, V2.B8, V2.B8
+	VZIP1   V1.B16, V1.B16, V1.B16
+	VZIP1   V2.B16, V2.B16, V2.B16
+	VSSHLL  $0, V1.B8, V6.H8
+	VSSHLL2 $0, V1.B16, V7.H8
+	VSSHLL  $0, V2.B8, V8.H8
+	VSSHLL2 $0, V2.B16, V9.H8
+	VUSHLL  $0, V0.B8, V4.H8
+	VUSHLL2 $0, V0.B16, V5.H8
+
+	VADD V8.H8, V4.H8, V16.H8   // G_lo = Y_lo + Cg_lo
+	VSUB V8.H8, V4.H8, V17.H8   // t_lo = Y_lo - Cg_lo
+	VADD V6.H8, V17.H8, V18.H8  // R_lo = t_lo + Co_lo
+	VSUB V6.H8, V17.H8, V19.H8  // B_lo = t_lo - Co_lo
+
+	VADD V9.H8, V5.H8, V20.H8   // G_hi
+	VSUB V9.H8, V5.H8, V21.H8   // t_hi
+	VADD V7.H8, V21.H8, V22.H8  // R_hi
+	VSUB V7.H8, V21.H8, V23.H8  // B_hi
+
+	VSQXTUN  V18.H8, V24.B8
+	VSQXTUN2 V22.H8, V24.B16
+	VSQXTUN  V16.H8, V25.B8
+	VSQXTUN2 V20.H8, V25.B16
+	VSQXTUN  V19.H8, V26.B8
+	VSQXTUN2 V23.H8, V26.B16
+
+	VST4.P [V24.B16, V25.B16, V26.B16, V27.B16], 64(R4)
+	SUBS   $1, R5, R5
+	BNE    loop420A
+done420A:
+	RET
+
+// func yCoCg420Row2AlphaSIMD(yRow0, yRow1, coRow, cgRow, aRow0, aRow1, out0, out1 *byte, n16 int, shift8 uint64)
+// Converts TWO rows sharing the same 2x2 subsampled Co/Cg chroma row, with alpha.
+TEXT ·yCoCg420Row2AlphaSIMD(SB), NOSPLIT, $0-80
+	MOVD yRow0+0(FP), R0
+	MOVD yRow1+8(FP), R1
+	MOVD coRow+16(FP), R2
+	MOVD cgRow+24(FP), R3
+	MOVD aRow0+32(FP), R4
+	MOVD aRow1+40(FP), R5
+	MOVD out0+48(FP), R6
+	MOVD out1+56(FP), R7
+	MOVD n16+64(FP), R8
+	CMP  $0, R8
+	BLE  done420_2A
+	MOVD shift8+72(FP), R9
+	SUB  $8, R9, R9
+	VDUP R9, V28.B8
+
+loop420_2A:
+	VLD1.P  8(R2), [V1.B8]
+	VLD1.P  8(R3), [V2.B8]
+	VUSHL   V28.B8, V1.B8, V1.B8
+	VUSHL   V28.B8, V2.B8, V2.B8
+	VZIP1   V1.B16, V1.B16, V1.B16
+	VZIP1   V2.B16, V2.B16, V2.B16
+	VSSHLL  $0, V1.B8, V6.H8
+	VSSHLL2 $0, V1.B16, V7.H8
+	VSSHLL  $0, V2.B8, V8.H8
+	VSSHLL2 $0, V2.B16, V9.H8
+
+	// Row 0
+	VLD1.P   16(R0), [V0.B16]
+	VLD1.P   16(R4), [V27.B16]
+	VUSHLL   $0, V0.B8, V4.H8
+	VUSHLL2  $0, V0.B16, V5.H8
+	VADD     V8.H8, V4.H8, V16.H8
+	VSUB     V8.H8, V4.H8, V17.H8
+	VADD     V6.H8, V17.H8, V18.H8
+	VSUB     V6.H8, V17.H8, V19.H8
+	VADD     V9.H8, V5.H8, V20.H8
+	VSUB     V9.H8, V5.H8, V21.H8
+	VADD     V7.H8, V21.H8, V22.H8
+	VSUB     V7.H8, V21.H8, V23.H8
+	VSQXTUN  V18.H8, V24.B8
+	VSQXTUN2 V22.H8, V24.B16
+	VSQXTUN  V16.H8, V25.B8
+	VSQXTUN2 V20.H8, V25.B16
+	VSQXTUN  V19.H8, V26.B8
+	VSQXTUN2 V23.H8, V26.B16
+	VST4.P   [V24.B16, V25.B16, V26.B16, V27.B16], 64(R6)
+
+	// Row 1 (reusing V6..V9)
+	VLD1.P   16(R1), [V0.B16]
+	VLD1.P   16(R5), [V27.B16]
+	VUSHLL   $0, V0.B8, V4.H8
+	VUSHLL2  $0, V0.B16, V5.H8
+	VADD     V8.H8, V4.H8, V16.H8
+	VSUB     V8.H8, V4.H8, V17.H8
+	VADD     V6.H8, V17.H8, V18.H8
+	VSUB     V6.H8, V17.H8, V19.H8
+	VADD     V9.H8, V5.H8, V20.H8
+	VSUB     V9.H8, V5.H8, V21.H8
+	VADD     V7.H8, V21.H8, V22.H8
+	VSUB     V7.H8, V21.H8, V23.H8
+	VSQXTUN  V18.H8, V24.B8
+	VSQXTUN2 V22.H8, V24.B16
+	VSQXTUN  V16.H8, V25.B8
+	VSQXTUN2 V20.H8, V25.B16
+	VSQXTUN  V19.H8, V26.B8
+	VSQXTUN2 V23.H8, V26.B16
+	VST4.P   [V24.B16, V25.B16, V26.B16, V27.B16], 64(R7)
+
+	SUBS $1, R8, R8
+	BNE  loop420_2A
+done420_2A:
+	RET
+
+// func yCoCg444RowAlphaSIMD(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+// Converts n16*16 pixels of 4:4:4 YCoCg + alpha -> RGBA.
+TEXT ·yCoCg444RowAlphaSIMD(SB), NOSPLIT, $0-56
+	MOVD yRow+0(FP), R0
+	MOVD coRow+8(FP), R1
+	MOVD cgRow+16(FP), R2
+	MOVD aRow+24(FP), R3
+	MOVD out+32(FP), R4
+	MOVD n16+40(FP), R5
+	CMP  $0, R5
+	BLE  done444A
+	MOVD shift8+48(FP), R6
+	SUB  $8, R6, R6
+	VDUP R6, V28.B16
+
+loop444A:
+	VLD1.P 16(R0), [V0.B16]
+	VLD1.P 16(R1), [V1.B16]
+	VLD1.P 16(R2), [V2.B16]
+	VLD1.P 16(R3), [V27.B16]
+
+	VUSHL   V28.B16, V1.B16, V1.B16
+	VUSHL   V28.B16, V2.B16, V2.B16
+	VUSHLL  $0, V0.B8, V4.H8
+	VUSHLL2 $0, V0.B16, V5.H8
+	VSSHLL  $0, V1.B8, V6.H8
+	VSSHLL2 $0, V1.B16, V7.H8
+	VSSHLL  $0, V2.B8, V8.H8
+	VSSHLL2 $0, V2.B16, V9.H8
+
+	VADD V8.H8, V4.H8, V16.H8
+	VSUB V8.H8, V4.H8, V17.H8
+	VADD V6.H8, V17.H8, V18.H8
+	VSUB V6.H8, V17.H8, V19.H8
+
+	VADD V9.H8, V5.H8, V20.H8
+	VSUB V9.H8, V5.H8, V21.H8
+	VADD V7.H8, V21.H8, V22.H8
+	VSUB V7.H8, V21.H8, V23.H8
+
+	VSQXTUN  V18.H8, V24.B8
+	VSQXTUN2 V22.H8, V24.B16
+	VSQXTUN  V16.H8, V25.B8
+	VSQXTUN2 V20.H8, V25.B16
+	VSQXTUN  V19.H8, V26.B8
+	VSQXTUN2 V23.H8, V26.B16
+
+	VST4.P [V24.B16, V25.B16, V26.B16, V27.B16], 64(R4)
+	SUBS   $1, R5, R5
+	BNE    loop444A
+done444A:
+	RET
+
+// func planarRGBARowSIMD(rRow, gRow, bRow, aRow, out *byte, n16 int)
+// Packs n16*16 planar R, G, B, A bytes into interleaved RGBA.
+TEXT ·planarRGBARowSIMD(SB), NOSPLIT, $0-48
+	MOVD rRow+0(FP), R0
+	MOVD gRow+8(FP), R1
+	MOVD bRow+16(FP), R2
+	MOVD aRow+24(FP), R3
+	MOVD out+32(FP), R4
+	MOVD n16+40(FP), R5
+	CMP  $0, R5
+	BLE  doneRGBA
+
+loopRGBA:
+	VLD1.P 16(R0), [V24.B16]
+	VLD1.P 16(R1), [V25.B16]
+	VLD1.P 16(R2), [V26.B16]
+	VLD1.P 16(R3), [V27.B16]
+	VST4.P [V24.B16, V25.B16, V26.B16, V27.B16], 64(R4)
+	SUBS   $1, R5, R5
+	BNE    loopRGBA
+doneRGBA:
+	RET
+
 // func bgra32ToRGBASIMD(src, dst *byte, n8 int)
 // Swizzles n8*8 BGRA32 pixels (32 bytes/group) -> opaque RGBA32 using TBL + ORR.
 TEXT ·bgra32ToRGBASIMD(SB), NOSPLIT, $0-24

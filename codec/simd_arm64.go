@@ -22,6 +22,18 @@ func yCoCg444RowOpaqueSIMD(yRow, coRow, cgRow, out *byte, n16 int, shift8 uint64
 func planarRGBRowOpaqueSIMD(rRow, gRow, bRow, out *byte, n16 int)
 
 //go:noescape
+func yCoCg420RowAlphaSIMD(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+
+//go:noescape
+func yCoCg420Row2AlphaSIMD(yRow0, yRow1, coRow, cgRow, aRow0, aRow1, out0, out1 *byte, n16 int, shift8 uint64)
+
+//go:noescape
+func yCoCg444RowAlphaSIMD(yRow, coRow, cgRow, aRow, out *byte, n16 int, shift8 uint64)
+
+//go:noescape
+func planarRGBARowSIMD(rRow, gRow, bRow, aRow, out *byte, n16 int)
+
+//go:noescape
 func bgra32ToRGBASIMD(src, dst *byte, n8 int)
 
 // Caller guarantees at least 16 readable bytes at src for the final 4-pixel group.
