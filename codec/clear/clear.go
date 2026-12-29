@@ -37,6 +37,18 @@ const (
 	subcodecHeaderLen = 13
 )
 
+// V-bar ring storages are paged so a cold decoder allocates only the pages
+// its bands layers actually touch instead of tens of megabytes up front.
+// Both ring sizes are powers of two, so a slot is addressed as
+// pages[idx>>vBarPageShift][idx&vBarPageMask].
+const (
+	vBarPageShift      = 8
+	vBarPageSize       = 1 << vBarPageShift
+	vBarPageMask       = vBarPageSize - 1
+	vBarPageCount      = vBarStorageSize >> vBarPageShift
+	shortVBarPageCount = shortVBarSize >> vBarPageShift
+)
+
 // Subcodec ids (MS-RDPEGFX 2.2.4.1.1.3.1).
 const (
 	subcodecUncompressed = 0
@@ -86,6 +98,13 @@ func (v *vBar) setCount(n int) {
 	v.count = un
 }
 
+// vBarPage is one lazily allocated page of V-bar storage slots.
+type vBarPage [vBarPageSize]vBar
+
+// zeroVBar is the read-only view of an unallocated V-bar slot: count and
+// size are zero, matching a zero-initialized slot. It is never mutated.
+var zeroVBar vBar
+
 // Decoder holds the ClearCodec state of one graphics channel: the
 // expected sequence number, the glyph cache and the V-bar storages.
 // The zero value is not ready for use; call NewDecoder.
@@ -93,23 +112,16 @@ type Decoder struct {
 	seqNumber   uint32
 	seqInit     bool
 	glyphs      []glyphEntry
-	vBars       []vBar // lazily allocated on first bands() call
 	vBarCursor  int
-	shortVBars  []vBar // lazily allocated on first bands() call
 	shortCursor int
+	vBars       [vBarPageCount]*vBarPage      // pages allocated on first write
+	shortVBars  [shortVBarPageCount]*vBarPage // pages allocated on first write
 }
 
 // NewDecoder returns a Decoder with empty caches.
 func NewDecoder() *Decoder {
 	return &Decoder{
 		glyphs: make([]glyphEntry, glyphCacheSize),
-	}
-}
-
-func (d *Decoder) ensureVBars() {
-	if d.vBars == nil {
-		d.vBars = make([]vBar, vBarStorageSize)
-		d.shortVBars = make([]vBar, shortVBarSize)
 	}
 }
 
@@ -278,21 +290,34 @@ func (d *Decoder) Decode(src []byte, width, height int, dst []byte, dstStride in
 
 	// A glyph index without a hit stores the finished bitmap in the cache.
 	if glyph != nil {
-		rowBytes := width * 4
-		const alphaMask64 = 0xFF000000FF000000
-		for y := range height {
-			row := dst[y*dstStride : y*dstStride+rowBytes]
-			dstRow := glyph.rgba[y*rowBytes : (y+1)*rowBytes]
-			i := 0
-			for ; i+8 <= rowBytes; i += 8 {
-				binary.LittleEndian.PutUint64(dstRow[i:], binary.LittleEndian.Uint64(row[i:])|alphaMask64)
-			}
-			if i < rowBytes {
-				binary.LittleEndian.PutUint32(dstRow[i:], binary.LittleEndian.Uint32(row[i:])|0xFF000000)
-			}
-		}
+		storeGlyph(glyph, dst, dstStride, width, height)
 	}
 	return nil
+}
+
+// storeGlyph copies the finished RGBA bitmap into a glyph cache entry,
+// forcing every pixel's alpha byte opaque.
+func storeGlyph(glyph *glyphEntry, dst []byte, dstStride, width, height int) {
+	rowBytes := width * 4
+	for y := range height {
+		row := dst[y*dstStride : y*dstStride+rowBytes]
+		dstRow := glyph.rgba[y*rowBytes : (y+1)*rowBytes]
+		copy(dstRow, row)
+		i := 0
+		for ; i+32 <= rowBytes; i += 32 {
+			dstRow[i+3] = 0xFF
+			dstRow[i+7] = 0xFF
+			dstRow[i+11] = 0xFF
+			dstRow[i+15] = 0xFF
+			dstRow[i+19] = 0xFF
+			dstRow[i+23] = 0xFF
+			dstRow[i+27] = 0xFF
+			dstRow[i+31] = 0xFF
+		}
+		for ; i+4 <= rowBytes; i += 4 {
+			dstRow[i+3] = 0xFF
+		}
+	}
 }
 
 // glyph handles the glyph flags (MS-RDPEGFX 2.2.4.1). On a glyph hit it
@@ -401,13 +426,29 @@ func flushVBarBatch(pix []byte, stride, bx, yStart, count int, batch *[8]*vBar, 
 		b5 := batch[5].rgba[:count]
 		b6 := batch[6].rgba[:count]
 		b7 := batch[7].rgba[:count]
-		for y := range count {
+		y := 0
+		for ; y+2 <= count; y += 2 {
 			dst := pix[rowOff : rowOff+32 : rowOff+32]
 			binary.LittleEndian.PutUint64(dst[0:], uint64(b0[y])|uint64(b1[y])<<32)
 			binary.LittleEndian.PutUint64(dst[8:], uint64(b2[y])|uint64(b3[y])<<32)
 			binary.LittleEndian.PutUint64(dst[16:], uint64(b4[y])|uint64(b5[y])<<32)
 			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y])|uint64(b7[y])<<32)
 			rowOff += stride
+			dst = pix[rowOff : rowOff+32 : rowOff+32]
+			y++
+			binary.LittleEndian.PutUint64(dst[0:], uint64(b0[y])|uint64(b1[y])<<32)
+			binary.LittleEndian.PutUint64(dst[8:], uint64(b2[y])|uint64(b3[y])<<32)
+			binary.LittleEndian.PutUint64(dst[16:], uint64(b4[y])|uint64(b5[y])<<32)
+			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y])|uint64(b7[y])<<32)
+			rowOff += stride
+			y++
+		}
+		if y < count {
+			dst := pix[rowOff : rowOff+32 : rowOff+32]
+			binary.LittleEndian.PutUint64(dst[0:], uint64(b0[y])|uint64(b1[y])<<32)
+			binary.LittleEndian.PutUint64(dst[8:], uint64(b2[y])|uint64(b3[y])<<32)
+			binary.LittleEndian.PutUint64(dst[16:], uint64(b4[y])|uint64(b5[y])<<32)
+			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y])|uint64(b7[y])<<32)
 		}
 		return
 	}
@@ -429,9 +470,12 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 	}
 	sub := reader{b: r.b[r.p : r.p+int(byteCount)]}
 	r.p += int(byteCount)
-	d.ensureVBars()
-	vBars := d.vBars
-	shortVBars := d.shortVBars
+	vBars := &d.vBars
+	shortVBars := &d.shortVBars
+	// Cache the write pages of the two ring cursors: updates advance
+	// sequentially, so the page only changes every vBarPageSize slots.
+	shortWritePage, vBarWritePage := (*vBarPage)(nil), (*vBarPage)(nil)
+	shortWritePageIdx, vBarWritePageIdx := -1, -1
 	pix, stride := out.pix, out.stride
 
 	for sub.remaining() > 0 {
@@ -473,17 +517,19 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 			update := false
 			yOn, shortCount := 0, 0
 			switch {
-			case header&0xC000 == 0x4000: // SHORT_VBAR_CACHE_HIT
-				short = &shortVBars[header&0x3FFF]
-				if !sub.has(1) {
-					if nb > 0 {
-						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
-					}
-					return ErrTruncated
+			case header&0x8000 != 0: // VBAR_CACHE_HIT
+				entryIdx := int(header & 0x7FFF)
+				page := vBars[entryIdx>>vBarPageShift]
+				if page == nil {
+					// A hit on a zero-initialized slot writes opaque black
+					// through setCount below, so allocate its page lazily.
+					page = new(vBarPage)
+					vBars[entryIdx>>vBarPageShift] = page
 				}
-				yOn = int(sub.u8())
-				shortCount = int(short.count)
-				update = true
+				entry = &page[entryIdx&vBarPageMask]
+				if entry.size == 0 {
+					entry.setCount(vBarHeight)
+				}
 			case header&0xC000 == 0x0000: // SHORT_VBAR_CACHE_MISS
 				yOn = int(header & 0xFF)
 				yOff := int(header>>8) & 0x3F
@@ -506,7 +552,17 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					}
 					return ErrTruncated
 				}
-				short = &shortVBars[d.shortCursor&(shortVBarSize-1)]
+				shortIdx := d.shortCursor & (shortVBarSize - 1)
+				shortPageIdx := shortIdx >> vBarPageShift
+				if shortPageIdx != shortWritePageIdx {
+					shortWritePage = shortVBars[shortPageIdx]
+					if shortWritePage == nil {
+						shortWritePage = new(vBarPage)
+						shortVBars[shortPageIdx] = shortWritePage
+					}
+					shortWritePageIdx = shortPageIdx
+				}
+				short = &shortWritePage[shortIdx&vBarPageMask]
 				src := sub.b[sub.p : sub.p+shortCount*3 : sub.p+shortCount*3]
 				sdst := short.rgba[:shortCount]
 				y := 0
@@ -531,16 +587,23 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 				sub.p += shortCount * 3
 				d.shortCursor = (d.shortCursor + 1) & (shortVBarSize - 1)
 				update = true
-			case header&0x8000 == 0x8000: // VBAR_CACHE_HIT
-				entry = &vBars[header&0x7FFF]
-				if entry.size == 0 {
-					entry.setCount(vBarHeight)
+			default: // SHORT_VBAR_CACHE_HIT
+				shortIdx := int(header & 0x3FFF)
+				if shortPage := shortVBars[shortIdx>>vBarPageShift]; shortPage != nil {
+					short = &shortPage[shortIdx&vBarPageMask]
+					shortCount = int(short.count)
+				} else {
+					short = &zeroVBar
+					shortCount = 0
 				}
-			default:
-				if nb > 0 {
-					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+				if !sub.has(1) {
+					if nb > 0 {
+						flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
+					}
+					return ErrTruncated
 				}
-				return fmt.Errorf("clear: invalid V-bar header %#04x", header)
+				yOn = int(sub.u8())
+				update = true
 			}
 
 			if update {
@@ -561,26 +624,59 @@ func (d *Decoder) bands(r *reader, byteCount uint32, out *surface) error {
 					}
 					return errors.New("clear: short V-bar too short")
 				}
-				entry = &vBars[d.vBarCursor]
+				entryIdx := d.vBarCursor
+				entryPageIdx := entryIdx >> vBarPageShift
+				if entryPageIdx != vBarWritePageIdx {
+					vBarWritePage = vBars[entryPageIdx]
+					if vBarWritePage == nil {
+						vBarWritePage = new(vBarPage)
+						vBars[entryPageIdx] = vBarWritePage
+					}
+					vBarWritePageIdx = entryPageIdx
+				}
+				entry = &vBarWritePage[entryIdx&vBarPageMask]
 				er := entry.rgba[:vBarHeight]
 				topN := min(yOn, vBarHeight)
-				for y := range er[:topN] {
+				y := 0
+				for ; y+4 <= topN; y += 4 {
+					er[y] = bgPx
+					er[y+1] = bgPx
+					er[y+2] = bgPx
+					er[y+3] = bgPx
+				}
+				for ; y < topN; y++ {
 					er[y] = bgPx
 				}
 				if count > 0 {
-					copy(er[topN:topN+count], short.rgba[:count])
+					srcPx := short.rgba[:count]
+					dstPx := er[topN : topN+count]
+					i := 0
+					for ; i+4 <= count; i += 4 {
+						dstPx[i] = srcPx[i]
+						dstPx[i+1] = srcPx[i+1]
+						dstPx[i+2] = srcPx[i+2]
+						dstPx[i+3] = srcPx[i+3]
+					}
+					for ; i < count; i++ {
+						dstPx[i] = srcPx[i]
+					}
 				}
-				for y := range er[topN+count:] {
-					er[topN+count+y] = bgPx
+				y = topN + count
+				for ; y+4 <= vBarHeight; y += 4 {
+					er[y] = bgPx
+					er[y+1] = bgPx
+					er[y+2] = bgPx
+					er[y+3] = bgPx
+				}
+				for ; y < vBarHeight; y++ {
+					er[y] = bgPx
 				}
 				entry.count = uint8(vBarHeight)
 				if entry.count > entry.size {
 					entry.size = entry.count
 				}
-				d.vBarCursor = (d.vBarCursor + 1) % vBarStorageSize
-			}
-
-			if int(entry.count) != vBarHeight {
+				d.vBarCursor = (entryIdx + 1) & (vBarStorageSize - 1)
+			} else if int(entry.count) != vBarHeight {
 				if nb > 0 {
 					flushVBarBatch(pix, stride, batchX, yStart, vBarHeight, &batch, nb)
 					nb = 0

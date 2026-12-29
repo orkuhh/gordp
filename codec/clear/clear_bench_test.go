@@ -401,6 +401,29 @@ func BenchmarkClearSubcodec_Uncompressed_1080pStride(b *testing.B) {
 	}
 }
 
+// Cold first-frame bands decode: a fresh Decoder per op decodes a small
+// 8-column bands update, so every V-bar/short V-bar page allocation is paid
+// on the first frame instead of being amortized across a session.
+func BenchmarkClearBands_ColdFirstFrame(b *testing.B) {
+	const (
+		w, h  = 8, 12
+		bandH = 12
+	)
+	rng := rand.New(rand.NewSource(108))
+	bands := buildBenchBandMiss(rng, w, bandH, 1)
+	pkt := composition(0, 0, nil, bands, nil)
+	dst := make([]byte, w*h*4)
+	b.SetBytes(w * h * 4)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		dec := NewDecoder()
+		if err := dec.Decode(pkt, w, h, dst, w*4); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // Composite 3-layer ClearCodec IDE update: residual + V-bar text bands + short-run RLEX.
 func BenchmarkClearComposite_IDE_1080pStride(b *testing.B) {
 	const (
