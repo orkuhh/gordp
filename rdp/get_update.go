@@ -52,12 +52,13 @@ const (
 // cancellation. It is created once per distinct ctx.Done() channel and reused
 // by every ReadUpdate call using that cancellation signal.
 type readCtxWatcher struct {
-	c      *Client
-	doneCh <-chan struct{}
-	stop   func() bool
-	done   chan struct{} // closed once the AfterFunc callback has returned
-	state  atomic.Int32
-	pooled bool // true when this is the reusable one-shot scratch watcher
+	c           *Client
+	doneCh      <-chan struct{}
+	stop        func() bool
+	done        chan struct{} // closed once the AfterFunc callback has returned
+	state       atomic.Int32
+	deadlineGen atomic.Uint64 // generation installed by this watcher's callback
+	pooled      bool          // true when this is the reusable one-shot scratch watcher
 }
 
 // cancel runs on the context.AfterFunc callback goroutine.
@@ -67,7 +68,8 @@ func (w *readCtxWatcher) cancel() {
 		switch w.state.Load() {
 		case readWatchReading:
 			if w.state.CompareAndSwap(readWatchReading, readWatchCancelling) {
-				w.c.setReadDeadlinePast()
+				gen := w.c.setReadDeadlinePast()
+				w.deadlineGen.Store(gen)
 				w.state.Store(readWatchCancelled)
 				return
 			}
@@ -128,6 +130,7 @@ func (c *Client) acquireReadWatch(ctx context.Context, doneCh <-chan struct{}) (
 		w.doneCh = doneCh
 		w.done = make(chan struct{})
 		w.state.Store(readWatchIdle)
+		w.deadlineGen.Store(0)
 		w.pooled = true
 		w.stop = nil
 		w.stop = context.AfterFunc(ctx, w.cancel)
@@ -166,9 +169,9 @@ func (c *Client) retireDetachedReadWatch(w *readCtxWatcher) {
 			<-w.done
 		case readWatchCancelled:
 			// A callback that fired while a read was active may have installed
-			// a past read deadline; clear it. A callback that fired while idle
-			// touched nothing.
-			c.clearReadDeadline()
+			// a past read deadline; clear only our generation. A callback that
+			// fired while idle touched nothing.
+			c.clearReadDeadlineGen(w.deadlineGen.Load())
 			if w.state.CompareAndSwap(readWatchCancelled, readWatchStopped) {
 				return
 			}
@@ -241,7 +244,8 @@ func (c *Client) dropCancelledReadWatch(ctx context.Context) {
 }
 
 // settleCancelledReadWatch waits out an in-flight cancellation callback and
-// clears any past read deadline it installed.
+// clears any past read deadline it installed. A cancelled watcher is terminal:
+// it transitions cancelled->stopped and is never made armable again.
 func (c *Client) settleCancelledReadWatch(w *readCtxWatcher) {
 	st := w.state.Load()
 	if st == readWatchCancelling {
@@ -249,31 +253,43 @@ func (c *Client) settleCancelledReadWatch(w *readCtxWatcher) {
 		st = w.state.Load()
 	}
 	if st == readWatchCancelled {
-		c.clearReadDeadline()
-		w.state.CompareAndSwap(readWatchCancelled, readWatchIdle)
+		c.clearReadDeadlineGen(w.deadlineGen.Load())
+		w.state.CompareAndSwap(readWatchCancelled, readWatchStopped)
 	}
 }
 
 // setReadDeadlinePast causes blocked reads on the current connection to fail
-// immediately. Callers rely solely on context.AfterFunc (never
-// conn.SetReadDeadline(ctxDeadline)) so ctx.Err() is guaranteed non-nil before
-// blocked reads unblock.
-func (c *Client) setReadDeadlinePast() {
+// immediately and returns the monotonic generation of the installed deadline
+// (0 if the client is closed or has no connection). Callers rely solely on
+// context.AfterFunc (never conn.SetReadDeadline(ctxDeadline)) so ctx.Err() is
+// guaranteed non-nil before blocked reads unblock.
+func (c *Client) setReadDeadlinePast() uint64 {
 	c.connMu.Lock()
 	conn := c.conn
 	closed := c.closed
-	if !closed && conn != nil {
-		_ = conn.SetReadDeadline(time.Unix(1, 0))
+	if closed || conn == nil {
+		c.connMu.Unlock()
+		return 0
 	}
+	c.readDeadlineGen++
+	gen := c.readDeadlineGen
+	_ = conn.SetReadDeadline(time.Unix(1, 0))
 	c.connMu.Unlock()
+	return gen
 }
 
-func (c *Client) clearReadDeadline() {
+// clearReadDeadlineGen clears the read deadline only if gen is still the
+// newest installed generation, so a delayed clear from an older cancelled
+// watcher cannot wipe a past deadline installed by a newer watcher.
+func (c *Client) clearReadDeadlineGen(gen uint64) {
+	if gen == 0 {
+		return
+	}
 	c.connMu.Lock()
 	conn := c.conn
-	closed := c.closed
-	if !closed && conn != nil {
+	if !c.closed && conn != nil && c.readDeadlineGen == gen {
 		_ = conn.SetReadDeadline(time.Time{})
+		c.readDeadlineGen++
 	}
 	c.connMu.Unlock()
 }
@@ -362,8 +378,10 @@ func (c *Client) ReadUpdate(ctx context.Context) (*Update, error) {
 	<-w.done
 	st := w.state.Load()
 	if st == readWatchCancelled {
-		c.clearReadDeadline()
-		w.state.CompareAndSwap(readWatchCancelled, readWatchIdle)
+		c.clearReadDeadlineGen(w.deadlineGen.Load())
+		// A cancelled watcher is terminal; never return it to idle. Racing
+		// ReadUpdate callers will see stopped/detached and cannot arm it.
+		w.state.CompareAndSwap(readWatchCancelled, readWatchStopped)
 	}
 	ctxErr := ctx.Err()
 	if cached {

@@ -38,6 +38,9 @@ type Client struct {
 	// readCtxActive for production callers without a connMu write on the hot
 	// path; readCtxActive remains honored for direct/test use.
 	readCtxDepth atomic.Int32
+	// readDeadlineGen scopes past-deadline clears to the latest cancellation
+	// callback that installed one; guarded by connMu.
+	readDeadlineGen uint64
 	// readWatch caches the context.AfterFunc registration for ReadUpdate's
 	// current cancellation context after a 2-hit promotion; readWatchMu
 	// serializes only swaps/clears. One-shot contexts run on a reusable

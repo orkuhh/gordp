@@ -642,6 +642,112 @@ func TestClearReadWatchLeavesLiveReadingWatcherRunning(t *testing.T) {
 	rdpRequireFrameDelivered(t, srvConn, c, context.Background(), payload, "after detached cancel")
 }
 
+// TestCancelledReadWatchNeverReturnsToIdle verifies that a cancelled cached
+// watcher is terminal and can never be re-armed by a racing ReadUpdate (whose
+// AfterFunc already ran and whose done channel is already closed).
+func TestCancelledReadWatchNeverReturnsToIdle(t *testing.T) {
+	cliConn, srvConn := net.Pipe()
+	defer srvConn.Close()
+
+	rsc := &readSignalConn{Conn: cliConn, started: make(chan struct{}, 1)}
+	c := &Client{conn: rsc}
+	c.initProtocolLayers()
+	defer c.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	payload := rdpFastPathPayload()
+	for range 2 {
+		rdpRequireFrameDelivered(t, srvConn, c, ctx, payload, "seed+promote")
+	}
+	w := c.readWatch.Load()
+	require.NotNil(t, w)
+	require.Equal(t, int32(readWatchIdle), w.state.Load())
+
+	rdpDrainReadSignal(rsc.started)
+	resCh := make(chan error, 1)
+	go func() {
+		_, err := c.ReadUpdate(ctx)
+		resCh <- err
+	}()
+	rdpWaitSignal(t, rsc.started, "blocked cached ReadUpdate")
+	require.Equal(t, int32(readWatchReading), w.state.Load())
+
+	cancel()
+	select {
+	case err := <-resCh:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled cached ReadUpdate did not return")
+	}
+	require.NotEqual(t, int32(readWatchIdle), w.state.Load())
+	require.Equal(t, int32(readWatchStopped), w.state.Load())
+	assert.False(t, w.state.CompareAndSwap(readWatchIdle, readWatchReading),
+		"a cancelled watcher must never return to an armable idle state")
+	require.Nil(t, c.readWatch.Load())
+
+	// settleCancelledReadWatch must leave a cancelled watcher terminal too.
+	cli2, srv2 := net.Pipe()
+	defer srv2.Close()
+	c2 := &Client{conn: cli2}
+	defer c2.Close()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	w2 := newReadCtxWatcher(c2, ctx2, ctx2.Done())
+	w2.state.Store(readWatchCancelled)
+	c2.settleCancelledReadWatch(w2)
+	require.NotEqual(t, int32(readWatchIdle), w2.state.Load())
+	require.Equal(t, int32(readWatchStopped), w2.state.Load())
+	assert.False(t, w2.state.CompareAndSwap(readWatchIdle, readWatchReading),
+		"settled cancelled watcher must not become armable")
+}
+
+// TestClearReadDeadlineGenScopedToNewestWatcher verifies that a delayed clear
+// from an older cancelled watcher cannot wipe a past deadline installed by a
+// newer watcher.
+func TestClearReadDeadlineGenScopedToNewestWatcher(t *testing.T) {
+	cliConn, srvConn := net.Pipe()
+	defer srvConn.Close()
+	rec := &recordingDeadlineConn{Conn: cliConn}
+	c := &Client{conn: rec}
+	defer c.Close()
+
+	gen1 := c.setReadDeadlinePast()
+	require.NotZero(t, gen1)
+	gen2 := c.setReadDeadlinePast()
+	require.Greater(t, gen2, gen1)
+
+	rec.mu.Lock()
+	calls := append([]time.Time(nil), rec.readDeadlines...)
+	rec.mu.Unlock()
+	require.Len(t, calls, 2)
+	assert.Equal(t, time.Unix(1, 0), calls[1])
+
+	// A stale clear for gen1 must not touch the gen2 deadline.
+	c.clearReadDeadlineGen(gen1)
+	rec.mu.Lock()
+	calls = append([]time.Time(nil), rec.readDeadlines...)
+	rec.mu.Unlock()
+	require.Len(t, calls, 2, "stale generation clear must not issue SetReadDeadline")
+	c.connMu.RLock()
+	current := c.readDeadlineGen
+	c.connMu.RUnlock()
+	assert.Equal(t, gen2, current)
+
+	// Clearing the newest generation clears once; duplicate clears are no-ops.
+	c.clearReadDeadlineGen(gen2)
+	rec.mu.Lock()
+	calls = append([]time.Time(nil), rec.readDeadlines...)
+	rec.mu.Unlock()
+	require.Len(t, calls, 3)
+	assert.True(t, calls[2].IsZero())
+	c.clearReadDeadlineGen(gen2)
+	rec.mu.Lock()
+	calls = append([]time.Time(nil), rec.readDeadlines...)
+	rec.mu.Unlock()
+	require.Len(t, calls, 3, "duplicate generation clear must be a no-op")
+}
+
 // TestReadUpdateSessionCtxZeroAllocs verifies a reused session context keeps
 // ReadUpdate at zero allocations per call.
 func TestReadUpdateSessionCtxZeroAllocs(t *testing.T) {
