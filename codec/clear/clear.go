@@ -435,13 +435,11 @@ func flushVBarBatch(pix []byte, stride, bx, yStart, count int, batch *[8]*vBar, 
 			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y])|uint64(b7[y])<<32)
 			rowOff += stride
 			dst = pix[rowOff : rowOff+32 : rowOff+32]
-			y++
-			binary.LittleEndian.PutUint64(dst[0:], uint64(b0[y])|uint64(b1[y])<<32)
-			binary.LittleEndian.PutUint64(dst[8:], uint64(b2[y])|uint64(b3[y])<<32)
-			binary.LittleEndian.PutUint64(dst[16:], uint64(b4[y])|uint64(b5[y])<<32)
-			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y])|uint64(b7[y])<<32)
+			binary.LittleEndian.PutUint64(dst[0:], uint64(b0[y+1])|uint64(b1[y+1])<<32)
+			binary.LittleEndian.PutUint64(dst[8:], uint64(b2[y+1])|uint64(b3[y+1])<<32)
+			binary.LittleEndian.PutUint64(dst[16:], uint64(b4[y+1])|uint64(b5[y+1])<<32)
+			binary.LittleEndian.PutUint64(dst[24:], uint64(b6[y+1])|uint64(b7[y+1])<<32)
 			rowOff += stride
-			y++
 		}
 		if y < count {
 			dst := pix[rowOff : rowOff+32 : rowOff+32]

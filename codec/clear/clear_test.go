@@ -1050,6 +1050,44 @@ func TestGlyphStoreWidths(t *testing.T) {
 	}
 }
 
+// TestFlushVBarBatch8Rows verifies the 8-wide V-bar batch writer writes every
+// row (even and odd heights) with distinct per-column, per-row pixels and
+// preserves padded stride bytes outside the 8-column span.
+func TestFlushVBarBatch8Rows(t *testing.T) {
+	for _, count := range []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 52} {
+		t.Run(fmt.Sprintf("count=%d", count), func(t *testing.T) {
+			var bars [8]vBar
+			var batch [8]*vBar
+			for k := range 8 {
+				bars[k].setCount(count)
+				for y := range count {
+					bars[k].rgba[y] = uint32(0xFF000000) | uint32(k+1)<<16 | uint32(y+1)<<8 | uint32((k*31+y*17)&0xFF)
+				}
+				batch[k] = &bars[k]
+			}
+			const bx, yStart, width = 3, 2, 16
+			stride := width*4 + 12
+			height := yStart + count + 2
+			got := make([]byte, height*stride)
+			want := make([]byte, len(got))
+			for i := range got {
+				got[i] = 0xAA
+				want[i] = 0xAA
+			}
+			for y := range count {
+				rowOff := (yStart+y)*stride + bx*4
+				for k := range 8 {
+					binary.LittleEndian.PutUint32(want[rowOff+k*4:], batch[k].rgba[y])
+				}
+			}
+			flushVBarBatch(got, stride, bx, yStart, count, &batch, 8)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("flushVBarBatch mismatch for count=%d", count)
+			}
+		})
+	}
+}
+
 // FuzzDecode checks that no input makes Decode panic.
 func FuzzDecode(f *testing.F) {
 	for _, v := range vectors {
