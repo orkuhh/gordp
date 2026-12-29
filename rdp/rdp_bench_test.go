@@ -2,6 +2,7 @@ package rdp
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	cryptorand "crypto/rand"
@@ -492,6 +493,74 @@ func BenchmarkWire_GetUpdate_FastPath(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkWire_ReadUpdate_SessionCancelCtx measures ReadUpdate with one
+// long-lived session context reused across calls (steady-state client loop).
+func BenchmarkWire_ReadUpdate_SessionCancelCtx(b *testing.B) {
+	pkt := makeFastPathUpdatePDU(64)
+	conn := &benchLoopConn{stream: pkt}
+	c := newBenchRDPClient(conn)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Two warmups: the first seeds the cancellation-key cache; the second
+	// promotes the session context onto the lock-free cached fast path.
+	for range 2 {
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.SetBytes(int64(len(pkt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkWire_ReadUpdate_PerCallCancelCtx measures ReadUpdate when the caller
+// creates a fresh cancellable context for each call.
+func BenchmarkWire_ReadUpdate_PerCallCancelCtx(b *testing.B) {
+	pkt := makeFastPathUpdatePDU(64)
+	conn := &benchLoopConn{stream: pkt}
+	c := newBenchRDPClient(conn)
+
+	b.SetBytes(int64(len(pkt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ctx, cancel := context.WithCancel(context.Background())
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			b.Fatal(err)
+		}
+		cancel()
+	}
+}
+
+// BenchmarkWire_ReadUpdate_Background measures ReadUpdate with
+// context.Background (no cancellation watcher).
+func BenchmarkWire_ReadUpdate_Background(b *testing.B) {
+	pkt := makeFastPathUpdatePDU(64)
+	conn := &benchLoopConn{stream: pkt}
+	c := newBenchRDPClient(conn)
+	ctx := context.Background()
+
+	if _, err := c.ReadUpdate(ctx); err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(int64(len(pkt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.ReadUpdate(ctx); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
