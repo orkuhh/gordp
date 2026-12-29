@@ -35,30 +35,41 @@ type GraphicsHandler struct {
 	PoolDataPtr func(pdus *[]byte)
 }
 
-var zgfxBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 64<<10)
-		return &b
-	},
-}
+var (
+	zgfxBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64<<10)
+			return &b
+		},
+	}
+	// zgfxHdrPool recycles the *[]byte slice-header wrappers used by the
+	// PoolData path so PutGraphicsBuf can return a slice by value without
+	// allocating a header on every frame.
+	zgfxHdrPool = sync.Pool{
+		New: func() any {
+			return new([]byte)
+		},
+	}
+)
 
 // PutGraphicsBuf returns a slice received from GraphicsHandler.PoolData back
-// to the decompression buffer pool. Buffers over 4 MiB are dropped so transient
-// bursts do not pin memory.
+// to the decompression buffer pool. Buffers over maxGraphicsBufRetain are
+// dropped so transient bursts do not pin memory.
 func PutGraphicsBuf(b []byte) {
-	if cap(b) == 0 || cap(b) > 4<<20 {
+	if cap(b) == 0 || cap(b) > maxGraphicsBufRetain {
 		return
 	}
-	b = b[:0]
-	zgfxBufPool.Put(&b)
+	bp := zgfxHdrPool.Get().(*[]byte)
+	*bp = b[:0]
+	zgfxBufPool.Put(bp)
 }
 
 // PutGraphicsBufPtr returns a *[]byte received from
 // GraphicsHandler.PoolDataPtr back to the decompression buffer pool with zero
-// heap allocations. Buffers over 4 MiB are dropped so transient bursts do not
-// pin memory.
+// heap allocations. Buffers over maxGraphicsBufRetain are dropped so
+// transient bursts do not pin memory.
 func PutGraphicsBufPtr(bp *[]byte) {
-	if bp == nil || cap(*bp) == 0 || cap(*bp) > 4<<20 {
+	if bp == nil || cap(*bp) == 0 || cap(*bp) > maxGraphicsBufRetain {
 		return
 	}
 	*bp = (*bp)[:0]
@@ -100,12 +111,23 @@ func (c *Client) SendGraphics(pdus []byte) error {
 // graphics pipeline's frame of a large desktop, uncompressed, fits.
 const maxDynamicMessage = 64 << 20
 
+// maxGraphicsBufRetain is the largest reassembly/decompression buffer kept
+// for reuse between frames. It covers a full 4K RGBA frame (~33 MiB) with
+// protocol headroom while bounding steady-state RSS per client.
+const maxGraphicsBufRetain = 36 << 20
+
 // graphics is the graphics pipeline's state: its decompression history.
 type graphics struct {
 	client *Client
 	h      GraphicsHandler
 	zgfx   *zgfx.Decompressor
 	outBuf []byte // reused when h.Data is used synchronously
+}
+
+// releaseBuffers drops retained decompression output so a closed graphics
+// channel does not pin a multi-megabyte 4K frame buffer.
+func (g *graphics) releaseBuffers() {
+	g.outBuf = nil
 }
 
 // reset clears ZGFX history when the server reopens the EGFX dynamic channel
@@ -116,7 +138,7 @@ func (g *graphics) reset() {
 	} else {
 		g.zgfx.Reset()
 	}
-	g.outBuf = g.outBuf[:0]
+	g.releaseBuffers()
 }
 
 // receive takes a whole message of the channel: RDP_SEGMENTED_DATA.
@@ -125,7 +147,7 @@ func (g *graphics) receive(data []byte) error {
 		bp := zgfxBufPool.Get().(*[]byte)
 		pdus, err := g.zgfx.DecompressAppend((*bp)[:0], data)
 		if err != nil {
-			if cap(pdus) > 0 && cap(pdus) <= 4<<20 {
+			if cap(pdus) > 0 && cap(pdus) <= maxGraphicsBufRetain {
 				*bp = pdus
 			}
 			PutGraphicsBufPtr(bp)
@@ -135,7 +157,7 @@ func (g *graphics) receive(data []byte) error {
 			return err
 		}
 		if len(pdus) == 0 {
-			if cap(pdus) > 0 && cap(pdus) <= 4<<20 {
+			if cap(pdus) > 0 && cap(pdus) <= maxGraphicsBufRetain {
 				*bp = pdus
 			}
 			PutGraphicsBufPtr(bp)
@@ -146,24 +168,31 @@ func (g *graphics) receive(data []byte) error {
 			g.h.PoolDataPtr(bp)
 			return nil
 		}
+		// PoolData receives the slice by value; recycle the wrapper header so
+		// its matching PutGraphicsBuf does not allocate.
+		*bp = nil
+		zgfxHdrPool.Put(bp)
 		g.h.PoolData(pdus)
 		return nil
 	}
 
 	pdus, err := g.zgfx.DecompressAppend(g.outBuf[:0], data)
 	if err != nil {
+		if g.client.isClosed() {
+			g.outBuf = nil
+		}
 		// What follows refers to a history this message didn't fill: the
 		// pictures go wrong from here, which is for the log to say.
 		g.client.logWarn("Graphics pipeline: %d bytes: %v", len(data), err)
 		return err
 	}
-	if cap(pdus) <= 4<<20 {
+	if g.h.Data != nil && len(pdus) > 0 {
+		g.h.Data(pdus)
+	}
+	if cap(pdus) <= maxGraphicsBufRetain && !g.client.isClosed() {
 		g.outBuf = pdus
 	} else {
 		g.outBuf = nil
-	}
-	if g.h.Data != nil && len(pdus) > 0 {
-		g.h.Data(pdus)
 	}
 	return nil
 }

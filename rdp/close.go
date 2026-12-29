@@ -22,10 +22,37 @@ func (c *Client) Close() error {
 	c.closed = true
 	conn := c.conn
 	c.connMu.Unlock()
-	if conn == nil {
-		return nil
+
+	var err error
+	if conn != nil {
+		err = conn.Close()
 	}
-	return conn.Close()
+
+	// Release retained EGFX reassembly/decompression buffers only after
+	// closing the transport, preserving the dataMu -> mu lock order. A
+	// callback calling Close holds dataMu; releaseBuffers is non-blocking and
+	// the callback's finishing path drops its buffers via isClosed.
+	c.mu.RLock()
+	dc := c.displayControl
+	g := c.graphics
+	c.mu.RUnlock()
+	if dc != nil {
+		dc.releaseBuffers()
+	} else if g != nil {
+		g.releaseBuffers()
+	}
+	return err
+}
+
+// isClosed reports whether Close has been called.
+func (c *Client) isClosed() bool {
+	if c == nil {
+		return false
+	}
+	c.connMu.RLock()
+	closed := c.closed
+	c.connMu.RUnlock()
+	return closed
 }
 
 // Disconnect sends a best-effort MS-RDPBCGR Shutdown Request PDU when a

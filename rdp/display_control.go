@@ -169,9 +169,10 @@ func (h *DisplayControlHandler) handleCaps(data []byte) error {
 }
 
 // evictChannelIDLocked clears any prior owner of channelID across display
-// control, graphics pipeline, and custom dynamic channel slots.
+// control, graphics pipeline, and custom dynamic channel slots. It reports
+// whether the graphics channel was evicted.
 // Caller must hold h.mu.
-func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
+func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) (evictedGfx bool) {
 	if h.dispChannelID == channelID {
 		h.dispChannelID = 0
 		h.ready = false
@@ -182,7 +183,8 @@ func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
 		h.gfxChannelID = 0
 		h.gfxActive = false
 		h.gfxTotal = 0
-		h.gfxReasm = h.gfxReasm[:0]
+		h.gfxReasm = nil
+		evictedGfx = true
 	}
 	if prevName, ok := h.customByID[channelID]; ok {
 		delete(h.customByID, channelID)
@@ -191,6 +193,29 @@ func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
 		}
 	}
 	delete(h.partial, channelID)
+	return evictedGfx
+}
+
+// releaseBuffers drops retained EGFX reassembly and decompression output
+// buffers when no handler is actively receiving. It never blocks on dataMu:
+// Close can be called from inside a GraphicsHandler callback that holds
+// dataMu, in which case that callback's finishing path drops the buffers.
+// Lock order: dataMu -> mu, then client.mu via getGraphics.
+func (h *DisplayControlHandler) releaseBuffers() {
+	if h == nil || !h.dataMu.TryLock() {
+		return
+	}
+	defer h.dataMu.Unlock()
+	h.mu.Lock()
+	h.gfxActive = false
+	h.gfxTotal = 0
+	h.gfxReasm = nil
+	h.mu.Unlock()
+	if h.client != nil {
+		if gfx := h.client.getGraphics(); gfx != nil {
+			gfx.releaseBuffers()
+		}
+	}
 }
 
 // handleCreateRequest answers the server opening a dynamic channel
@@ -213,6 +238,7 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 	gfx := h.client.getGraphics()
 	var (
 		needReset    bool
+		evictedGfx   bool
 		gfxOpened    func()
 		customOpened func(uint32)
 	)
@@ -221,20 +247,20 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 		case name == rdpedisp.ChannelName:
 			status = drdynvc.CreateResultOK
 			h.mu.Lock()
-			h.evictChannelIDLocked(channelID)
+			evictedGfx = h.evictChannelIDLocked(channelID)
 			h.dispChannelID = channelID
 			h.mu.Unlock()
 		case name == GraphicsChannelName && gfx != nil:
 			status = drdynvc.CreateResultOK
 			gfxOpened = gfx.h.Opened
 			h.mu.Lock()
-			h.evictChannelIDLocked(channelID)
+			evictedGfx = h.evictChannelIDLocked(channelID)
 			h.gfxChannelID = channelID
 			needReset = h.gfxOpenedOnce
 			h.gfxOpenedOnce = true
 			h.gfxActive = false
 			h.gfxTotal = 0
-			h.gfxReasm = h.gfxReasm[:0]
+			h.gfxReasm = nil
 			h.mu.Unlock()
 			if needReset {
 				gfx.reset()
@@ -244,7 +270,7 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 				status = drdynvc.CreateResultOK
 				customOpened = custom.Opened
 				h.mu.Lock()
-				h.evictChannelIDLocked(channelID)
+				evictedGfx = h.evictChannelIDLocked(channelID)
 				if h.customByID == nil {
 					h.customByID = make(map[uint32]string)
 				}
@@ -260,6 +286,9 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 				h.mu.Unlock()
 			}
 		}
+	}
+	if evictedGfx && gfx != nil {
+		gfx.releaseBuffers()
 	}
 	resp := &drdynvc.CreateResponsePDU{ChannelID: channelID, CreationCode: status}
 	if err := h.sendDRDYNVC(resp.Serialize(cbChID)); err != nil {
@@ -291,12 +320,12 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 	gfxCh := h.gfxChannelID
 	dispCh := h.dispChannelID
 	customName := h.customByID[channelID]
-	h.mu.Unlock()
 
 	if channelID != 0 && channelID == gfxCh && gfx != nil {
 		if first {
 			n := 1 << lenSize // 1, 2 or 4 bytes
 			if lenSize > 2 || len(remaining) < n {
+				h.mu.Unlock()
 				return fmt.Errorf("short DYNVC_DATA_FIRST")
 			}
 			var total uint64
@@ -306,17 +335,17 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 			remaining = remaining[n:]
 			if total > uint64(len(remaining)) {
 				if total > maxDynamicMessage {
-					h.mu.Lock()
 					h.gfxActive = false
 					h.gfxTotal = 0
 					h.mu.Unlock()
 					return fmt.Errorf("dynamic channel message of %d bytes", total)
 				}
+				// Bound the initial allocation: a tiny hostile DYNVC_DATA_FIRST
+				// claiming 64 MiB only reserves min(total, 2 MiB) up front.
 				initCap := min(int(total), 2<<20)
 				if initCap < len(remaining) {
 					initCap = len(remaining)
 				}
-				h.mu.Lock()
 				if cap(h.gfxReasm) < initCap {
 					h.gfxReasm = make([]byte, 0, initCap)
 				}
@@ -326,45 +355,70 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 				h.mu.Unlock()
 				return nil
 			}
-			h.mu.Lock()
 			h.gfxActive = false
 			h.gfxTotal = 0
-			h.mu.Unlock()
 			remaining = remaining[:int(total)]
-		} else {
-			h.mu.Lock()
-			active := h.gfxActive
-			if active {
-				if len(h.gfxReasm)+len(remaining) > maxDynamicMessage {
-					h.gfxActive = false
-					h.gfxTotal = 0
-					h.gfxReasm = nil
-					h.mu.Unlock()
-					return fmt.Errorf("dynamic channel message exceeds %d bytes", maxDynamicMessage)
-				}
-				h.gfxReasm = append(h.gfxReasm, remaining...)
-				if len(h.gfxReasm) < h.gfxTotal {
-					h.mu.Unlock()
-					return nil
-				}
-				h.gfxActive = false
-				remaining = h.gfxReasm[:h.gfxTotal]
-				h.mu.Unlock()
-				err := gfx.receive(remaining)
-				h.mu.Lock()
-				if cap(h.gfxReasm) > 4<<20 {
-					h.gfxReasm = nil
-				} else {
-					h.gfxReasm = h.gfxReasm[:0]
-				}
-				h.gfxTotal = 0
-				h.mu.Unlock()
-				return err
-			}
 			h.mu.Unlock()
+			return gfx.receive(remaining)
 		}
+		if h.gfxActive {
+			need64 := uint64(len(h.gfxReasm)) + uint64(len(remaining))
+			if need64 > maxDynamicMessage {
+				h.gfxActive = false
+				h.gfxTotal = 0
+				h.gfxReasm = nil
+				h.mu.Unlock()
+				return fmt.Errorf("dynamic channel message exceeds %d bytes", maxDynamicMessage)
+			}
+			need := int(need64)
+			// Once real wire bytes have crossed the 256 KiB threshold, jump
+			// directly toward the declared total instead of letting append
+			// grow geometrically. Bounded by 16x actually-received bytes and
+			// clamped to total and maxDynamicMessage. If the peer sends more
+			// bytes than its declared total, fall back to append so existing
+			// completion/truncation semantics hold.
+			if need > cap(h.gfxReasm) && need <= h.gfxTotal && len(h.gfxReasm) >= 256<<10 {
+				target := int64(cap(h.gfxReasm)) * 2
+				if grow := int64(len(h.gfxReasm)) * 16; grow > target {
+					target = grow
+				}
+				if target > int64(h.gfxTotal) {
+					target = int64(h.gfxTotal)
+				}
+				if target > maxDynamicMessage {
+					target = maxDynamicMessage
+				}
+				if target < int64(need) {
+					target = int64(need)
+				}
+				grown := make([]byte, len(h.gfxReasm), int(target))
+				copy(grown, h.gfxReasm)
+				h.gfxReasm = grown
+			}
+			h.gfxReasm = append(h.gfxReasm, remaining...)
+			if len(h.gfxReasm) < h.gfxTotal {
+				h.mu.Unlock()
+				return nil
+			}
+			h.gfxActive = false
+			remaining = h.gfxReasm[:h.gfxTotal]
+			h.mu.Unlock()
+			err := gfx.receive(remaining)
+			closed := h.client.isClosed()
+			h.mu.Lock()
+			if closed || cap(h.gfxReasm) > maxGraphicsBufRetain {
+				h.gfxReasm = nil
+			} else {
+				h.gfxReasm = h.gfxReasm[:0]
+			}
+			h.gfxTotal = 0
+			h.mu.Unlock()
+			return err
+		}
+		h.mu.Unlock()
 		return gfx.receive(remaining)
 	}
+	h.mu.Unlock()
 
 	if channelID == 0 || (channelID != dispCh && customName == "") {
 		return nil // Not an open channel we handle
@@ -491,7 +545,8 @@ func (h *DisplayControlHandler) handleClose(cbChID uint8, data []byte) error {
 		h.caps = nil
 		h.hasPending = false
 	}
-	if channelID == h.gfxChannelID {
+	gfxClosed := channelID != 0 && channelID == h.gfxChannelID
+	if gfxClosed {
 		h.gfxChannelID = 0
 		h.gfxActive = false
 		h.gfxTotal = 0
@@ -506,6 +561,12 @@ func (h *DisplayControlHandler) handleClose(cbChID uint8, data []byte) error {
 	}
 	delete(h.partial, channelID)
 	h.mu.Unlock()
+
+	if gfxClosed {
+		if gfx := h.client.getGraphics(); gfx != nil {
+			gfx.releaseBuffers()
+		}
+	}
 
 	if customName != "" {
 		if custom, ok := h.client.getDynamicChannel(customName); ok && custom.Closed != nil {
