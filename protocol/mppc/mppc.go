@@ -32,6 +32,7 @@ var ErrType = errors.New("mppc: unsupported compression type")
 type Decompressor struct {
 	history []byte
 	pos     int
+	valid   int  // history[0:valid] is valid; the rest is logically zero
 	big     bool // 64 KB history
 }
 
@@ -59,7 +60,7 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	}
 	if flags&Flushed != 0 {
 		d.pos = 0
-		clear(d.history)
+		d.valid = 0
 	}
 	if flags&Compressed == 0 {
 		return data, nil
@@ -71,13 +72,23 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 	hLen := len(h)
 	r := bitReader{data: data, rem: len(data) * 8}
 	r.refill()
+	if r.nbits == 64 && r.buf&0x8080808080808080 == 0 && pos < hLen {
+		pos = r.bulkASCII(h, pos)
+	}
 	for r.rem >= 8 {
 		if r.nbits < 32 {
 			r.refill()
+			if r.nbits == 64 && r.buf&0x8080808080808080 == 0 && pos < hLen {
+				pos = r.bulkASCII(h, pos)
+				continue
+			}
 		}
 		// Bit 63 is 0 => 8-bit ASCII literal; 10 + 7 bits => 0x80|v.
 		if int64(r.buf) >= 0 {
 			if pos >= hLen {
+				if pos > d.valid {
+					d.valid = pos
+				}
 				return nil, ErrCorrupt
 			}
 			h[pos] = byte(r.readFast(8))
@@ -86,10 +97,16 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 		}
 		if (r.buf >> 62) == 0b10 {
 			if r.rem < 9 {
+				if pos > d.valid {
+					d.valid = pos
+				}
 				return nil, ErrCorrupt
 			}
 			lit := byte(r.readFast(9)&0x7f) | 0x80
 			if pos >= hLen {
+				if pos > d.valid {
+					d.valid = pos
+				}
 				return nil, ErrCorrupt
 			}
 			h[pos] = lit
@@ -99,13 +116,22 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 
 		offset, ok := d.offset(&r)
 		if !ok || offset == 0 {
+			if pos > d.valid {
+				d.valid = pos
+			}
 			return nil, ErrCorrupt
 		}
 		length, ok := matchLength(&r, d.big)
 		if !ok {
+			if pos > d.valid {
+				d.valid = pos
+			}
 			return nil, ErrCorrupt
 		}
 		if pos+length > hLen {
+			if pos > d.valid {
+				d.valid = pos
+			}
 			return nil, ErrCorrupt
 		}
 		mask := hLen - 1
@@ -140,6 +166,13 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 			}
 			pos = end
 			continue
+		}
+		if d.valid < hLen {
+			if pos > d.valid {
+				d.valid = pos
+			}
+			clear(h[d.valid:])
+			d.valid = hLen
 		}
 		if offset < hLen {
 			src += hLen
@@ -199,6 +232,9 @@ func (d *Decompressor) Decompress(data []byte, flags byte) ([]byte, error) {
 		}
 	}
 	d.pos = pos
+	if pos > d.valid {
+		d.valid = pos
+	}
 	return h[start:pos], nil
 }
 
@@ -229,7 +265,7 @@ func (d *Decompressor) setType(big bool) {
 		size = 64 << 10
 	}
 	if d.history == nil || d.big != big {
-		d.history, d.pos, d.big = make([]byte, size), 0, big
+		d.history, d.pos, d.valid, d.big = make([]byte, size), 0, size, big
 	}
 }
 
@@ -353,6 +389,35 @@ func (r *bitReader) refillTail() {
 		r.pos++
 		r.nbits += 8
 	}
+}
+
+// bulkASCII copies a run of byte-aligned 8-bit ASCII literals into h at pos.
+// The caller has checked that r.nbits is 64, all eight buffered bytes are
+// below 0x80, and pos < len(h).
+func (r *bitReader) bulkASCII(h []byte, pos int) int {
+	src := r.pos - 8
+	maxN := len(r.data) - src
+	if room := len(h) - pos; room < maxN {
+		maxN = room
+	}
+	n := 8
+	if maxN < n {
+		n = maxN
+	}
+	for n+8 <= maxN && binary.LittleEndian.Uint64(r.data[src+n:])&0x8080808080808080 == 0 {
+		n += 8
+	}
+	for n < maxN && r.data[src+n] < 0x80 {
+		n++
+	}
+	copy(h[pos:pos+n], r.data[src:src+n])
+	pos += n
+	r.pos = src + n
+	r.rem -= n * 8
+	r.nbits = 0
+	r.buf = 0
+	r.refill()
+	return pos
 }
 
 // peek returns the next n (at most 32) bits, zeros past the end.

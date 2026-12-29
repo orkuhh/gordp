@@ -225,3 +225,324 @@ func TestFillByteLengths(t *testing.T) {
 		}
 	}
 }
+
+// checkPair runs the same packet through the optimized decompressor and the
+// reference, checking output, error, position and logical history.
+func checkPair(t *testing.T, name string, a *Decompressor, b *refDecompressor, data []byte, flags byte) ([]byte, error) {
+	t.Helper()
+	x, e1 := a.Decompress(data, flags)
+	y, e2 := b.Decompress(data, flags)
+	if e1 != e2 || !bytes.Equal(x, y) {
+		t.Fatalf("%s: decompress mismatch: (%q, %v) vs (%q, %v)", name, x, e1, y, e2)
+	}
+	if a.pos != b.pos || a.big != b.big {
+		t.Fatalf("%s: state mismatch: pos=%d/%d big=%v/%v", name, a.pos, b.pos, a.big, b.big)
+	}
+	if a.valid < a.pos || a.valid > len(a.history) {
+		t.Fatalf("%s: valid=%d violates pos=%d len=%d", name, a.valid, a.pos, len(a.history))
+	}
+	if len(a.history) != len(b.history) {
+		t.Fatalf("%s: history sizes differ: %d/%d", name, len(a.history), len(b.history))
+	}
+	if !bytes.Equal(a.history[:a.valid], b.history[:a.valid]) {
+		t.Fatalf("%s: history prefix mismatch (valid=%d)", name, a.valid)
+	}
+	for i := a.valid; i < len(b.history); i++ {
+		if b.history[i] != 0 {
+			t.Fatalf("%s: history[%d]=%#x behind valid=%d is not zero", name, i, b.history[i], a.valid)
+		}
+	}
+	return x, e1
+}
+
+func TestFlushedLazyClear(t *testing.T) {
+	warm := make([]byte, 64<<10)
+	for i := range warm {
+		warm[i] = byte(1 + i%127)
+	}
+	warmPkt := encodeLiterals(warm)
+	for _, size := range []int{64, 1 << 10, 4 << 10} {
+		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
+			var a Decompressor
+			var b refDecompressor
+			if _, err := checkPair(t, "warm", &a, &b, warmPkt, Compressed|AtFront|Type64K); err != nil {
+				t.Fatal(err)
+			}
+			payload := make([]byte, size)
+			for i := range payload {
+				payload[i] = byte('a' + i%26)
+			}
+			flushPkt := encodeLiterals(payload)
+			if got, err := checkPair(t, "flush", &a, &b, flushPkt, Compressed|Flushed|Type64K); err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("flush: len=%d err=%v equal=%v", len(got), err, bytes.Equal(got, payload))
+			}
+			if a.valid != size {
+				t.Fatalf("after flush valid=%d, want %d", a.valid, size)
+			}
+			w := &bitWriter{}
+			for _, c := range []byte("ABCDEFGH") {
+				w.putLiteral(c)
+			}
+			w.putMatch(size+8+100, 50, true)
+			got, err := checkPair(t, "second", &a, &b, w.flush(), Compressed|Type64K)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append([]byte("ABCDEFGH"), make([]byte, 50)...)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("second: got %q want %q", got, want)
+			}
+			if _, err := checkPair(t, "reflush", &a, &b, flushPkt, Compressed|Flushed|Type64K); err != nil {
+				t.Fatal(err)
+			}
+			w = &bitWriter{}
+			w.putMatch(size, size, true)
+			got, err = checkPair(t, "copy after flush", &a, &b, w.flush(), Compressed|Type64K)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("copy after flush: len=%d err=%v", len(got), err)
+			}
+			if _, err := checkPair(t, "reflush 2", &a, &b, flushPkt, Compressed|Flushed|Type64K); err != nil {
+				t.Fatal(err)
+			}
+			w = &bitWriter{}
+			w.putMatch(100, size+200, true)
+			got, err = checkPair(t, "atfront wrap", &a, &b, w.flush(), Compressed|AtFront|Type64K)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = make([]byte, size+200)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("atfront wrap mismatch: got len=%d want len=%d", len(got), len(want))
+			}
+		})
+	}
+}
+
+func TestFlushedErrCorruptLazy(t *testing.T) {
+	warm := make([]byte, 64<<10)
+	for i := range warm {
+		warm[i] = byte(1 + i%127)
+	}
+	prefix := make([]byte, 65500)
+	for i := range prefix {
+		prefix[i] = byte('A' + i%26)
+	}
+	pkt := make([]byte, 0, len(prefix)+2)
+	pkt = append(pkt, prefix...)
+	pkt = append(pkt, 0xf8, 0x00) // offset 0 -> ErrCorrupt after prefix
+
+	var a Decompressor
+	var b refDecompressor
+	if _, err := checkPair(t, "warm", &a, &b, encodeLiterals(warm), Compressed|AtFront|Type64K); err != nil {
+		t.Fatal(err)
+	}
+	got, err := checkPair(t, "flushed corrupt", &a, &b, pkt, Compressed|Flushed|Type64K)
+	if err != ErrCorrupt || got != nil {
+		t.Fatalf("got (%d bytes, %v), want ErrCorrupt", len(got), err)
+	}
+	if a.pos != 0 || a.valid != len(prefix) {
+		t.Fatalf("after corrupt flush: pos=%d valid=%d, want 0/%d", a.pos, a.valid, len(prefix))
+	}
+	// A wrapped match from the tail sees the 64 written prefix bytes
+	// before the lazily zeroed tail, then wraps over its own output.
+	w := &bitWriter{}
+	w.putMatch(100, 150, true)
+	got, err = checkPair(t, "after corrupt wrap", &a, &b, w.flush(), Compressed|AtFront|Type64K)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 150)
+	copy(want[0:64], prefix[len(prefix)-64:])
+	copy(want[100:150], prefix[len(prefix)-64:len(prefix)-14])
+	if !bytes.Equal(got, want) {
+		t.Fatalf("wrap after corrupt mismatch:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestFlushedTypeSwitchLazy(t *testing.T) {
+	var a Decompressor
+	var b refDecompressor
+	warm64 := make([]byte, 64<<10)
+	for i := range warm64 {
+		warm64[i] = byte(1 + i%127)
+	}
+	if _, err := checkPair(t, "warm 64K", &a, &b, encodeLiterals(warm64), Compressed|AtFront|Type64K); err != nil {
+		t.Fatal(err)
+	}
+	// Full 64K valid -> fresh 8K history must reset valid and clear.
+	if _, err := checkPair(t, "switch to 8K", &a, &b, []byte("abcdefgh"), Compressed|AtFront|Type8K); err != nil {
+		t.Fatal(err)
+	}
+	warm8 := make([]byte, 8<<10)
+	for i := range warm8 {
+		warm8[i] = byte(1 + i%127)
+	}
+	if _, err := checkPair(t, "warm 8K", &a, &b, encodeLiterals(warm8), Compressed|AtFront|Type8K); err != nil {
+		t.Fatal(err)
+	}
+	payload8 := make([]byte, 64)
+	for i := range payload8 {
+		payload8[i] = byte('a' + i%26)
+	}
+	if _, err := checkPair(t, "flush 8K", &a, &b, encodeLiterals(payload8), Compressed|Flushed|Type8K); err != nil {
+		t.Fatal(err)
+	}
+	w := &bitWriter{}
+	w.putMatch(64+100, 100, false)
+	got, err := checkPair(t, "wrap 8K", &a, &b, w.flush(), Compressed|Type8K)
+	if err != nil || !bytes.Equal(got, make([]byte, 100)) {
+		t.Fatalf("wrap 8K: len=%d err=%v", len(got), err)
+	}
+	payload64 := make([]byte, 1<<10)
+	for i := range payload64 {
+		payload64[i] = byte('a' + i%26)
+	}
+	if _, err := checkPair(t, "flush 64K", &a, &b, encodeLiterals(payload64), Compressed|Flushed|Type64K); err != nil {
+		t.Fatal(err)
+	}
+	w = &bitWriter{}
+	w.putMatch(1<<10+100, 200, true)
+	got, err = checkPair(t, "wrap 64K", &a, &b, w.flush(), Compressed|Type64K)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want64 := append(make([]byte, 100), payload64[:100]...)
+	if !bytes.Equal(got, want64) {
+		t.Fatalf("wrap 64K: len=%d err=%v", len(got), err)
+	}
+	if _, err := checkPair(t, "back to 8K", &a, &b, []byte("0123456789abcdef"), Compressed|AtFront|Type8K); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsciiLiteralRuns(t *testing.T) {
+	for _, n := range []int{0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 4096, 65536} {
+		t.Run(fmt.Sprintf("len%d", n), func(t *testing.T) {
+			src := make([]byte, n)
+			for i := range src {
+				src[i] = byte(i*7) & 0x7f
+			}
+			var a Decompressor
+			var b refDecompressor
+			got, err := checkPair(t, "ascii", &a, &b, encodeLiterals(src), Compressed|AtFront|Type64K)
+			if err != nil || !bytes.Equal(got, src) {
+				t.Fatalf("len=%d err=%v equal=%v", n, err, bytes.Equal(got, src))
+			}
+		})
+	}
+}
+
+func mixedStream(n int, big bool) []byte {
+	w := &bitWriter{}
+	for i := 0; i < 8; i++ {
+		w.putLiteral(byte('A' + i))
+	}
+	if big {
+		w.putMatch(1, 3, true)
+		w.putMatch(1, 3, true)
+	} else {
+		w.putMatch(1, 8, false)
+	}
+	for i := 0; i < n; i++ {
+		w.putLiteral(byte('a' + i%26))
+	}
+	w.putLiteral(0x80)
+	for i := 0; i < n; i++ {
+		w.putLiteral(byte(0x20 + i%48))
+	}
+	w.putMatch(1, 17, big)
+	for i := 0; i < n; i++ {
+		w.putLiteral(byte(i % 96))
+	}
+	w.putLiteral(0xff)
+	w.putMatch(8, 65, big)
+	for i := 0; i < n; i++ {
+		w.putLiteral(byte('0' + i%10))
+	}
+	return w.flush()
+}
+
+func TestMixedLiteralMatches(t *testing.T) {
+	lengths := []int{0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 4096}
+	for _, big := range []bool{true, false} {
+		for _, n := range lengths {
+			if !big && 98+4*n > 8<<10 {
+				continue
+			}
+			name := fmt.Sprintf("8K/%d", n)
+			flags := byte(Compressed | AtFront | Type8K)
+			base := 100
+			if big {
+				name = fmt.Sprintf("64K/%d", n)
+				flags = Compressed | AtFront | Type64K
+				base = 98
+			}
+			t.Run(name, func(t *testing.T) {
+				var a Decompressor
+				var b refDecompressor
+				got, err := checkPair(t, name, &a, &b, mixedStream(n, big), flags)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != base+4*n {
+					t.Fatalf("output length %d, want %d", len(got), base+4*n)
+				}
+			})
+		}
+	}
+}
+
+func TestFullHistoryAsciiRunAfterMixed(t *testing.T) {
+	var a Decompressor
+	var b refDecompressor
+	if _, err := checkPair(t, "mixed", &a, &b, mixedStream(65, true), Compressed|AtFront|Type64K); err != nil {
+		t.Fatal(err)
+	}
+	src := make([]byte, 64<<10)
+	for i := range src {
+		src[i] = byte(0x20 + i%95)
+	}
+	got, err := checkPair(t, "full ascii flush", &a, &b, encodeLiterals(src), Compressed|Flushed|Type64K)
+	if err != nil || !bytes.Equal(got, src) {
+		t.Fatalf("full ascii: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestHistoryOverflowBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hLen  int
+		flags byte
+	}{
+		{"8K", 8 << 10, Type8K},
+		{"64K", 64 << 10, Type64K},
+	} {
+		for _, delta := range []int{-1, 0, 1} {
+			n := tc.hLen + delta
+			t.Run(fmt.Sprintf("%s/%d", tc.name, delta), func(t *testing.T) {
+				src := make([]byte, n)
+				for i := range src {
+					src[i] = byte(0x20 + i%95)
+				}
+				var a Decompressor
+				var b refDecompressor
+				got, err := checkPair(t, tc.name, &a, &b, encodeLiterals(src), Compressed|AtFront|tc.flags)
+				if delta <= 0 {
+					if err != nil || !bytes.Equal(got, src) {
+						t.Fatalf("got len=%d err=%v want success", len(got), err)
+					}
+					if a.pos != n {
+						t.Fatalf("pos=%d want %d", a.pos, n)
+					}
+					return
+				}
+				if err != ErrCorrupt || got != nil {
+					t.Fatalf("got len=%d err=%v want ErrCorrupt", len(got), err)
+				}
+				if a.pos != 0 {
+					t.Fatalf("pos=%d mutated on overflow, want 0", a.pos)
+				}
+			})
+		}
+	}
+}
