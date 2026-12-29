@@ -22,6 +22,19 @@ func (c *Client) Close() error {
 	c.closed = true
 	conn := c.conn
 	c.connMu.Unlock()
+
+	// Release retained EGFX reassembly/decompression buffers only after
+	// dropping connMu, preserving the dataMu -> mu lock order.
+	c.mu.RLock()
+	dc := c.displayControl
+	g := c.graphics
+	c.mu.RUnlock()
+	if dc != nil {
+		dc.releaseBuffers()
+	} else if g != nil {
+		g.releaseBuffers()
+	}
+
 	if conn == nil {
 		return nil
 	}

@@ -169,9 +169,10 @@ func (h *DisplayControlHandler) handleCaps(data []byte) error {
 }
 
 // evictChannelIDLocked clears any prior owner of channelID across display
-// control, graphics pipeline, and custom dynamic channel slots.
+// control, graphics pipeline, and custom dynamic channel slots. It reports
+// whether the graphics channel was evicted.
 // Caller must hold h.mu.
-func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
+func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) (evictedGfx bool) {
 	if h.dispChannelID == channelID {
 		h.dispChannelID = 0
 		h.ready = false
@@ -183,6 +184,7 @@ func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
 		h.gfxActive = false
 		h.gfxTotal = 0
 		h.gfxReasm = nil
+		evictedGfx = true
 	}
 	if prevName, ok := h.customByID[channelID]; ok {
 		delete(h.customByID, channelID)
@@ -191,6 +193,28 @@ func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) {
 		}
 	}
 	delete(h.partial, channelID)
+	return evictedGfx
+}
+
+// releaseBuffers drops retained EGFX reassembly and decompression output
+// buffers. It is safe to call after the connection closes or on an unused
+// handler. Lock order: dataMu -> mu, then client.mu via getGraphics.
+func (h *DisplayControlHandler) releaseBuffers() {
+	if h == nil {
+		return
+	}
+	h.dataMu.Lock()
+	h.mu.Lock()
+	h.gfxActive = false
+	h.gfxTotal = 0
+	h.gfxReasm = nil
+	h.mu.Unlock()
+	if h.client != nil {
+		if gfx := h.client.getGraphics(); gfx != nil {
+			gfx.releaseBuffers()
+		}
+	}
+	h.dataMu.Unlock()
 }
 
 // handleCreateRequest answers the server opening a dynamic channel
@@ -213,6 +237,7 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 	gfx := h.client.getGraphics()
 	var (
 		needReset    bool
+		evictedGfx   bool
 		gfxOpened    func()
 		customOpened func(uint32)
 	)
@@ -221,14 +246,14 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 		case name == rdpedisp.ChannelName:
 			status = drdynvc.CreateResultOK
 			h.mu.Lock()
-			h.evictChannelIDLocked(channelID)
+			evictedGfx = h.evictChannelIDLocked(channelID)
 			h.dispChannelID = channelID
 			h.mu.Unlock()
 		case name == GraphicsChannelName && gfx != nil:
 			status = drdynvc.CreateResultOK
 			gfxOpened = gfx.h.Opened
 			h.mu.Lock()
-			h.evictChannelIDLocked(channelID)
+			evictedGfx = h.evictChannelIDLocked(channelID)
 			h.gfxChannelID = channelID
 			needReset = h.gfxOpenedOnce
 			h.gfxOpenedOnce = true
@@ -244,7 +269,7 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 				status = drdynvc.CreateResultOK
 				customOpened = custom.Opened
 				h.mu.Lock()
-				h.evictChannelIDLocked(channelID)
+				evictedGfx = h.evictChannelIDLocked(channelID)
 				if h.customByID == nil {
 					h.customByID = make(map[uint32]string)
 				}
@@ -260,6 +285,9 @@ func (h *DisplayControlHandler) handleCreateRequest(cbChID uint8, data []byte) e
 				h.mu.Unlock()
 			}
 		}
+	}
+	if evictedGfx && gfx != nil {
+		gfx.releaseBuffers()
 	}
 	resp := &drdynvc.CreateResponsePDU{ChannelID: channelID, CreationCode: status}
 	if err := h.sendDRDYNVC(resp.Serialize(cbChID)); err != nil {

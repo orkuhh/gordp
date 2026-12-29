@@ -56,12 +56,10 @@ var (
 // to the decompression buffer pool. Buffers over maxGraphicsBufRetain are
 // dropped so transient bursts do not pin memory.
 func PutGraphicsBuf(b []byte) {
-	bp := zgfxHdrPool.Get().(*[]byte)
 	if cap(b) == 0 || cap(b) > maxGraphicsBufRetain {
-		// The receive-side counterpart parked its now-empty wrapper in
-		// zgfxHdrPool; discard this one so the pool does not grow on drops.
 		return
 	}
+	bp := zgfxHdrPool.Get().(*[]byte)
 	*bp = b[:0]
 	zgfxBufPool.Put(bp)
 }

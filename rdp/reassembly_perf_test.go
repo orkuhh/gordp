@@ -363,6 +363,41 @@ func TestReassemblyPerfEGFXCloseResetReleasesBuffers(t *testing.T) {
 	}
 }
 
+// TestReassemblyPerfClientCloseReleasesBuffers verifies Client.Close releases
+// retained >4 MiB EGFX reassembly and decompression buffers even without a
+// DYNVC_CLOSE PDU.
+func TestReassemblyPerfClientCloseReleasesBuffers(t *testing.T) {
+	_, pieces := buildReassemblyBenchEGFX(8 << 20)
+	c := &Client{}
+	c.EnableGraphics(GraphicsHandler{Data: func([]byte) {}})
+	h := c.displayControl
+	if h == nil {
+		t.Fatal("EnableGraphics did not create display control handler")
+	}
+	h.gfxChannelID = 5
+	feedEGFXTest(t, h, pieces)
+	if cap(h.gfxReasm) <= 4<<20 {
+		t.Fatalf("gfxReasm not retained before close: cap=%d", cap(h.gfxReasm))
+	}
+	if cap(c.graphics.outBuf) <= 4<<20 {
+		t.Fatalf("outBuf not retained before close: cap=%d", cap(c.graphics.outBuf))
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if h.gfxReasm != nil || h.gfxActive || h.gfxTotal != 0 {
+		t.Fatalf("Close retained reassembly: reasm=%v active=%v total=%d",
+			h.gfxReasm != nil, h.gfxActive, h.gfxTotal)
+	}
+	if c.graphics.outBuf != nil {
+		t.Fatalf("Close retained outBuf: cap=%d", cap(c.graphics.outBuf))
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
 func testEGFXPoolLargeFrameRetention(t *testing.T, poolPtr bool) {
 	plain, pieces := buildReassemblyBenchEGFX(8 << 20)
 	var (
