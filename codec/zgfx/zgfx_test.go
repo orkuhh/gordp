@@ -3,7 +3,10 @@ package zgfx
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"math/rand"
+	"runtime"
 	"testing"
 )
 
@@ -133,6 +136,292 @@ func TestUnencoded(t *testing.T) {
 	got, err := NewDecompressor().Decompress(append([]byte{segmentedSingle}, seg...))
 	if err != nil || string(got) != "hi" {
 		t.Fatalf("%q %v", got, err)
+	}
+}
+
+// token helpers let tests emit exact ZGFX token streams (including matches
+// that cross the 2.5 MB history ring) instead of relying on the greedy encoder.
+
+func writeLiteralToken(w *bitWriter, c byte) {
+	w.put(0, 1)
+	w.put(uint32(c), 8)
+}
+
+func writeMatchToken(w *bitWriter, distance, n int) {
+	ok := false
+	for _, t := range tokens {
+		if !t.match {
+			continue
+		}
+		if uint32(distance) >= t.valueBase && uint32(distance)-t.valueBase < 1<<t.valueBits {
+			w.put(t.prefixCode, t.prefixLen)
+			w.put(uint32(distance)-t.valueBase, t.valueBits)
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		panic("zgfx: no match token for distance")
+	}
+	if n == 3 {
+		w.put(0, 1)
+		return
+	}
+	m := 0
+	for 8<<m <= n {
+		m++
+	}
+	for range m + 1 {
+		w.put(1, 1)
+	}
+	w.put(0, 1)
+	w.put(uint32(n-(4<<m)), m+2)
+}
+
+func tokenSegment(build func(*bitWriter)) []byte {
+	w := &bitWriter{}
+	build(w)
+	return append([]byte{packetCompressed | 0x04}, w.finish()...)
+}
+
+// seedHistoryWindow fills the first and last 4 KiB of h deterministically.
+// Ring-wrap tests only read/write near those ends, so the untouched middle
+// can stay zeroed without affecting parity.
+func seedHistoryWindow(h []byte) {
+	const n = 4096
+	for i := 0; i < n && i < len(h); i++ {
+		h[i] = byte(i*131 + 17)
+		j := len(h) - 1 - i
+		h[j] = byte(j*131 + 17)
+	}
+}
+
+func TestRingWrapMatchParity(t *testing.T) {
+	z := NewDecompressor()
+	r := newRefDecompressor()
+	run := func(t *testing.T, pos int, seg []byte) {
+		t.Helper()
+		z.pos, r.pos = pos, pos
+		seedHistoryWindow(z.history)
+		seedHistoryWindow(r.history)
+		msg := append([]byte{segmentedSingle}, seg...)
+		got, err := z.Decompress(msg)
+		want, refErr := r.Decompress(msg)
+		if (err == nil) != (refErr == nil) || !bytes.Equal(got, want) {
+			t.Fatalf("mismatch new=(len=%d err=%v) ref=(len=%d err=%v)", len(got), err, len(want), refErr)
+		}
+		if z.pos != r.pos {
+			t.Fatalf("pos new=%d ref=%d", z.pos, r.pos)
+		}
+	}
+
+	for _, d := range []int{1, 2, 3, 4, 7, 8, 16, 300} {
+		d := d
+		t.Run(fmt.Sprintf("dist%d", d), func(t *testing.T) {
+			// Overlapping match crossing the history ring boundary.
+			n := max(2*d+5, 200)
+			run(t, historySize-37, tokenSegment(func(w *bitWriter) {
+				writeMatchToken(w, d, n)
+			}))
+
+			// Non-overlapping match (distance >= length) crossing the boundary.
+			if d >= 3 {
+				n := min(d, 100)
+				run(t, historySize-(n-1), tokenSegment(func(w *bitWriter) {
+					writeMatchToken(w, d, n)
+				}))
+			}
+
+			// Source wraps past historySize while seeding the repeat pattern.
+			run(t, d/2, tokenSegment(func(w *bitWriter) {
+				writeMatchToken(w, d, 2*d+37)
+			}))
+
+			// Max-length match crossing the ring boundary.
+			run(t, historySize-100, tokenSegment(func(w *bitWriter) {
+				writeMatchToken(w, d, maxSegment)
+			}))
+		})
+	}
+
+	// Mixed token sequence around the wrap point exercises src recomputation
+	// across multiple matches and literals.
+	run(t, historySize-13, tokenSegment(func(w *bitWriter) {
+		writeLiteralToken(w, 0xAB)
+		writeMatchToken(w, 7, 31)
+		writeLiteralToken(w, 0xCD)
+		writeMatchToken(w, 3, 19)
+		writeMatchToken(w, 16, 200)
+	}))
+
+	// Distance equal to the full history ring (source and destination alias).
+	run(t, historySize-37, tokenSegment(func(w *bitWriter) {
+		writeMatchToken(w, historySize, 300)
+	}))
+}
+
+func TestOverlapMatchParity(t *testing.T) {
+	z := NewDecompressor()
+	r := newRefDecompressor()
+	const pos = 2048
+	for _, d := range []int{1, 2, 3, 4, 7, 8, 16} {
+		for n := 3; n <= 17; n++ {
+			if !overlapParityCase(t, z, r, pos, d, n) {
+				t.FailNow()
+			}
+		}
+		if !overlapParityCase(t, z, r, pos, d, maxSegment) {
+			t.FailNow()
+		}
+	}
+}
+
+func overlapParityCase(t *testing.T, z *Decompressor, r *refDecompressor, pos, distance, n int) bool {
+	t.Helper()
+	z.pos, r.pos = pos, pos
+	seedHistoryWindow(z.history)
+	seedHistoryWindow(r.history)
+	msg := append([]byte{segmentedSingle}, tokenSegment(func(w *bitWriter) {
+		writeMatchToken(w, distance, n)
+	})...)
+	got, err := z.Decompress(msg)
+	want, refErr := r.Decompress(msg)
+	if (err == nil) != (refErr == nil) || !bytes.Equal(got, want) {
+		t.Errorf("dist=%d len=%d: mismatch new=(len=%d err=%v) ref=(len=%d err=%v)",
+			distance, n, len(got), err, len(want), refErr)
+		return false
+	}
+	if z.pos != r.pos {
+		t.Errorf("dist=%d len=%d: pos new=%d ref=%d", distance, n, z.pos, r.pos)
+		return false
+	}
+	return true
+}
+
+// TestFillOverlapChunkParity covers the overlap-chunk helper directly for
+// every small length 1..17 (including the unreachable-by-token 1 and 2) and
+// for the max segment length.
+func TestFillOverlapChunkParity(t *testing.T) {
+	h := make([]byte, historySize)
+	seedHistoryWindow(h)
+	lengths := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, maxSegment}
+	srcs := []int{historySize - 1, historySize - 3, historySize - 5, 0, 12345}
+	for _, distance := range []int{1, 2, 3, 4, 7, 8, 16, 300} {
+		for _, n := range lengths {
+			for _, src := range srcs {
+				want := make([]byte, n)
+				for i := range want {
+					if i < distance {
+						p := src + i
+						if p >= historySize {
+							p -= historySize
+						}
+						want[i] = h[p]
+					} else {
+						want[i] = want[i-distance]
+					}
+				}
+				d := make([]byte, n)
+				for i := range d {
+					d[i] = 0xAA
+				}
+				fillOverlapChunk(d, h, src, distance)
+				if !bytes.Equal(d, want) {
+					t.Fatalf("dist=%d len=%d src=%d: mismatch", distance, n, src)
+				}
+			}
+		}
+	}
+}
+
+func encodeHighCompMultipart(size int) (src, msg []byte) {
+	src = make([]byte, size)
+	le := binary.LittleEndian
+	count := (size + maxSegment - 1) / maxSegment
+	msg = []byte{segmentedMultipart}
+	msg = le.AppendUint16(msg, uint16(count))
+	msg = le.AppendUint32(msg, uint32(size))
+	for i := 0; i < size; i += maxSegment {
+		end := min(i+maxSegment, size)
+		seg := encodeSegment(src[i:end])
+		msg = le.AppendUint32(msg, uint32(len(seg)))
+		msg = append(msg, seg...)
+	}
+	return src, msg
+}
+
+func TestMultipartHighCompressionParity(t *testing.T) {
+	sizes := []int{1 << 20}
+	if !testing.Short() {
+		sizes = append(sizes, 16<<20)
+	}
+	for _, size := range sizes {
+		src, msg := encodeHighCompMultipart(size)
+		z := NewDecompressor()
+		got, err := z.Decompress(msg)
+		if err != nil || !bytes.Equal(got, src) {
+			t.Fatalf("size=%d Decompress: len=%d err=%v", size, len(got), err)
+		}
+		// Non-empty destination verifies baseLen handling in adaptive reserve.
+		z2 := NewDecompressor()
+		prefix := []byte("zgfx:")
+		got2, err := z2.DecompressAppend(append([]byte(nil), prefix...), msg)
+		if err != nil || len(got2) != len(prefix)+len(src) ||
+			!bytes.Equal(got2[:len(prefix)], prefix) || !bytes.Equal(got2[len(prefix):], src) {
+			t.Fatalf("size=%d DecompressAppend(prefix): len=%d err=%v", size, len(got2), err)
+		}
+		r := newRefDecompressor()
+		want, err := r.Decompress(msg)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("size=%d reference mismatch: len=%d err=%v", size, len(want), err)
+		}
+	}
+}
+
+func TestMultipartTinyHeaderHugeSizeNoAlloc(t *testing.T) {
+	le := binary.LittleEndian
+	count := (maxMultipartOutput + maxSegment - 1) / maxSegment
+	header := func() []byte {
+		msg := []byte{segmentedMultipart}
+		msg = le.AppendUint16(msg, uint16(count))
+		msg = le.AppendUint32(msg, uint32(maxMultipartOutput))
+		return msg
+	}
+
+	// Tiny malformed packet claiming 64 MiB, truncated at the first segment.
+	msg := header()
+	msg = le.AppendUint32(msg, 0)
+	if len(msg) >= 64 {
+		t.Fatalf("test header unexpectedly large: %d bytes", len(msg))
+	}
+	z := NewDecompressor()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := z.Decompress(msg)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("first: err=%v, want ErrCorrupt", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 4<<20 {
+		t.Fatalf("first: tiny malformed header allocated %d bytes", delta)
+	}
+
+	// Same huge declaration with a tiny decoded prefix then truncation.
+	msg2 := header()
+	seg := append([]byte{0x04}, 'o', 'k')
+	msg2 = le.AppendUint32(msg2, uint32(len(seg)))
+	msg2 = append(msg2, seg...)
+	z.Reset()
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = z.Decompress(msg2)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("second: err=%v, want ErrCorrupt", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 4<<20 {
+		t.Fatalf("second: tiny malformed header allocated %d bytes", delta)
 	}
 }
 

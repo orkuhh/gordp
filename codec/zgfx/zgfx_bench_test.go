@@ -112,6 +112,135 @@ func BenchmarkZgfx_UnencodedChunk(b *testing.B) {
 	}
 }
 
+// benchMatchSegment builds a single compressed segment containing one match
+// token of the given distance and length.
+func benchMatchSegment(distance, n int) []byte {
+	w := &bitWriter{}
+	ok := false
+	for _, t := range tokens {
+		if !t.match {
+			continue
+		}
+		if uint32(distance) >= t.valueBase && uint32(distance)-t.valueBase < 1<<t.valueBits {
+			w.put(t.prefixCode, t.prefixLen)
+			w.put(uint32(distance)-t.valueBase, t.valueBits)
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		panic("zgfx bench: no token for distance")
+	}
+	if n == 3 {
+		w.put(0, 1)
+	} else {
+		m := 0
+		for 8<<m <= n {
+			m++
+		}
+		for range m + 1 {
+			w.put(1, 1)
+		}
+		w.put(0, 1)
+		w.put(uint32(n-(4<<m)), m+2)
+	}
+	return append([]byte{packetCompressed | 0x04}, w.finish()...)
+}
+
+func benchLongMatch(b *testing.B, distance, n, pos int) {
+	z := NewDecompressor()
+	// Seed only the source pattern before pos.
+	pat := make([]byte, distance)
+	for i := range pat {
+		p := pos - distance + i
+		if p < 0 {
+			p += historySize
+		}
+		pat[i] = byte(0x30 + i*7)
+		z.history[p] = pat[i]
+	}
+	expected := make([]byte, n)
+	for i := range expected {
+		expected[i] = pat[i%distance]
+	}
+	msg := append([]byte{segmentedSingle}, benchMatchSegment(distance, n)...)
+	z.pos = pos
+	got, err := z.DecompressAppend(make([]byte, 0, n), msg)
+	if err != nil || !bytes.Equal(got, expected) {
+		b.Fatalf("roundtrip: err=%v len=%d/%d", err, len(got), len(expected))
+	}
+	dst := make([]byte, 0, n)
+	b.SetBytes(int64(n))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		z.pos = pos
+		if dst, err = z.DecompressAppend(dst[:0], msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Long match crossing the history ring boundary (distance 1).
+func BenchmarkZgfx_WrapDist1Long(b *testing.B) {
+	benchLongMatch(b, 1, maxSegment, historySize-50)
+}
+
+// Long match crossing the history ring boundary (distance 4).
+func BenchmarkZgfx_WrapDist4Long(b *testing.B) {
+	benchLongMatch(b, 4, maxSegment, historySize-50)
+}
+
+// Long match crossing the history ring boundary (distance 8).
+func BenchmarkZgfx_WrapDist8Long(b *testing.B) {
+	benchLongMatch(b, 8, maxSegment, historySize-50)
+}
+
+// Long non-wrapped overlapping match (distance 1).
+func BenchmarkZgfx_Dist1Long(b *testing.B) {
+	benchLongMatch(b, 1, maxSegment, 20000)
+}
+
+// Long non-wrapped overlapping match (distance 4).
+func BenchmarkZgfx_Dist4Long(b *testing.B) {
+	benchLongMatch(b, 4, maxSegment, 20000)
+}
+
+func benchMultipartHighComp(b *testing.B, size int) {
+	src := make([]byte, size)
+	le := binary.LittleEndian
+	count := (size + maxSegment - 1) / maxSegment
+	msg := []byte{segmentedMultipart}
+	msg = le.AppendUint16(msg, uint16(count))
+	msg = le.AppendUint32(msg, uint32(size))
+	for i := 0; i < size; i += maxSegment {
+		seg := encodeSegment(src[i:min(i+maxSegment, size)])
+		msg = le.AppendUint32(msg, uint32(len(seg)))
+		msg = append(msg, seg...)
+	}
+	z := NewDecompressor()
+	got, err := z.Decompress(msg)
+	if err != nil || !bytes.Equal(got, src) {
+		b.Fatalf("roundtrip: err=%v len=%d/%d", err, len(got), len(src))
+	}
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := z.Decompress(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkZgfx_MultipartHighComp_1MB(b *testing.B) {
+	benchMultipartHighComp(b, 1<<20)
+}
+
+func BenchmarkZgfx_MultipartHighComp_16MB(b *testing.B) {
+	benchMultipartHighComp(b, 16<<20)
+}
+
 // 48 x 64 KB segments (~3.07 MB) continuously wrapping across the 2.5 MB ring history
 // with cross-segment and wraparound match distances.
 func BenchmarkZgfx_RingWraparound(b *testing.B) {
