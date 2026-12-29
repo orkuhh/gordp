@@ -197,13 +197,15 @@ func (h *DisplayControlHandler) evictChannelIDLocked(channelID uint32) (evictedG
 }
 
 // releaseBuffers drops retained EGFX reassembly and decompression output
-// buffers. It is safe to call after the connection closes or on an unused
-// handler. Lock order: dataMu -> mu, then client.mu via getGraphics.
+// buffers when no handler is actively receiving. It never blocks on dataMu:
+// Close can be called from inside a GraphicsHandler callback that holds
+// dataMu, in which case that callback's finishing path drops the buffers.
+// Lock order: dataMu -> mu, then client.mu via getGraphics.
 func (h *DisplayControlHandler) releaseBuffers() {
-	if h == nil {
+	if h == nil || !h.dataMu.TryLock() {
 		return
 	}
-	h.dataMu.Lock()
+	defer h.dataMu.Unlock()
 	h.mu.Lock()
 	h.gfxActive = false
 	h.gfxTotal = 0
@@ -214,7 +216,6 @@ func (h *DisplayControlHandler) releaseBuffers() {
 			gfx.releaseBuffers()
 		}
 	}
-	h.dataMu.Unlock()
 }
 
 // handleCreateRequest answers the server opening a dynamic channel
@@ -403,8 +404,9 @@ func (h *DisplayControlHandler) handleData(cbChID uint8, data []byte, first bool
 			remaining = h.gfxReasm[:h.gfxTotal]
 			h.mu.Unlock()
 			err := gfx.receive(remaining)
+			closed := h.client.isClosed()
 			h.mu.Lock()
-			if cap(h.gfxReasm) > maxGraphicsBufRetain {
+			if closed || cap(h.gfxReasm) > maxGraphicsBufRetain {
 				h.gfxReasm = nil
 			} else {
 				h.gfxReasm = h.gfxReasm[:0]

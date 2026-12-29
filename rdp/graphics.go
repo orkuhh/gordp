@@ -178,18 +178,21 @@ func (g *graphics) receive(data []byte) error {
 
 	pdus, err := g.zgfx.DecompressAppend(g.outBuf[:0], data)
 	if err != nil {
+		if g.client.isClosed() {
+			g.outBuf = nil
+		}
 		// What follows refers to a history this message didn't fill: the
 		// pictures go wrong from here, which is for the log to say.
 		g.client.logWarn("Graphics pipeline: %d bytes: %v", len(data), err)
 		return err
 	}
-	if cap(pdus) <= maxGraphicsBufRetain {
+	if g.h.Data != nil && len(pdus) > 0 {
+		g.h.Data(pdus)
+	}
+	if cap(pdus) <= maxGraphicsBufRetain && !g.client.isClosed() {
 		g.outBuf = pdus
 	} else {
 		g.outBuf = nil
-	}
-	if g.h.Data != nil && len(pdus) > 0 {
-		g.h.Data(pdus)
 	}
 	return nil
 }

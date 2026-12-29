@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/orkuhh/gordp/protocol/drdynvc"
 )
@@ -395,6 +396,55 @@ func TestReassemblyPerfClientCloseReleasesBuffers(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// TestReassemblyPerfClientCloseFromCallbackNoDeadlock verifies Client.Close
+// called from inside GraphicsHandler.Data does not deadlock on dataMu and
+// still releases retained gfxReasm and outBuf.
+func TestReassemblyPerfClientCloseFromCallbackNoDeadlock(t *testing.T) {
+	_, pieces := buildReassemblyBenchEGFX(8 << 20)
+	var (
+		closeCalls int
+		closeErr   error
+	)
+	c := &Client{}
+	c.EnableGraphics(GraphicsHandler{Data: func([]byte) {
+		closeCalls++
+		closeErr = c.Close()
+	}})
+	h := c.displayControl
+	if h == nil {
+		t.Fatal("EnableGraphics did not create display control handler")
+	}
+	h.gfxChannelID = 5
+
+	done := make(chan error, 1)
+	go func() {
+		for _, p := range pieces {
+			if err := h.HandleDRDYNVC(p); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("HandleDRDYNVC: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Client.Close from GraphicsHandler.Data deadlocked")
+	}
+	if closeCalls != 1 || closeErr != nil {
+		t.Fatalf("Close calls=%d err=%v", closeCalls, closeErr)
+	}
+	if h.gfxReasm != nil {
+		t.Fatalf("gfxReasm retained after Close from callback: cap=%d", cap(h.gfxReasm))
+	}
+	if c.graphics.outBuf != nil {
+		t.Fatalf("outBuf retained after Close from callback: cap=%d", cap(c.graphics.outBuf))
 	}
 }
 
