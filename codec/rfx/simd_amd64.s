@@ -161,8 +161,13 @@ TEXT ·idwtVerticalAVX2(SB), NOSPLIT, $0-32
 	MOVQ hDst+8(FP), DX
 	MOVQ  out+16(FP), DI
 	MOVQ  sw+24(FP), CX
-	TESTQ CX, CX
-	JLE   idwtVDone
+	CMPQ  CX, $32
+	JE    idwtVValid
+	CMPQ  CX, $16
+	JE    idwtVValid
+	CMPQ  CX, $8
+	JNE   idwtVDone
+idwtVValid:
 
 	// twBytes = 2 * sw * 2 = sw * 4
 	MOVQ CX, R8

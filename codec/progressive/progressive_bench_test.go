@@ -2,6 +2,7 @@ package progressive
 
 import (
 	"math/rand"
+	"sync"
 	"testing"
 
 	"github.com/orkuhh/gordp/codec/rfx"
@@ -57,6 +58,99 @@ func BenchmarkProgressive_FirstPass_16Tiles(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		if err := d.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Small dirty-rect TILE_FIRST decode (2-4 tiles on a 1080p surface).
+func benchProgressiveGrid(b *testing.B, gw, gh int, seed int64) {
+	rng := rand.New(rand.NewSource(seed))
+	u := newUpgradeSequence(rng, 0, 0, 0)
+	msg := buildBenchProgressiveGrid(u, 0, gw, gh)
+	d := NewDecoder()
+	d.CreateSurface(0, 1920, 1080)
+	s := newSurfaceBuf(1920, 1080)
+	if err := d.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(gw*gh) * rfx.TileRGBASize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := d.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkProgressive_FirstPass_2Tiles(b *testing.B) {
+	benchProgressiveGrid(b, 2, 1, 408)
+}
+
+func BenchmarkProgressive_FirstPass_3Tiles(b *testing.B) {
+	benchProgressiveGrid(b, 3, 1, 408)
+}
+
+func BenchmarkProgressive_FirstPass_4Tiles(b *testing.B) {
+	benchProgressiveGrid(b, 2, 2, 408)
+}
+
+// Four independent Decoders decoding a 4-tile TILE_FIRST region concurrently:
+// measures multi-decoder throughput sharing the worker pool.
+func BenchmarkProgressive_Concurrent4Decoders_4Tiles(b *testing.B) {
+	rng := rand.New(rand.NewSource(409))
+	u := newUpgradeSequence(rng, 0, 0, 0)
+	msg := buildBenchProgressiveGrid(u, 0, 2, 2)
+	const nDecoders = 4
+	decoders := make([]*Decoder, nDecoders)
+	surfs := make([]*surfaceBuf, nDecoders)
+	for i := range nDecoders {
+		d := NewDecoder()
+		d.CreateSurface(0, 1920, 1080)
+		s := newSurfaceBuf(1920, 1080)
+		if err := d.Decode(0, msg, s.pix, s.stride, nil); err != nil {
+			b.Fatal(err)
+		}
+		decoders[i] = d
+		surfs[i] = s
+	}
+	var (
+		start [nDecoders]chan struct{}
+		done  [nDecoders]chan struct{}
+		errs  [nDecoders]error
+		wg    sync.WaitGroup
+	)
+	for i := range nDecoders {
+		start[i] = make(chan struct{})
+		done[i] = make(chan struct{})
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for range start[i] {
+				errs[i] = decoders[i].Decode(0, msg, surfs[i].pix, surfs[i].stride, nil)
+				done[i] <- struct{}{}
+			}
+		}(i)
+	}
+	b.SetBytes(nDecoders * 4 * rfx.TileRGBASize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for i := range nDecoders {
+			start[i] <- struct{}{}
+		}
+		for i := range nDecoders {
+			<-done[i]
+		}
+	}
+	b.StopTimer()
+	for i := range nDecoders {
+		close(start[i])
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			b.Fatal(err)
 		}
 	}
