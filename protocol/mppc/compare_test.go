@@ -33,6 +33,40 @@ func TestMatchesReference(t *testing.T) {
 	}
 }
 
+// TestMatchesReferenceFlushed checks the lazy history clear and SWAR literal
+// path against the reference across chained packets with flushed history and
+// type switches.
+func TestMatchesReferenceFlushed(t *testing.T) {
+	rng := rand.New(rand.NewSource(19))
+	var a Decompressor
+	var b refDecompressor
+	ascii := make([]byte, 4096)
+	for i := range ascii {
+		ascii[i] = byte(i*7) & 0x7f
+	}
+	msgs := [][]byte{
+		rdp5Compressed, islandRDP5, bellsRDP5, bellsRDP4,
+		encode64K(uiLike(2000, 3)), ascii, {0xf8, 0x00},
+	}
+	for range 5000 {
+		m := msgs[rng.Intn(len(msgs))]
+		m = append([]byte(nil), m[:rng.Intn(len(m)+1)]...)
+		for range rng.Intn(3) {
+			if len(m) > 0 {
+				m[rng.Intn(len(m))] ^= byte(1 << rng.Intn(8))
+			}
+		}
+		flags := byte(Compressed) | byte(rng.Intn(2))
+		if rng.Intn(3) == 0 {
+			flags |= AtFront
+		}
+		if rng.Intn(4) == 0 {
+			flags |= Flushed
+		}
+		checkPair(t, "flushed reference", &a, &b, m, flags)
+	}
+}
+
 // Test data: a greedy encoder, and data like a desktop's.
 
 // bitWriter writes bits most significant first.
@@ -125,6 +159,72 @@ func encode64K(src []byte) []byte {
 		i += n
 	}
 	return w.flush()
+}
+
+func (w *bitWriter) putLiteral(c byte) {
+	if c < 0x80 {
+		w.put(uint32(c), 8)
+		return
+	}
+	w.put(0b10, 2)
+	w.put(uint32(c&0x7f), 7)
+}
+
+func (w *bitWriter) putMatch(offset, length int, big bool) {
+	if big {
+		switch {
+		case offset < 64:
+			w.put(0b11111, 5)
+			w.put(uint32(offset), 6)
+		case offset < 320:
+			w.put(0b11110, 5)
+			w.put(uint32(offset-64), 8)
+		case offset < 2368:
+			w.put(0b1110, 4)
+			w.put(uint32(offset-320), 11)
+		default:
+			w.put(0b110, 3)
+			w.put(uint32(offset-2368), 16)
+		}
+	} else {
+		switch {
+		case offset < 64:
+			w.put(0b1111, 4)
+			w.put(uint32(offset), 6)
+		case offset < 320:
+			w.put(0b1110, 4)
+			w.put(uint32(offset-64), 8)
+		default:
+			w.put(0b110, 3)
+			w.put(uint32(offset-320), 13)
+		}
+	}
+	if length == 3 {
+		w.put(0, 1)
+		return
+	}
+	k := 0
+	for 1<<(k+2) <= length {
+		k++
+	}
+	for range k {
+		w.put(1, 1)
+	}
+	w.put(0, 1)
+	w.put(uint32(length-(1<<(k+1))), uint(k+1))
+}
+
+func encodeLiterals(src []byte) []byte {
+	for _, c := range src {
+		if c >= 0x80 {
+			w := &bitWriter{}
+			for _, c := range src {
+				w.putLiteral(c)
+			}
+			return w.flush()
+		}
+	}
+	return append([]byte(nil), src...)
 }
 
 // uiLike is screen-ish data: runs, repeated rows, some noise.
@@ -363,4 +463,53 @@ func BenchmarkMPPCUILike(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func benchmarkDecompress(b *testing.B, src, enc []byte, flags byte) {
+	b.Helper()
+	var d Decompressor
+	got, err := d.Decompress(enc, flags)
+	if err != nil || !bytes.Equal(got, src) {
+		b.Fatalf("roundtrip: %v %v", err, bytes.Equal(got, src))
+	}
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.Decompress(enc, flags); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMPPC_Small1KB_NoFlush(b *testing.B) {
+	src := uiLike(1<<10, 2)
+	benchmarkDecompress(b, src, encode64K(src), Compressed|AtFront|Type64K)
+}
+
+func BenchmarkMPPC_Small1KB_Flushed(b *testing.B) {
+	src := uiLike(1<<10, 2)
+	benchmarkDecompress(b, src, encode64K(src), Compressed|AtFront|Flushed|Type64K)
+}
+
+func BenchmarkMPPC_Small64B_Flushed(b *testing.B) {
+	src := uiLike(64, 2)
+	benchmarkDecompress(b, src, encode64K(src), Compressed|AtFront|Flushed|Type64K)
+}
+
+func asciiPayload(n int) []byte {
+	src := make([]byte, n)
+	for i := range src {
+		src[i] = byte(0x20 + i%95)
+	}
+	return src
+}
+
+func BenchmarkMPPC_Ascii4KB_NoFlush(b *testing.B) {
+	src := asciiPayload(4 << 10)
+	benchmarkDecompress(b, src, encodeLiterals(src), Compressed|AtFront|Type64K)
+}
+
+func BenchmarkMPPC_Ascii4KB_Flushed(b *testing.B) {
+	src := asciiPayload(4 << 10)
+	benchmarkDecompress(b, src, encodeLiterals(src), Compressed|AtFront|Flushed|Type64K)
 }
