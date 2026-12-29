@@ -19,8 +19,9 @@ type Protocol struct {
 	rxBuf []byte
 	rx    bytes.Reader
 
-	txMu  sync.Mutex
-	txBuf []byte
+	txMu   sync.Mutex
+	txBuf  []byte
+	txUsed int
 }
 
 // New creates a new TPKT Protocol over conn.
