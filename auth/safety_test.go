@@ -412,3 +412,171 @@ func TestMD4VectorsAndNoMutation(t *testing.T) {
 		}
 	}
 }
+
+func checkAuthGoldenHex(t *testing.T, name string, got []byte, wantHex string) {
+	t.Helper()
+	want, err := hex.DecodeString(wantHex)
+	if err != nil {
+		t.Fatalf("%s: bad golden hex: %v", name, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s = %x, want %x", name, got, want)
+	}
+}
+
+func TestCredSSPEncodingGoldenBytes(t *testing.T) {
+	longData := make([]byte, 200)
+	for i := range longData {
+		longData[i] = byte(i)
+	}
+	longCreds := make([]byte, 130)
+	for i := range longCreds {
+		longCreds[i] = byte(0xa0 + i%16)
+	}
+
+	tsCases := []struct {
+		name         string
+		version      int
+		ntlmMessages [][]byte
+		authInfo     []byte
+		pubKeyAuth   []byte
+		clientNonce  []byte
+		want         string
+	}{
+		{
+			name:         "v2_nego",
+			version:      2,
+			ntlmMessages: [][]byte{{0x01, 0x02, 0x03}},
+			want:         "3012a003020102a10b30093007a0050403010203",
+		},
+		{
+			name:         "v3_auth_pub",
+			version:      3,
+			ntlmMessages: [][]byte{{0x04, 0x05}},
+			authInfo:     []byte("authinfo"),
+			pubKeyAuth:   []byte("pubkey"),
+			want:         "3027a003020103a10a30083006a00404020405a20a040861757468696e666fa30804067075626b6579",
+		},
+		{
+			name:         "v6_full",
+			version:      6,
+			ntlmMessages: [][]byte{{0x11, 0x22, 0x33}, {0x44, 0x55}},
+			authInfo:     []byte("authinfo"),
+			pubKeyAuth:   []byte("pubkey"),
+			clientNonce:  []byte("nonce!"),
+			want:         "303aa003020106a11330113007a00504031122333006a00404024455a20a040861757468696e666fa30804067075626b6579a50804066e6f6e636521",
+		},
+		{
+			name:    "v6_version_only",
+			version: 6,
+			want:    "3005a003020106",
+		},
+		{
+			name:         "v6_long",
+			version:      6,
+			ntlmMessages: [][]byte{longData},
+			pubKeyAuth:   longData,
+			want:         "308201aaa003020106a181d43081d13081cea081cb0481c8000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7a381cb0481c8000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7",
+		},
+	}
+	for _, tc := range tsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EncodeTSRequestWithVersion(tc.version, tc.ntlmMessages, tc.authInfo, tc.pubKeyAuth, tc.clientNonce)
+			checkAuthGoldenHex(t, tc.name, got, tc.want)
+		})
+	}
+
+	checkAuthGoldenHex(t, "credentials", EncodeCredentials([]byte("Domain"), []byte("User"), []byte("Password")),
+		"3029a003020101a1220420301ea0080406446f6d61696ea106040455736572a20a040850617373776f7264")
+	checkAuthGoldenHex(t, "credentials_long", EncodeCredentials(longCreds, []byte("u"), []byte("")),
+		"30819fa003020101a18197048194308191a08185048182a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a103040175a2020400")
+
+	errInner := append(encodeContextTag(0, encodeInteger(6)), encodeContextTag(4, encodeInteger(-1073741715))...)
+	checkAuthGoldenHex(t, "error_code_tsrequest", encodeSequence(errInner),
+		"300da003020106a4060204c000006d")
+	// Decoding the golden errorCode TSRequest must still yield the NTSTATUS.
+	req, err := DecodeTSRequest(encodeSequence(errInner))
+	if err != nil || req.ErrorCode != 0xC000006D {
+		t.Fatalf("DecodeTSRequest(errorCode) = (%+v, %v), want 0xC000006D", req, err)
+	}
+}
+
+func TestNTLMEncodingGoldenBytes(t *testing.T) {
+	n := NewNTLMv2("Domain", "User", "Password")
+	checkAuthGoldenHex(t, "respKeyNT", n.respKeyNT,
+		"0c868a403bfd7a93a3001ef22ef02e3f")
+	checkAuthGoldenHex(t, "respKeyLM", n.respKeyLM,
+		"0c868a403bfd7a93a3001ef22ef02e3f")
+	checkAuthGoldenHex(t, "negotiate", n.NegotiateMessage(),
+		"4e544c4d53535000010000003582086200000000000000000000000000000000060100000000000f")
+
+	flags := uint32(FlagNegotiateUnicode | FlagNegotiateVersion)
+	authMsg, err := n.buildAuthenticateMessage(flags,
+		[]byte("D\x00o\x00m\x00a\x00i\x00n\x00"),
+		[]byte("U\x00s\x00e\x00r\x00"),
+		[]byte("W\x00O\x00R\x00K\x00"),
+		[]byte("LM-RESPONSE"),
+		[]byte("NT-RESPONSE"),
+		[]byte("ENCRYPTED-KEY-16"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAuthGoldenHex(t, "authenticate", authMsg,
+		"4e544c4d53535000030000000b000b00580000000b000b00630000000c000c006e000000080008007a0000000800080082000000100010008a00000001000002060100000000000f000000000000000000000000000000004c4d2d524553504f4e53454e542d524553504f4e534544006f006d00610069006e00550073006500720057004f0052004b00454e435259505445442d4b45592d3136")
+
+	authMsgNoVer, err := n.buildAuthenticateMessage(uint32(FlagNegotiateUnicode),
+		nil, []byte("u"), nil, []byte("lm"), []byte("nt"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAuthGoldenHex(t, "authenticate_nover", authMsgNoVer,
+		"4e544c4d53535000030000000200020058000000020002005a000000000000005c000000010001005c000000000000005d000000000000005d000000010000000000000000000000000000000000000000000000000000006c6d6e7475")
+}
+
+func BenchmarkNewNTLMv2(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = NewNTLMv2("CORP", "alice", "SecretPass1!")
+	}
+}
+
+func BenchmarkAuthenticateMessage(b *testing.B) {
+	ti := []byte{
+		0x07, 0x00, 0x08, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		0x00, 0x00, 0x00, 0x00,
+	}
+	challenge := buildValidChallenge(ti, 56)
+	n := NewNTLMv2("CORP", "alice", "SecretPass1!")
+	n.SetWorkstation("CLIENT-PC")
+	_ = n.NegotiateMessage()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := n.AuthenticateMessage(challenge); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncodeTSRequestWithVersion(b *testing.B) {
+	msgs := [][]byte{bytes.Repeat([]byte{0x11}, 32), bytes.Repeat([]byte{0x22}, 180)}
+	authInfo := bytes.Repeat([]byte{0x33}, 48)
+	pubKeyAuth := bytes.Repeat([]byte{0x44}, 32)
+	nonce := bytes.Repeat([]byte{0x55}, 32)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = EncodeTSRequestWithVersion(6, msgs, authInfo, pubKeyAuth, nonce)
+	}
+}
+
+func BenchmarkEncodeCredentials(b *testing.B) {
+	domain := []byte("D\x00o\x00m\x00a\x00i\x00n\x00")
+	user := []byte("U\x00s\x00e\x00r\x00")
+	pass := []byte("P\x00a\x00s\x00s\x00")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = EncodeCredentials(domain, user, pass)
+	}
+}

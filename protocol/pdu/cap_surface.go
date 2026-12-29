@@ -19,9 +19,7 @@ func NewMultifragmentUpdateCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *MultifragmentUpdateCapabilitySet) Serialize() []byte {
-	var out [4]byte
-	binary.LittleEndian.PutUint32(out[:], s.MaxRequestSize)
-	return out[:]
+	return appendMultifragmentUpdateCapabilityPayload(nil, s)
 }
 
 // SurfaceCommandsCapabilitySet represents the Surface Commands Capability Set (MS-RDPBCGR 2.2.7.2.9).
@@ -51,10 +49,7 @@ func NewSurfaceCommandsCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *SurfaceCommandsCapabilitySet) Serialize() []byte {
-	var out [8]byte
-	binary.LittleEndian.PutUint32(out[0:4], s.CmdFlags)
-	// out[4:8] reserved (zeroed)
-	return out[:]
+	return appendSurfaceCommandsCapabilityPayload(nil, s)
 }
 
 // BitmapCodec represents a bitmap codec entry (MS-RDPBCGR 2.2.7.2.10.1).
@@ -111,14 +106,7 @@ func (s *BitmapCodecsCapabilitySet) Serialize() []byte {
 		size += 19 + len(bc.CodecProperties)
 	}
 	out := make([]byte, 0, size)
-	out = append(out, uint8(len(s.BitmapCodecArray))) // #nosec G115
-	for _, bc := range s.BitmapCodecArray {
-		out = append(out, bc.CodecGUID[:]...)
-		out = append(out, bc.CodecID)
-		out = binary.LittleEndian.AppendUint16(out, uint16(len(bc.CodecProperties))) // #nosec G115
-		out = append(out, bc.CodecProperties...)
-	}
-	return out
+	return appendBitmapCodecsCapabilityPayload(out, s)
 }
 
 var remoteFXGUID = [16]byte{

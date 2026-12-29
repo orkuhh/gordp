@@ -43,19 +43,7 @@ func NewBitmapCapabilitySet(desktopWidth, desktopHeight uint16) CapabilitySet {
 
 // Serialize encodes the BitmapCapabilitySet to wire format.
 func (s *BitmapCapabilitySet) Serialize() []byte {
-	var out [24]byte
-	le := binary.LittleEndian
-	le.PutUint16(out[0:2], s.PreferredBitsPerPixel)
-	le.PutUint16(out[2:4], s.Receive1BitPerPixel)
-	le.PutUint16(out[4:6], s.Receive4BitsPerPixel)
-	le.PutUint16(out[6:8], s.Receive8BitsPerPixel)
-	le.PutUint16(out[8:10], s.DesktopWidth)
-	le.PutUint16(out[10:12], s.DesktopHeight)
-	le.PutUint16(out[14:16], s.DesktopResizeFlag)
-	le.PutUint16(out[16:18], 0x0001) // bitmapCompressionFlag
-	out[19] = s.DrawingFlags
-	le.PutUint16(out[20:22], 0x0001) // multipleRectangleSupport
-	return out[:]
+	return appendBitmapCapabilityPayload(nil, s)
 }
 
 // Deserialize decodes the BitmapCapabilitySet from wire format.

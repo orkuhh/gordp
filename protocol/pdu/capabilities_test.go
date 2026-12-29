@@ -3,6 +3,7 @@ package pdu
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"testing"
 )
 
@@ -132,5 +133,122 @@ func TestGeneralAndBitmapCapabilityHygiene(t *testing.T) {
 	}
 	if roundBmp.BitmapCapabilitySet.DrawingFlags != wantDraw {
 		t.Errorf("Bitmap round-trip DrawingFlags = %#02x, want %#02x", roundBmp.BitmapCapabilitySet.DrawingFlags, wantDraw)
+	}
+}
+
+func checkGoldenHex(t *testing.T, name string, got []byte, wantHex string) {
+	t.Helper()
+	want, err := hex.DecodeString(wantHex)
+	if err != nil {
+		t.Fatalf("%s: bad golden hex: %v", name, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s = %x, want %x", name, got, want)
+	}
+}
+
+func TestClientConfirmActiveGoldenBytes(t *testing.T) {
+	def := NewClientConfirmActive(0x1234, 0x5678, 1920, 1080)
+	checkGoldenHex(t, "default", def.Serialize(),
+		"9a011300785634120000ea0306008401676f2d7264700d000000010018000a0000000002000000000504000000000000010102001c00200001000100010080073804000001000100000a01000000030058000000000000000000000000000000000000000000010014000000010000000a00000000000000000000000000000000000000000000000000000000000000000000000000000000000084030000000000000000000400280000000000000000000000000000000000000000000000000000000000000000000000000008000a000100640064000d005800350000000904000004000000000000000c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f000800000000001000340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011000c00000000000000000014000c0000000000803f00000c000800000000001a000800000000001b0006000300")
+
+	rfx := NewClientConfirmActive(0x1234, 0x5678, 1920, 1080)
+	rfx.CapabilitySets = append(rfx.CapabilitySets,
+		NewSurfaceCommandsCapabilitySet(),
+		NewBitmapCodecsWithRFXCapabilitySet(),
+	)
+	checkGoldenHex(t, "rfx", rfx.Serialize(),
+		"05021300785634120000ea030600ef01676f2d7264700f000000010018000a0000000002000000000504000000000000010102001c00200001000100010080073804000001000100000a01000000030058000000000000000000000000000000000000000000010014000000010000000a00000000000000000000000000000000000000000000000000000000000000000000000000000000000084030000000000000000000400280000000000000000000000000000000000000000000000000000000000000000000000000008000a000100640064000d005800350000000904000004000000000000000c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f000800000000001000340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011000c00000000000000000014000c0000000000803f00000c000800000000001a000800000000001b00060003001c000c0052000000000000001d005f0002b91b8dca0f004f15589fae2d1a87e2d6010300010101122f777672bd6344afb3b73c9c6f7886023100310000000100000025000000c0cb080000000100c1cb1d00000001c0cf0200080000014000000101010001400000010104")
+}
+
+func TestCapabilitySetGoldenBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		set  CapabilitySet
+		want string
+	}{
+		{"general", NewGeneralCapabilitySet(), "010018000a00000000020000000005040000000000000101"},
+		{"bitmap", NewBitmapCapabilitySet(1920, 1080), "02001c00200001000100010080073804000001000100000a01000000"},
+		{"order", NewOrderCapabilitySet(), "030058000000000000000000000000000000000000000000010014000000010000000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000008403000000000000000000"},
+		{"cache", NewBitmapCacheCapabilitySetRev1(), "04002800000000000000000000000000000000000000000000000000000000000000000000000000"},
+		{"pointer", NewPointerCapabilitySet(), "08000a00010064006400"},
+		{"input", NewInputCapabilitySet(), "0d005800350000000904000004000000000000000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"},
+		{"brush", NewBrushCapabilitySet(), "0f00080000000000"},
+		{"glyph", NewGlyphCacheCapabilitySet(), "10003400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"},
+		{"offscreen", NewOffscreenBitmapCacheCapabilitySet(), "11000c000000000000000000"},
+		{"virtual", NewVirtualChannelCapabilitySet(), "14000c0000000000803f0000"},
+		{"sound", NewSoundCapabilitySet(), "0c00080000000000"},
+		{"multifrag", NewMultifragmentUpdateCapabilitySet(), "1a00080000000000"},
+		{"largepointer", NewLargePointerCapabilitySet(), "1b0006000300"},
+		{"surface", NewSurfaceCommandsCapabilitySet(), "1c000c005200000000000000"},
+		{"bitmapcodecs", NewBitmapCodecsWithRFXCapabilitySet(), "1d005f0002b91b8dca0f004f15589fae2d1a87e2d6010300010101122f777672bd6344afb3b73c9c6f7886023100310000000100000025000000c0cb080000000100c1cb1d00000001c0cf0200080000014000000101010001400000010104"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkGoldenHex(t, tc.name, tc.set.Serialize(), tc.want)
+		})
+	}
+}
+
+func buildServerDemandActiveWire() []byte {
+	sets := []CapabilitySet{
+		NewGeneralCapabilitySet(),
+		NewBitmapCapabilitySet(1920, 1080),
+		NewOrderCapabilitySet(),
+		NewVirtualChannelCapabilitySet(),
+		NewPointerCapabilitySet(),
+		NewSurfaceCommandsCapabilitySet(),
+		NewBitmapCodecsWithRFXCapabilitySet(),
+	}
+	var capBuf bytes.Buffer
+	for _, set := range sets {
+		capBuf.Write(set.Serialize())
+	}
+	capSize := capBuf.Len()
+	source := []byte(projectName)
+	lengthCombined := uint16(4 + capSize) // #nosec G115
+
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(18+len(source)+int(lengthCombined))) // TotalLength
+	_ = binary.Write(&buf, binary.LittleEndian, TypeDemandActive)                           // PDUType
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x4321))                             // PDUSource
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0x1000))                             // ShareID
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(len(source)))                        // LengthSourceDescriptor
+	_ = binary.Write(&buf, binary.LittleEndian, lengthCombined)                             // LengthCombinedCapabilities
+	buf.Write(source)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(len(sets))) // NumberCapabilities
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0))         // pad2Octets
+	buf.Write(capBuf.Bytes())
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0xdeadbeef)) // SessionId
+	return buf.Bytes()
+}
+
+func BenchmarkCapabilitySetSerialize(b *testing.B) {
+	set := NewBitmapCapabilitySet(1920, 1080)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = set.Serialize()
+	}
+}
+
+func BenchmarkClientConfirmActiveSerialize(b *testing.B) {
+	pdu := NewClientConfirmActive(0x1234, 0x5678, 1920, 1080)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = pdu.Serialize()
+	}
+}
+
+func BenchmarkServerDemandActiveDeserialize(b *testing.B) {
+	data := buildServerDemandActiveWire()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var pdu ServerDemandActive
+		if err := pdu.Deserialize(bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -12,13 +12,7 @@ import (
 
 // BerReadApplicationTag reads a constructed application-class BER tag byte pair.
 func BerReadApplicationTag(r io.Reader) (uint8, error) {
-	var (
-		identifier uint8
-		tag        uint8
-		err        error
-	)
-
-	err = binary.Read(r, binary.BigEndian, &identifier)
+	identifier, err := readByte(r)
 	if err != nil {
 		return 0, err
 	}
@@ -27,7 +21,7 @@ func BerReadApplicationTag(r io.Reader) (uint8, error) {
 		return 0, errors.New("encoding: invalid application tag")
 	}
 
-	err = binary.Read(r, binary.BigEndian, &tag)
+	tag, err := readByte(r)
 	if err != nil {
 		return 0, err
 	}
@@ -37,29 +31,24 @@ func BerReadApplicationTag(r io.Reader) (uint8, error) {
 
 // BerReadLength reads a BER definite length (short form or 1/2-byte long form).
 func BerReadLength(r io.Reader) (uint16, error) {
-	var (
-		ret  uint16
-		size uint8
-		err  error
-	)
-
-	err = binary.Read(r, binary.BigEndian, &size)
+	size, err := readByte(r)
 	if err != nil {
 		return 0, err
 	}
 
+	var ret uint16
 	if size&0x80 > 0 {
 		size = size &^ 0x80
 
 		switch size {
 		case 1:
-			err = binary.Read(r, binary.BigEndian, &size)
+			size, err = readByte(r)
 			if err != nil {
 				return 0, err
 			}
 			ret = uint16(size)
 		case 2:
-			err = binary.Read(r, binary.BigEndian, &ret)
+			ret, err = readUint16BE(r)
 			if err != nil {
 				return 0, err
 			}
@@ -83,9 +72,7 @@ func berPC(pc bool) uint8 {
 // BerReadUniversalTag reads one byte and reports whether it matches the given
 // universal BER tag and primitive/constructed flag.
 func BerReadUniversalTag(tag uint8, pc bool, r io.Reader) (bool, error) {
-	var bb uint8
-
-	err := binary.Read(r, binary.BigEndian, &bb)
+	bb, err := readByte(r)
 	if err != nil {
 		return false, err
 	}
@@ -113,11 +100,7 @@ func BerReadEnumerated(r io.Reader) (uint8, error) {
 		return 0, fmt.Errorf("encoding: unexpected enumerated length %d, want 1", length)
 	}
 
-	var enumerated uint8
-	if err = binary.Read(r, binary.BigEndian, &enumerated); err != nil {
-		return 0, err
-	}
-	return enumerated, nil
+	return readByte(r)
 }
 
 // BerReadInteger reads a signed two's-complement BER integer.
@@ -175,11 +158,7 @@ func BerReadInteger16(r io.Reader) (uint16, error) {
 		return 0, errors.New("encoding: expected 2-byte integer")
 	}
 
-	var num uint16
-	if err = binary.Read(r, binary.BigEndian, &num); err != nil {
-		return 0, err
-	}
-	return num, nil
+	return readUint16BE(r)
 }
 
 // BER writing functions - writes to bytes.Buffer which doesn't fail
@@ -188,18 +167,17 @@ func BerReadInteger16(r io.Reader) (uint16, error) {
 
 // BerWriteBoolean writes a BER-encoded boolean value to w.
 func BerWriteBoolean(b bool, w io.Writer) {
-	bb := uint8(0)
+	var out [3]byte
+	out[0] = 0x01 // tag boolean
+	out[1] = 0x01 // length
 	if b {
-		bb = uint8(0xff)
+		out[2] = 0xff
 	}
-	_, _ = w.Write([]byte{0x01}) // tag boolean
-	BerWriteLength(1, w)
-	_, _ = w.Write([]byte{bb})
+	_, _ = w.Write(out[:])
 }
 
 // BerWriteInteger writes a minimal signed two's-complement BER integer to w.
 func BerWriteInteger(n int, w io.Writer) {
-	_, _ = w.Write([]byte{0x02}) // tag integer
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(int64(n)))
 	start := 0
@@ -212,15 +190,21 @@ func BerWriteInteger(n int, w io.Writer) {
 		break
 	}
 	encoded := buf[start:]
-	BerWriteLength(len(encoded), w)
-	_, _ = w.Write(encoded)
+	var out [10]byte
+	out[0] = 0x02 // tag integer
+	out[1] = byte(len(encoded))
+	copy(out[2:], encoded)
+	_, _ = w.Write(out[:2+len(encoded)])
 }
 
 // BerWriteInteger16 writes a 16-bit integer in BER format.
 func BerWriteInteger16(n uint16, w io.Writer) {
-	_, _ = w.Write([]byte{0x02}) // tag integer
-	BerWriteLength(2, w)
-	_ = binary.Write(w, binary.BigEndian, n)
+	var out [4]byte
+	out[0] = 0x02 // tag integer
+	out[1] = 0x02
+	out[2] = uint8(n >> 8)
+	out[3] = uint8(n)
+	_, _ = w.Write(out[:])
 }
 
 // BerWriteOctetString writes a BER-encoded octet string to w.
@@ -255,13 +239,21 @@ func BerWriteApplicationTag(tag uint8, size int, w io.Writer) {
 func BerWriteLength(size int, w io.Writer) {
 	if size > 0xff {
 		// Long form: 0x82 means 2 bytes follow
-		_, _ = w.Write([]byte{0x82})
-		_ = binary.Write(w, binary.BigEndian, uint16(size)) // #nosec G115
+		var b [3]byte
+		b[0] = 0x82
+		b[1] = byte(size >> 8) // #nosec G115
+		b[2] = byte(size)      // #nosec G115
+		_, _ = w.Write(b[:])
 	} else if size > 0x7f {
 		// Long form: 0x81 means 1 byte follows
-		_, _ = w.Write([]byte{0x81, uint8(size)})
+		var b [2]byte
+		b[0] = 0x81
+		b[1] = byte(size) // #nosec G115
+		_, _ = w.Write(b[:])
 	} else {
 		// Short form: size directly in length octet
-		_, _ = w.Write([]byte{uint8(size)}) // #nosec G115
+		var b [1]byte
+		b[0] = byte(size) // #nosec G115
+		_, _ = w.Write(b[:])
 	}
 }

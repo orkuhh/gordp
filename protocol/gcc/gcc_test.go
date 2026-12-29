@@ -2,8 +2,53 @@ package gcc
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 )
+
+func TestConferenceCreateRequestGoldenBytes(t *testing.T) {
+	cases := []struct {
+		name     string
+		userData []byte
+		want     string
+	}{
+		{
+			name:     "empty",
+			userData: nil,
+			want:     "000500147c00010e000800100001c0004475636100",
+		},
+		{
+			name:     "8_bytes",
+			userData: []byte{0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00},
+			want:     "000500147c000116000800100001c00044756361080100080003000000",
+		},
+		{
+			name:     "256_bytes",
+			userData: make([]byte, 256),
+			want: "000500147c0001810e000800100001c000447563618100" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000" +
+				"0000000000000000000000000000000000000000000000000000000000000000",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NewConferenceCreateRequest(tc.userData).Serialize()
+			want, err := hex.DecodeString(tc.want)
+			if err != nil {
+				t.Fatalf("bad golden hex: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Serialize() = %x, want %x", got, want)
+			}
+		})
+	}
+}
 
 func TestConferenceCreateRoundtrip(t *testing.T) {
 	userData := []byte{0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00}

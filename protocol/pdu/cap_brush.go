@@ -33,9 +33,7 @@ func NewBrushCapabilitySet() CapabilitySet {
 
 // Serialize encodes the BrushCapabilitySet to wire format.
 func (s *BrushCapabilitySet) Serialize() []byte {
-	var out [4]byte
-	binary.LittleEndian.PutUint32(out[:], uint32(s.BrushSupportLevel))
-	return out[:]
+	return appendBrushCapabilityPayload(nil, s)
 }
 
 // CacheDefinition describes a glyph cache entry as defined in MS-RDPBCGR section 2.2.7.1.8.

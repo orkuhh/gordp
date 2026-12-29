@@ -2,7 +2,6 @@
 package auth
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -137,38 +136,69 @@ func EncodeTSRequestWithNonce(ntlmMessages [][]byte, authInfo []byte, pubKeyAuth
 
 // EncodeTSRequestWithVersion encodes a TSRequest with explicit version control.
 func EncodeTSRequestWithVersion(version int, ntlmMessages [][]byte, authInfo []byte, pubKeyAuth []byte, clientNonce []byte) []byte {
-	var inner bytes.Buffer
+	// Compute exact DER sizes up front so the whole TSRequest is encoded
+	// directly into one right-sized buffer without nested copies.
+	innerLen := contextIntegerLen(version)
+
+	var negoDataContentLen, negoDataSeqLen int
+	if len(ntlmMessages) > 0 {
+		for _, msg := range ntlmMessages {
+			octetLen := 1 + derLengthSize(len(msg)) + len(msg)
+			ctxLen := 1 + derLengthSize(octetLen) + octetLen
+			negoDataContentLen += 1 + derLengthSize(ctxLen) + ctxLen
+		}
+		negoDataSeqLen = 1 + derLengthSize(negoDataContentLen) + negoDataContentLen
+		innerLen += 1 + derLengthSize(negoDataSeqLen) + negoDataSeqLen
+	}
+	if len(authInfo) > 0 {
+		innerLen += contextOctetStringLen(len(authInfo))
+	}
+	if len(pubKeyAuth) > 0 {
+		innerLen += contextOctetStringLen(len(pubKeyAuth))
+	}
+	if len(clientNonce) > 0 {
+		innerLen += contextOctetStringLen(len(clientNonce))
+	}
+
+	out := make([]byte, 0, 1+derLengthSize(innerLen)+innerLen)
+	out = append(out, 0x30) // SEQUENCE
+	out = appendDERLength(out, innerLen)
 
 	// [0] version INTEGER
-	inner.Write(encodeContextTag(0, encodeInteger(version)))
+	out = appendContextInteger(out, 0, version)
 
 	// [1] negoTokens NegoData OPTIONAL
 	if len(ntlmMessages) > 0 {
-		var negoData bytes.Buffer
+		out = append(out, 0xA1)
+		out = appendDERLength(out, negoDataSeqLen)
+		out = append(out, 0x30) // NegoData ::= SEQUENCE OF NegoDataItem
+		out = appendDERLength(out, negoDataContentLen)
 		for _, msg := range ntlmMessages {
 			// NegoDataItem ::= SEQUENCE { negoToken [0] OCTET STRING }
-			negoData.Write(encodeSequence(encodeContextTag(0, encodeOctetString(msg))))
+			octetLen := 1 + derLengthSize(len(msg)) + len(msg)
+			ctxLen := 1 + derLengthSize(octetLen) + octetLen
+			out = append(out, 0x30)
+			out = appendDERLength(out, ctxLen)
+			out = appendContextOctetString(out, 0, msg)
 		}
-		// NegoData ::= SEQUENCE OF NegoDataItem
-		inner.Write(encodeContextTag(1, encodeSequence(negoData.Bytes())))
 	}
 
 	// [2] authInfo OCTET STRING OPTIONAL
 	if len(authInfo) > 0 {
-		inner.Write(encodeContextTag(2, encodeOctetString(authInfo)))
+		out = appendContextOctetString(out, 2, authInfo)
 	}
 
 	// [3] pubKeyAuth OCTET STRING OPTIONAL
 	if len(pubKeyAuth) > 0 {
-		inner.Write(encodeContextTag(3, encodeOctetString(pubKeyAuth)))
+		out = appendContextOctetString(out, 3, pubKeyAuth)
 	}
 
 	// [5] clientNonce OCTET STRING OPTIONAL (version 5+)
 	if len(clientNonce) > 0 {
-		inner.Write(encodeContextTag(5, encodeOctetString(clientNonce)))
+		out = appendContextOctetString(out, 5, clientNonce)
 	}
 
-	return encodeSequence(inner.Bytes())
+	return out
 }
 
 // DecodeTSRequest decodes a TSRequest from DER bytes, failing closed on malformed DER.
@@ -268,88 +298,147 @@ func DecodeTSRequest(data []byte) (*TSRequest, error) {
 //	   password   [2] OCTET STRING
 //	}
 func EncodeCredentials(domain, username, password []byte) []byte {
-	// Encode TSPasswordCreds.
-	var passCreds bytes.Buffer
-	passCreds.Write(encodeContextTag(0, encodeOctetString(domain)))
-	passCreds.Write(encodeContextTag(1, encodeOctetString(username)))
-	passCreds.Write(encodeContextTag(2, encodeOctetString(password)))
-	passCredsSeq := encodeSequence(passCreds.Bytes())
+	passCredsContentLen := contextOctetStringLen(len(domain)) +
+		contextOctetStringLen(len(username)) +
+		contextOctetStringLen(len(password))
+	passCredsSeqLen := 1 + derLengthSize(passCredsContentLen) + passCredsContentLen
+	credsContentLen := contextIntegerLen(1) + contextOctetStringLen(passCredsSeqLen)
 
-	// Encode TSCredentials.
-	var creds bytes.Buffer
-	creds.Write(encodeContextTag(0, encodeInteger(1))) // credType = 1 (password)
-	creds.Write(encodeContextTag(1, encodeOctetString(passCredsSeq)))
+	out := make([]byte, 0, 1+derLengthSize(credsContentLen)+credsContentLen)
+	out = append(out, 0x30) // TSCredentials SEQUENCE
+	out = appendDERLength(out, credsContentLen)
 
-	return encodeSequence(creds.Bytes())
+	// credType [0] INTEGER 1 (password)
+	out = appendContextInteger(out, 0, 1)
+
+	// credentials [1] OCTET STRING wrapping TSPasswordCreds SEQUENCE.
+	out = append(out, 0xA1)
+	octetLen := 1 + derLengthSize(passCredsSeqLen) + passCredsSeqLen
+	out = appendDERLength(out, octetLen)
+	out = append(out, 0x04)
+	out = appendDERLength(out, passCredsSeqLen)
+	out = append(out, 0x30) // TSPasswordCreds SEQUENCE
+	out = appendDERLength(out, passCredsContentLen)
+	out = appendContextOctetString(out, 0, domain)
+	out = appendContextOctetString(out, 1, username)
+	out = appendContextOctetString(out, 2, password)
+	return out
 }
 
 // ASN.1 DER encoding helpers.
 
-func encodeLength(length int) []byte {
-	if length < 128 {
-		return []byte{byte(length)}
+func derLengthSize(length int) int {
+	switch {
+	case length < 128:
+		return 1
+	case length < 256:
+		return 2
+	case length < 65536:
+		return 3
+	case length < 16777216:
+		return 4
+	default:
+		return 5
 	}
-	if length < 256 {
-		return []byte{0x81, byte(length)}
-	}
-	if length < 65536 {
-		return []byte{0x82, byte(length >> 8), byte(length)}
-	}
-	if length < 16777216 {
-		return []byte{0x83, byte(length >> 16), byte(length >> 8), byte(length)}
-	}
-	return []byte{0x84, byte(length >> 24), byte(length >> 16), byte(length >> 8), byte(length)}
 }
 
-func encodeSequence(data []byte) []byte {
-	var buf bytes.Buffer
-	buf.WriteByte(0x30) // SEQUENCE tag
-	buf.Write(encodeLength(len(data)))
-	buf.Write(data)
-	return buf.Bytes()
+func appendDERLength(dst []byte, length int) []byte {
+	switch {
+	case length < 128:
+		return append(dst, byte(length))
+	case length < 256:
+		return append(dst, 0x81, byte(length))
+	case length < 65536:
+		return append(dst, 0x82, byte(length>>8), byte(length))
+	case length < 16777216:
+		return append(dst, 0x83, byte(length>>16), byte(length>>8), byte(length))
+	default:
+		return append(dst, 0x84, byte(length>>24), byte(length>>16), byte(length>>8), byte(length))
+	}
 }
 
-func encodeContextTag(tag int, data []byte) []byte {
-	var buf bytes.Buffer
-	buf.WriteByte(0xA0 | byte(tag)) // Context-specific constructed tag
-	buf.Write(encodeLength(len(data)))
-	buf.Write(data)
-	return buf.Bytes()
-}
-
-func encodeOctetString(data []byte) []byte {
-	var buf bytes.Buffer
-	buf.WriteByte(0x04) // OCTET STRING tag
-	buf.Write(encodeLength(len(data)))
-	buf.Write(data)
-	return buf.Bytes()
-}
-
-func encodeInteger(val int) []byte {
+func minimalIntegerBytes(val int) (tmp [8]byte, start int) {
 	v := int64(val)
-	var tmp [8]byte
 	for i := 7; i >= 0; i-- {
 		tmp[i] = byte(v)
 		v >>= 8
 	}
-	start := 0
 	for start < 7 {
-		if tmp[start] == 0x00 && tmp[start+1]&0x80 == 0 {
-			start++
-			continue
-		}
-		if tmp[start] == 0xFF && tmp[start+1]&0x80 != 0 {
+		if (tmp[start] == 0x00 && tmp[start+1]&0x80 == 0) ||
+			(tmp[start] == 0xFF && tmp[start+1]&0x80 != 0) {
 			start++
 			continue
 		}
 		break
 	}
+	return tmp, start
+}
+
+func derIntegerLen(val int) int {
+	_, start := minimalIntegerBytes(val)
+	return 8 - start
+}
+
+func appendDERInteger(dst []byte, val int) []byte {
+	tmp, start := minimalIntegerBytes(val)
 	content := tmp[start:]
-	out := make([]byte, 2+len(content))
-	out[0] = 0x02 // INTEGER tag
-	out[1] = byte(len(content))
-	copy(out[2:], content)
-	return out
+	dst = append(dst, 0x02, byte(len(content))) // INTEGER tag
+	return append(dst, content...)
+}
+
+func contextIntegerLen(val int) int {
+	intLen := 2 + derIntegerLen(val)
+	return 1 + derLengthSize(intLen) + intLen
+}
+
+func appendContextInteger(dst []byte, tag int, val int) []byte {
+	intLen := 2 + derIntegerLen(val)
+	dst = append(dst, 0xA0|byte(tag))
+	dst = appendDERLength(dst, intLen)
+	return appendDERInteger(dst, val)
+}
+
+func contextOctetStringLen(dataLen int) int {
+	octetLen := 1 + derLengthSize(dataLen) + dataLen
+	return 1 + derLengthSize(octetLen) + octetLen
+}
+
+func appendContextOctetString(dst []byte, tag int, data []byte) []byte {
+	octetLen := 1 + derLengthSize(len(data)) + len(data)
+	dst = append(dst, 0xA0|byte(tag))
+	dst = appendDERLength(dst, octetLen)
+	dst = append(dst, 0x04) // OCTET STRING tag
+	dst = appendDERLength(dst, len(data))
+	return append(dst, data...)
+}
+
+func encodeLength(length int) []byte {
+	return appendDERLength(nil, length)
+}
+
+func encodeSequence(data []byte) []byte {
+	out := make([]byte, 0, 1+derLengthSize(len(data))+len(data))
+	out = append(out, 0x30) // SEQUENCE tag
+	out = appendDERLength(out, len(data))
+	return append(out, data...)
+}
+
+func encodeContextTag(tag int, data []byte) []byte {
+	out := make([]byte, 0, 1+derLengthSize(len(data))+len(data))
+	out = append(out, 0xA0|byte(tag)) // Context-specific constructed tag
+	out = appendDERLength(out, len(data))
+	return append(out, data...)
+}
+
+func encodeOctetString(data []byte) []byte {
+	out := make([]byte, 0, 1+derLengthSize(len(data))+len(data))
+	out = append(out, 0x04) // OCTET STRING tag
+	out = appendDERLength(out, len(data))
+	return append(out, data...)
+}
+
+func encodeInteger(val int) []byte {
+	return appendDERInteger(nil, val)
 }
 
 // DER parsing helpers

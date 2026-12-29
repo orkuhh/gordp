@@ -176,8 +176,11 @@ func NewNTLMv2(domain, user, password string) *NTLMv2 {
 		user:     user,
 		password: password,
 	}
-	n.respKeyNT = ntowfv2(password, user, domain)
-	n.respKeyLM = lmowfv2(password, user, domain)
+	// LMOWFv2 is identical to NTOWFv2 (MS-NLMP 3.3.2); derive once and
+	// keep independent slices so neither key aliases the other.
+	key := ntowfv2(password, user, domain)
+	n.respKeyNT = key
+	n.respKeyLM = slices.Clone(key)
 	return n
 }
 
@@ -215,22 +218,17 @@ func (n *NTLMv2) NegotiateMessage() []byte {
 			FlagNegotiateUnicode |
 			FlagNegotiateVersion)
 
-	var buf bytes.Buffer
-	buf.Write(ntlmSignature)
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(1)) // MessageType
-	_ = binary.Write(&buf, binary.LittleEndian, flags)
+	msg := make([]byte, 0, 40)
+	msg = append(msg, ntlmSignature...)
+	msg = binary.LittleEndian.AppendUint32(msg, 1) // MessageType
+	msg = binary.LittleEndian.AppendUint32(msg, flags)
 	// DomainNameFields (8 bytes - all zeros)
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // DomainNameLen
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // DomainNameMaxLen
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // DomainNameBufferOffset
 	// WorkstationFields (8 bytes - all zeros)
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // WorkstationLen
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // WorkstationMaxLen
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // WorkstationBufferOffset
+	msg = append(msg, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 	// Version (8 bytes)
-	buf.Write([]byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F}) // Windows Vista, NTLMSSP_REVISION_W2K3
+	msg = append(msg, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F) // Windows Vista, NTLMSSP_REVISION_W2K3
 
-	n.negotiateMsg = buf.Bytes()
+	n.negotiateMsg = msg
 	return n.negotiateMsg
 }
 
@@ -341,13 +339,21 @@ func modifyTargetInfo(targetInfo []byte, setMIC bool, channelBindings []byte) []
 		if !hasCBT {
 			return targetInfo
 		}
-		var buf bytes.Buffer
+		size := 4 // MsvAvEOL
 		if setMIC {
-			writeAVPairFlags(&buf, avFlagMICProvided)
+			size += 8
 		}
-		writeAVPairChannelBindings(&buf, channelBindings)
-		writeAVPairEOL(&buf)
-		return buf.Bytes()
+		if hasCBT {
+			size += 20
+		}
+		out := make([]byte, 0, size)
+		if setMIC {
+			out = appendAVPairFlags(out, avFlagMICProvided)
+		}
+		if hasCBT {
+			out = appendAVPairChannelBindings(out, channelBindings)
+		}
+		return appendAVPairEOL(out)
 	}
 
 	// Find MsvAvFlags, MsvAvChannelBindings, and MsvAvEOL positions.
@@ -378,45 +384,75 @@ func modifyTargetInfo(targetInfo []byte, setMIC bool, channelBindings []byte) []
 	}
 
 	if eolOffset < 0 {
-		result := slices.Clone(targetInfo[:offset])
-		if setMIC && flagsOffset >= 0 {
-			existing := binary.LittleEndian.Uint32(result[flagsOffset+4:])
-			binary.LittleEndian.PutUint32(result[flagsOffset+4:], existing|avFlagMICProvided)
-		}
-		if hasCBT && cbOffset >= 0 {
-			copy(result[cbOffset+4:cbOffset+20], channelBindings)
-		}
-		var buf bytes.Buffer
-		buf.Write(result)
+		extra := 4 // MsvAvEOL
 		if setMIC && flagsOffset < 0 {
-			writeAVPairFlags(&buf, avFlagMICProvided)
+			extra += 8
 		}
 		if hasCBT && cbOffset < 0 {
-			writeAVPairChannelBindings(&buf, channelBindings)
+			extra += 20
 		}
-		writeAVPairEOL(&buf)
-		return buf.Bytes()
+		out := make([]byte, 0, offset+extra)
+		out = append(out, targetInfo[:offset]...)
+		if setMIC && flagsOffset >= 0 {
+			existing := binary.LittleEndian.Uint32(out[flagsOffset+4:])
+			binary.LittleEndian.PutUint32(out[flagsOffset+4:], existing|avFlagMICProvided)
+		}
+		if hasCBT && cbOffset >= 0 {
+			copy(out[cbOffset+4:cbOffset+20], channelBindings)
+		}
+		if setMIC && flagsOffset < 0 {
+			out = appendAVPairFlags(out, avFlagMICProvided)
+		}
+		if hasCBT && cbOffset < 0 {
+			out = appendAVPairChannelBindings(out, channelBindings)
+		}
+		return appendAVPairEOL(out)
 	}
 
-	prefix := slices.Clone(targetInfo[:eolOffset])
-	if setMIC && flagsOffset >= 0 {
-		existing := binary.LittleEndian.Uint32(prefix[flagsOffset+4:])
-		binary.LittleEndian.PutUint32(prefix[flagsOffset+4:], existing|avFlagMICProvided)
-	}
-	if hasCBT && cbOffset >= 0 {
-		copy(prefix[cbOffset+4:cbOffset+20], channelBindings)
-	}
-
-	var buf bytes.Buffer
-	buf.Write(prefix)
+	extra := 0
 	if setMIC && flagsOffset < 0 {
-		writeAVPairFlags(&buf, avFlagMICProvided)
+		extra += 8
 	}
 	if hasCBT && cbOffset < 0 {
-		writeAVPairChannelBindings(&buf, channelBindings)
+		extra += 20
 	}
-	buf.Write(targetInfo[eolOffset:])
-	return buf.Bytes()
+	out := make([]byte, 0, len(targetInfo)+extra)
+	out = append(out, targetInfo[:eolOffset]...)
+	if setMIC && flagsOffset >= 0 {
+		existing := binary.LittleEndian.Uint32(out[flagsOffset+4:])
+		binary.LittleEndian.PutUint32(out[flagsOffset+4:], existing|avFlagMICProvided)
+	}
+	if hasCBT && cbOffset >= 0 {
+		copy(out[cbOffset+4:cbOffset+20], channelBindings)
+	}
+	if setMIC && flagsOffset < 0 {
+		out = appendAVPairFlags(out, avFlagMICProvided)
+	}
+	if hasCBT && cbOffset < 0 {
+		out = appendAVPairChannelBindings(out, channelBindings)
+	}
+	out = append(out, targetInfo[eolOffset:]...)
+	return out
+}
+
+func appendAVPairFlags(dst []byte, flags uint32) []byte {
+	var pair [8]byte
+	binary.LittleEndian.PutUint16(pair[0:2], uint16(AVPairFlags))
+	binary.LittleEndian.PutUint16(pair[2:4], 4)
+	binary.LittleEndian.PutUint32(pair[4:8], flags)
+	return append(dst, pair[:]...)
+}
+
+func appendAVPairChannelBindings(dst []byte, cbt []byte) []byte {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint16(hdr[0:2], uint16(AVPairChannelBindings))
+	binary.LittleEndian.PutUint16(hdr[2:4], 16)
+	dst = append(dst, hdr[:]...)
+	return append(dst, cbt...)
+}
+
+func appendAVPairEOL(dst []byte) []byte {
+	return append(dst, 0x00, 0x00, 0x00, 0x00)
 }
 
 func writeAVPairFlags(buf *bytes.Buffer, flags uint32) {
@@ -497,7 +533,14 @@ func (n *NTLMv2) AuthenticateMessage(challengeData []byte) ([]byte, *Security, e
 	rc.XORKeyStream(encryptedRandomSessionKey, exportedSessionKey)
 
 	// Build authenticate message.
-	domain, user, _ := n.EncodedCredentials()
+	var domain, user []byte
+	if n.enableUnicode {
+		domain = unicodeEncode(n.domain)
+		user = unicodeEncode(n.user)
+	} else {
+		domain = []byte(n.domain)
+		user = []byte(n.user)
+	}
 	var workstation []byte
 	if n.workstation != "" {
 		if n.enableUnicode {
@@ -563,16 +606,16 @@ func (n *NTLMv2) GetAuthenticateMessage(challengeData []byte) ([]byte, *Security
 }
 
 func (n *NTLMv2) computeResponseV2(serverChallenge, clientChallenge, timestamp, targetInfo []byte) ([]byte, []byte, []byte) {
-	// Build temp.
-	var temp bytes.Buffer
-	temp.Write([]byte{0x01, 0x01})                         // RespType, HiRespType
-	temp.Write([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00}) // Reserved
-	temp.Write(timestamp)                                  // TimeStamp
-	temp.Write(clientChallenge)                            // ClientChallenge
-	temp.Write([]byte{0x00, 0x00, 0x00, 0x00})             // Reserved
-	temp.Write(targetInfo)                                 // AvPairs
-	temp.Write([]byte{0x00, 0x00, 0x00, 0x00})             // Reserved
-	tempBytes := temp.Bytes()
+	// Build temp in one pre-sized allocation.
+	tempLen := 2 + 6 + len(timestamp) + len(clientChallenge) + 4 + len(targetInfo) + 4
+	tempBytes := make([]byte, 0, tempLen)
+	tempBytes = append(tempBytes, 0x01, 0x01)                         // RespType, HiRespType
+	tempBytes = append(tempBytes, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) // Reserved
+	tempBytes = append(tempBytes, timestamp...)                       // TimeStamp
+	tempBytes = append(tempBytes, clientChallenge...)                 // ClientChallenge
+	tempBytes = append(tempBytes, 0x00, 0x00, 0x00, 0x00)             // Reserved
+	tempBytes = append(tempBytes, targetInfo...)                      // AvPairs
+	tempBytes = append(tempBytes, 0x00, 0x00, 0x00, 0x00)             // Reserved
 
 	// NTProofStr = HMAC_MD5(ResponseKeyNT, ServerChallenge || temp)
 	ntH := hmac.New(md5.New, n.respKeyNT)
@@ -609,42 +652,48 @@ func (n *NTLMv2) buildAuthenticateMessage(flags uint32, domain, user, workstatio
 	}
 
 	// Fixed header size including 8-byte Version and 16-byte MIC.
-	const payloadOffset = uint32(88)
+	const headerSize = 88
+	const payloadOffset = uint32(headerSize)
 
-	var buf bytes.Buffer
-	buf.Write(ntlmSignature)
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(3)) // MessageType
+	totalLen := headerSize
+	for _, f := range fields {
+		totalLen += len(f)
+	}
+	buf := make([]byte, 0, totalLen)
+	buf = append(buf, ntlmSignature...)
+	buf = binary.LittleEndian.AppendUint32(buf, 3) // MessageType
 
+	le := binary.LittleEndian
 	currentOffset := payloadOffset
 	for _, f := range fields {
 		fieldLen := uint16(len(f)) // #nosec G115 -- checked <= math.MaxUint16 above
-		_ = binary.Write(&buf, binary.LittleEndian, fieldLen)
-		_ = binary.Write(&buf, binary.LittleEndian, fieldLen)
-		_ = binary.Write(&buf, binary.LittleEndian, currentOffset)
+		buf = le.AppendUint16(buf, fieldLen)
+		buf = le.AppendUint16(buf, fieldLen)
+		buf = le.AppendUint32(buf, currentOffset)
 		currentOffset += uint32(fieldLen)
 	}
 
 	// NegotiateFlags
-	_ = binary.Write(&buf, binary.LittleEndian, flags)
+	buf = le.AppendUint32(buf, flags)
 
 	// Version (8 bytes): per MS-NLMP 2.2.1.3, zeroed unless NEGOTIATE_VERSION is set.
 	if flags&uint32(FlagNegotiateVersion) != 0 {
-		buf.Write([]byte{0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F})
+		buf = append(buf, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F)
 	} else {
 		var zeroVersion [8]byte
-		buf.Write(zeroVersion[:])
+		buf = append(buf, zeroVersion[:]...)
 	}
 
 	// MIC (16 bytes - zeroed for now, filled in later if needed)
 	var zeroMIC [16]byte
-	buf.Write(zeroMIC[:])
+	buf = append(buf, zeroMIC[:]...)
 
 	// Payload
 	for _, f := range fields {
-		buf.Write(f)
+		buf = append(buf, f...)
 	}
 
-	return buf.Bytes(), nil
+	return buf, nil
 }
 
 func (n *NTLMv2) computeMIC(exportedSessionKey, authMsg []byte) []byte {
@@ -793,10 +842,14 @@ func (s *Security) GssDecrypt(data []byte) []byte {
 // Helper functions.
 
 func unicodeEncode(s string) []byte {
-	runes := utf16.Encode([]rune(s))
-	result := make([]byte, len(runes)*2)
-	for i, r := range runes {
-		binary.LittleEndian.PutUint16(result[i*2:], r)
+	result := make([]byte, 0, len(s)*2)
+	for _, r := range s {
+		if r <= 0xFFFF {
+			result = append(result, byte(r), byte(r>>8))
+			continue
+		}
+		r1, r2 := utf16.EncodeRune(r)
+		result = append(result, byte(r1), byte(r1>>8), byte(r2), byte(r2>>8))
 	}
 	return result
 }
@@ -814,6 +867,15 @@ func lmowfv2(password, user, domain string) []byte {
 }
 
 func deriveKey(sessionKey []byte, magic string) []byte {
+	if len(sessionKey)+len(magic) <= 128 {
+		var buf [128]byte
+		n := copy(buf[:], sessionKey)
+		n += copy(buf[n:], magic)
+		sum := md5.Sum(buf[:n]) // #nosec G401 -- MD5 is required by NTLMv2 authentication protocol
+		out := make([]byte, md5.Size)
+		copy(out, sum[:])
+		return out
+	}
 	h := md5.New() // #nosec G401 -- MD5 is required by NTLMv2 authentication protocol
 	h.Write(sessionKey)
 	_, _ = io.WriteString(h, magic)

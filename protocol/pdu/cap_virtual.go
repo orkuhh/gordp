@@ -30,11 +30,7 @@ func NewVirtualChannelCapabilitySet() CapabilitySet {
 
 // Serialize encodes the capability set to wire format.
 func (s *VirtualChannelCapabilitySet) Serialize() []byte {
-	var out [8]byte
-	le := binary.LittleEndian
-	le.PutUint32(out[0:4], s.Flags)
-	le.PutUint32(out[4:8], s.VCChunkSize)
-	return out[:]
+	return appendVirtualChannelCapabilityPayload(nil, s)
 }
 
 // Deserialize decodes the VirtualChannelCapabilitySet (4-byte flags plus
