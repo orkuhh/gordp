@@ -155,6 +155,187 @@ func uiLike(n int, seed int64) []byte {
 	return out[:n]
 }
 
+// matchPacket returns a packet with a single match, with no literals.
+func matchPacket(big bool, offset, length int) []byte {
+	w := &bitWriter{}
+	putMatch(w, big, offset, length)
+	return w.flush()
+}
+
+func putMatch(w *bitWriter, big bool, offset, length int) {
+	putMatchOffset(w, big, offset)
+	putMatchLength(w, length)
+}
+
+func putMatchOffset(w *bitWriter, big bool, o int) {
+	if big {
+		switch {
+		case o < 64:
+			w.put(0b11111, 5)
+			w.put(uint32(o), 6)
+		case o < 320:
+			w.put(0b11110, 5)
+			w.put(uint32(o-64), 8)
+		case o < 2368:
+			w.put(0b1110, 4)
+			w.put(uint32(o-320), 11)
+		default:
+			w.put(0b110, 3)
+			w.put(uint32(o-2368), 16)
+		}
+		return
+	}
+	switch {
+	case o < 64:
+		w.put(0b1111, 4)
+		w.put(uint32(o), 6)
+	case o < 320:
+		w.put(0b1110, 4)
+		w.put(uint32(o-64), 8)
+	default:
+		w.put(0b110, 3)
+		w.put(uint32(o-320), 13)
+	}
+}
+
+func putMatchLength(w *bitWriter, n int) {
+	if n == 3 {
+		w.put(0, 1)
+		return
+	}
+	k := 0
+	for 1<<(k+2) <= n {
+		k++
+	}
+	for range k {
+		w.put(1, 1)
+	}
+	w.put(0, 1)
+	w.put(uint32(n-1<<(k+1)), uint(k+1))
+}
+
+func putLiteral(w *bitWriter, c byte) {
+	if c < 0x80 {
+		w.put(uint32(c), 8)
+		return
+	}
+	w.put(0b10, 2)
+	w.put(uint32(c&0x7f), 7)
+}
+
+func testHistory(n int, seed int64) []byte {
+	h := make([]byte, n)
+	rand.New(rand.NewSource(seed)).Read(h)
+	return h
+}
+
+// checkParity decompresses packet with both decompressors from identical
+// history state and checks that the results and final history match.
+func checkParity(t *testing.T, name string, big bool, hist []byte, pos int, packet []byte) {
+	t.Helper()
+	var got Decompressor
+	got.setType(big)
+	copy(got.history, hist)
+	got.pos = pos
+	var ref refDecompressor
+	ref.setType(big)
+	copy(ref.history, hist)
+	ref.pos = pos
+	flags := byte(Compressed)
+	if big {
+		flags |= Type64K
+	} else {
+		flags |= Type8K
+	}
+	x, e1 := got.Decompress(packet, flags)
+	y, e2 := ref.Decompress(packet, flags)
+	if (e1 == nil) != (e2 == nil) || !bytes.Equal(x, y) {
+		t.Fatalf("%s: differ: %v vs %v", name, e1, e2)
+	}
+	if e1 != nil {
+		return
+	}
+	if got.pos != ref.pos {
+		t.Fatalf("%s: pos %d != %d", name, got.pos, ref.pos)
+	}
+	if !bytes.Equal(got.history, ref.history) {
+		t.Fatalf("%s: history differs", name)
+	}
+}
+
+func BenchmarkMPPC_WrapSrc60K(b *testing.B) {
+	enc := matchPacket(true, 65535, 60000)
+	var d Decompressor
+	d.setType(true)
+	for i := range d.history {
+		d.history[i] = byte(i)
+	}
+	if got, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil || len(got) != 60000 {
+		b.Fatalf("roundtrip: len %d, %v", len(got), err)
+	}
+	b.SetBytes(60000)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMPPC_Dist1Long(b *testing.B) {
+	w := &bitWriter{}
+	putLiteral(w, 'A')
+	putMatch(w, true, 1, 60000)
+	enc := w.flush()
+	var d Decompressor
+	if got, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil || len(got) != 60001 {
+		b.Fatalf("roundtrip: len %d, %v", len(got), err)
+	}
+	b.SetBytes(60000)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMPPC_WrapOverlap60K(b *testing.B) {
+	enc := matchPacket(true, 4095, 60000)
+	var d Decompressor
+	d.setType(true)
+	for i := range d.history {
+		d.history[i] = byte(i)
+	}
+	if got, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil || len(got) != 60000 {
+		b.Fatalf("roundtrip: len %d, %v", len(got), err)
+	}
+	b.SetBytes(60000)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMPPC_Small64B(b *testing.B) {
+	src := uiLike(64, 5)
+	enc := encode64K(src)
+	var d Decompressor
+	got, err := d.Decompress(enc, Compressed|AtFront|Type64K)
+	if err != nil || !bytes.Equal(got, src) {
+		b.Fatalf("roundtrip: %v %v", err, bytes.Equal(got, src))
+	}
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.Decompress(enc, Compressed|AtFront|Type64K); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkMPPCVector(b *testing.B) {
 	var d Decompressor
 	b.SetBytes(int64(len(rdp5Uncompressed)))
