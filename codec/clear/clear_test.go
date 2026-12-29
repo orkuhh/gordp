@@ -3,6 +3,7 @@ package clear
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math/rand/v2"
 	"testing"
 )
@@ -513,6 +514,577 @@ func TestNoPanic(t *testing.T) {
 		}
 		shared.seqNumber = 0
 		try(shared, src, 1+rng.IntN(64), 1+rng.IntN(64))
+	}
+}
+
+func bgrPx(b, g, r byte) uint32 {
+	return uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
+}
+
+func testBandHeader(xStart, xEnd, yStart, yEnd int, bgB, bgG, bgR byte) []byte {
+	b := binary.LittleEndian.AppendUint16(nil, uint16(xStart))
+	b = binary.LittleEndian.AppendUint16(b, uint16(xEnd))
+	b = binary.LittleEndian.AppendUint16(b, uint16(yStart))
+	b = binary.LittleEndian.AppendUint16(b, uint16(yEnd))
+	return append(b, bgB, bgG, bgR)
+}
+
+func testBand(xStart, xEnd, yStart, yEnd int, bgB, bgG, bgR byte, cols ...[]byte) []byte {
+	b := testBandHeader(xStart, xEnd, yStart, yEnd, bgB, bgG, bgR)
+	for _, col := range cols {
+		b = append(b, col...)
+	}
+	return b
+}
+
+func testShortMiss(yOn int, pixels ...byte) []byte {
+	hdr := uint16(yOn) | uint16(yOn+len(pixels)/3)<<8
+	b := binary.LittleEndian.AppendUint16(nil, hdr)
+	return append(b, pixels...)
+}
+
+func testShortHit(index, yOn int) []byte {
+	b := binary.LittleEndian.AppendUint16(nil, uint16(0x4000|index))
+	return append(b, byte(yOn))
+}
+
+func testVBarHit(index int) []byte {
+	return binary.LittleEndian.AppendUint16(nil, uint16(0x8000|index))
+}
+
+func decodeTestBands(t *testing.T, d *Decoder, flags, seq byte, w, h int, band []byte) []byte {
+	t.Helper()
+	img := newImage(w, h, 0)
+	if err := d.Decode(composition(flags, seq, nil, band, nil), w, h, img, w*4); err != nil {
+		t.Fatalf("decode bands (flags %#x, seq %d): %v", flags, seq, err)
+	}
+	return img
+}
+
+func checkTestColumn(t *testing.T, img []byte, stride, x int, want [][4]byte) {
+	t.Helper()
+	for y, w := range want {
+		if got := pixelAt(img, stride, x, y); got != w {
+			t.Errorf("pixel %d,%d = %x, want %x", x, y, got, w)
+		}
+	}
+}
+
+// TestLazyVBarPageAllocation checks that NewDecoder touches no V-bar storage
+// and that one small bands update allocates only the pages it writes.
+func TestLazyVBarPageAllocation(t *testing.T) {
+	d := NewDecoder()
+	for i, p := range d.vBars {
+		if p != nil {
+			t.Fatalf("vBars page %d eagerly allocated", i)
+		}
+	}
+	for i, p := range d.shortVBars {
+		if p != nil {
+			t.Fatalf("shortVBars page %d eagerly allocated", i)
+		}
+	}
+
+	const w, h = 1, 3
+	band := testBand(0, 0, 0, 2, 0x10, 0x20, 0x30,
+		testShortMiss(0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09))
+	img := decodeTestBands(t, d, 0, 0, w, h, band)
+	checkTestColumn(t, img, w*4, 0, [][4]byte{
+		{0x03, 0x02, 0x01, 0xFF},
+		{0x06, 0x05, 0x04, 0xFF},
+		{0x09, 0x08, 0x07, 0xFF},
+	})
+	for i, p := range d.vBars {
+		if (i == 0) != (p != nil) {
+			t.Errorf("vBars page %d allocated = %v", i, p != nil)
+		}
+	}
+	for i, p := range d.shortVBars {
+		if (i == 0) != (p != nil) {
+			t.Errorf("shortVBars page %d allocated = %v", i, p != nil)
+		}
+	}
+	if d.vBarCursor != 1 || d.shortCursor != 1 {
+		t.Fatalf("cursors = %d, %d; want 1, 1", d.vBarCursor, d.shortCursor)
+	}
+	vSlot := &d.vBars[0][0]
+	if vSlot.count != 3 || vSlot.size != 3 {
+		t.Errorf("vBar slot count, size = %d, %d; want 3, 3", vSlot.count, vSlot.size)
+	}
+	for y, want := range []uint32{bgrPx(1, 2, 3), bgrPx(4, 5, 6), bgrPx(7, 8, 9)} {
+		if vSlot.rgba[y] != want {
+			t.Errorf("vBar slot pixel %d = %#x, want %#x", y, vSlot.rgba[y], want)
+		}
+	}
+	sSlot := &d.shortVBars[0][0]
+	if sSlot.count != 3 || sSlot.size != 3 {
+		t.Errorf("short slot count, size = %d, %d; want 3, 3", sSlot.count, sSlot.size)
+	}
+	for y, want := range []uint32{bgrPx(1, 2, 3), bgrPx(4, 5, 6), bgrPx(7, 8, 9)} {
+		if sSlot.rgba[y] != want {
+			t.Errorf("short slot pixel %d = %#x, want %#x", y, sSlot.rgba[y], want)
+		}
+	}
+}
+
+// TestVBarPagesBoundaryAndWrap crosses page index 255 -> 256 and the
+// 32767 -> 0 ring wraparound, then reads both slots back through cache hits.
+func TestVBarPagesBoundaryAndWrap(t *testing.T) {
+	const w, h = 2, 3
+	c0 := []byte{0x11, 0x22, 0x33, 0x11, 0x22, 0x33, 0x11, 0x22, 0x33}
+	c1 := []byte{0x44, 0x55, 0x66, 0x44, 0x55, 0x66, 0x44, 0x55, 0x66}
+	c0px := [][4]byte{{0x33, 0x22, 0x11, 0xFF}, {0x33, 0x22, 0x11, 0xFF}, {0x33, 0x22, 0x11, 0xFF}}
+	c1px := [][4]byte{{0x66, 0x55, 0x44, 0xFF}, {0x66, 0x55, 0x44, 0xFF}, {0x66, 0x55, 0x44, 0xFF}}
+
+	t.Run("255 to 256", func(t *testing.T) {
+		d := NewDecoder()
+		d.vBarCursor = 255
+		band := testBand(0, 1, 0, 2, 0, 0, 0, testShortMiss(0, c0...), testShortMiss(0, c1...))
+		img := decodeTestBands(t, d, 0, 0, w, h, band)
+		checkTestColumn(t, img, w*4, 0, c0px)
+		checkTestColumn(t, img, w*4, 1, c1px)
+		if d.vBars[0] == nil || d.vBars[1] == nil || d.vBars[2] != nil {
+			t.Fatalf("pages 0,1,2 allocated = %v,%v,%v; want true,true,false",
+				d.vBars[0] != nil, d.vBars[1] != nil, d.vBars[2] != nil)
+		}
+		if d.vBarCursor != 257 {
+			t.Fatalf("vBarCursor = %d, want 257", d.vBarCursor)
+		}
+		if got := d.vBars[0][255].rgba[0]; got != bgrPx(0x11, 0x22, 0x33) {
+			t.Errorf("slot 255 = %#x", got)
+		}
+		if got := d.vBars[1][0].rgba[0]; got != bgrPx(0x44, 0x55, 0x66) {
+			t.Errorf("slot 256 = %#x", got)
+		}
+
+		hit := testBand(0, 1, 0, 2, 0x99, 0x88, 0x77, testVBarHit(255), testVBarHit(256))
+		img = decodeTestBands(t, d, 0, 1, w, h, hit)
+		checkTestColumn(t, img, w*4, 0, c0px)
+		checkTestColumn(t, img, w*4, 1, c1px)
+	})
+
+	t.Run("32767 to 0", func(t *testing.T) {
+		c2 := []byte{0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73}
+		c3 := []byte{0x81, 0x82, 0x83, 0x81, 0x82, 0x83, 0x81, 0x82, 0x83}
+		c2px := [][4]byte{{0x73, 0x72, 0x71, 0xFF}, {0x73, 0x72, 0x71, 0xFF}, {0x73, 0x72, 0x71, 0xFF}}
+		c3px := [][4]byte{{0x83, 0x82, 0x81, 0xFF}, {0x83, 0x82, 0x81, 0xFF}, {0x83, 0x82, 0x81, 0xFF}}
+		d := NewDecoder()
+		d.vBarCursor = vBarStorageSize - 1
+		band := testBand(0, 1, 0, 2, 0, 0, 0, testShortMiss(0, c2...), testShortMiss(0, c3...))
+		img := decodeTestBands(t, d, 0, 0, w, h, band)
+		checkTestColumn(t, img, w*4, 0, c2px)
+		checkTestColumn(t, img, w*4, 1, c3px)
+		if d.vBarCursor != 1 {
+			t.Fatalf("vBarCursor = %d, want 1", d.vBarCursor)
+		}
+		if d.vBars[vBarPageCount-1] == nil || d.vBars[0] == nil {
+			t.Fatal("wraparound pages not allocated")
+		}
+		for i := 1; i < vBarPageCount-1; i++ {
+			if d.vBars[i] != nil {
+				t.Errorf("vBars page %d unexpectedly allocated", i)
+			}
+		}
+		if got := d.vBars[vBarPageCount-1][vBarPageSize-1].rgba[0]; got != bgrPx(0x71, 0x72, 0x73) {
+			t.Errorf("slot 32767 = %#x", got)
+		}
+		if got := d.vBars[0][0].rgba[0]; got != bgrPx(0x81, 0x82, 0x83) {
+			t.Errorf("slot 0 = %#x", got)
+		}
+
+		hit := testBand(0, 1, 0, 2, 0x99, 0x88, 0x77, testVBarHit(vBarStorageSize-1), testVBarHit(0))
+		img = decodeTestBands(t, d, 0, 1, w, h, hit)
+		checkTestColumn(t, img, w*4, 0, c2px)
+		checkTestColumn(t, img, w*4, 1, c3px)
+	})
+}
+
+// TestShortVBarPagesBoundaryAndWrap crosses the short V-bar ring 16383 -> 0
+// boundary and reads the slots back through short V-bar cache hits.
+func TestShortVBarPagesBoundaryAndWrap(t *testing.T) {
+	const w, h = 2, 3
+	c0 := []byte{0x11, 0x22, 0x33, 0x11, 0x22, 0x33, 0x11, 0x22, 0x33}
+	c1 := []byte{0x44, 0x55, 0x66, 0x44, 0x55, 0x66, 0x44, 0x55, 0x66}
+	c0px := [][4]byte{{0x33, 0x22, 0x11, 0xFF}, {0x33, 0x22, 0x11, 0xFF}, {0x33, 0x22, 0x11, 0xFF}}
+	c1px := [][4]byte{{0x66, 0x55, 0x44, 0xFF}, {0x66, 0x55, 0x44, 0xFF}, {0x66, 0x55, 0x44, 0xFF}}
+
+	d := NewDecoder()
+	d.shortCursor = shortVBarSize - 1
+	band := testBand(0, 1, 0, 2, 0, 0, 0, testShortMiss(0, c0...), testShortMiss(0, c1...))
+	img := decodeTestBands(t, d, 0, 0, w, h, band)
+	checkTestColumn(t, img, w*4, 0, c0px)
+	checkTestColumn(t, img, w*4, 1, c1px)
+	if d.shortCursor != 1 || d.vBarCursor != 2 {
+		t.Fatalf("cursors = %d, %d; want 1, 2", d.shortCursor, d.vBarCursor)
+	}
+	if d.shortVBars[shortVBarPageCount-1] == nil || d.shortVBars[0] == nil {
+		t.Fatal("short wraparound pages not allocated")
+	}
+	for i := 1; i < shortVBarPageCount-1; i++ {
+		if d.shortVBars[i] != nil {
+			t.Errorf("shortVBars page %d unexpectedly allocated", i)
+		}
+	}
+	if got := d.shortVBars[shortVBarPageCount-1][vBarPageSize-1].rgba[0]; got != bgrPx(0x11, 0x22, 0x33) {
+		t.Errorf("short slot 16383 = %#x", got)
+	}
+	if got := d.shortVBars[0][0].rgba[0]; got != bgrPx(0x44, 0x55, 0x66) {
+		t.Errorf("short slot 0 = %#x", got)
+	}
+
+	hit := testBand(0, 1, 0, 2, 0xEE, 0xEE, 0xEE, testShortHit(shortVBarSize-1, 0), testShortHit(0, 0))
+	img = decodeTestBands(t, d, 0, 1, w, h, hit)
+	checkTestColumn(t, img, w*4, 0, c0px)
+	checkTestColumn(t, img, w*4, 1, c1px)
+	if d.shortCursor != 1 || d.vBarCursor != 4 {
+		t.Fatalf("cursors after hits = %d, %d; want 1, 4", d.shortCursor, d.vBarCursor)
+	}
+}
+
+// TestUnallocatedVBarPagesTreatedAsEmpty checks lookups in never-written
+// pages against the zero-initialized V-bar slot semantics.
+func TestUnallocatedVBarPagesTreatedAsEmpty(t *testing.T) {
+	const w, h = 1, 3
+	black := [4]byte{0, 0, 0, 0xFF}
+
+	t.Run("vbar hit is opaque black", func(t *testing.T) {
+		d := NewDecoder()
+		const idx = 300
+		img := decodeTestBands(t, d, 0, 0, w, h,
+			testBand(0, 0, 0, 2, 0x10, 0x20, 0x30, testVBarHit(idx)))
+		checkTestColumn(t, img, w*4, 0, [][4]byte{black, black, black})
+		if d.vBars[idx>>vBarPageShift] == nil {
+			t.Fatal("hit page was not allocated for the zero-slot black fill")
+		}
+		if d.vBars[0] != nil {
+			t.Error("untouched vBars page 0 was allocated")
+		}
+		slot := &d.vBars[idx>>vBarPageShift][idx&vBarPageMask]
+		if slot.count != h || slot.size != h {
+			t.Errorf("slot count, size = %d, %d; want %d, %d", slot.count, slot.size, h, h)
+		}
+	})
+
+	t.Run("short hit reads empty slot without allocating page", func(t *testing.T) {
+		d := NewDecoder()
+		const idx = 5000
+		img := decodeTestBands(t, d, 0, 0, w, h,
+			testBand(0, 0, 0, 2, 0x10, 0x20, 0x30, testShortHit(idx, 1)))
+		bg := [4]byte{0x30, 0x20, 0x10, 0xFF}
+		checkTestColumn(t, img, w*4, 0, [][4]byte{bg, bg, bg})
+		if d.shortVBars[idx>>vBarPageShift] != nil {
+			t.Fatal("read-only short V-bar hit allocated a page")
+		}
+		if d.vBars[1] != nil {
+			t.Fatal("unexpected vBars page allocation")
+		}
+		if d.shortCursor != 0 || d.vBarCursor != 1 {
+			t.Fatalf("cursors = %d, %d; want 0, 1", d.shortCursor, d.vBarCursor)
+		}
+		if d.vBars[0] == nil {
+			t.Fatal("vBar update page not allocated")
+		}
+		slot := &d.vBars[0][0]
+		if slot.count != h || slot.size != h {
+			t.Errorf("slot count, size = %d, %d; want %d, %d", slot.count, slot.size, h, h)
+		}
+		for y := range h {
+			if got := slot.rgba[y]; got != bgrPx(0x10, 0x20, 0x30) {
+				t.Errorf("slot pixel %d = %#x", y, got)
+			}
+		}
+	})
+}
+
+// TestCacheResetSparseAndFullPages checks cache-reset cursor rewinds after
+// sparse page writes and after a full ring wraps all pages, preserving
+// already-cached slots without reallocating pages.
+func TestCacheResetSparseAndFullPages(t *testing.T) {
+	const w, h = 1, 1
+	cA := []byte{0x11, 0x22, 0x33}
+	cB := []byte{0x44, 0x55, 0x66}
+	cC := []byte{0x77, 0x88, 0x99}
+	cD := []byte{0xAA, 0xBB, 0xCC}
+	px := func(c []byte) uint32 { return bgrPx(c[0], c[1], c[2]) }
+
+	t.Run("sparse pages", func(t *testing.T) {
+		d := NewDecoder()
+		d.vBarCursor = 255
+		d.shortCursor = 255
+		decodeTestBands(t, d, 0, 0, w, h,
+			testBand(0, 0, 0, 0, 0, 0, 0, testShortMiss(0, cA...)))
+		d.vBarCursor = vBarStorageSize - 1
+		d.shortCursor = shortVBarSize - 1
+		decodeTestBands(t, d, 0, 1, w, h,
+			testBand(0, 0, 0, 0, 0, 0, 0, testShortMiss(0, cB...)))
+		// Both cursors wrapped to 0 naturally; C writes slot 0.
+		decodeTestBands(t, d, 0, 2, w, h,
+			testBand(0, 0, 0, 0, 0, 0, 0, testShortMiss(0, cC...)))
+		if d.vBarCursor != 1 || d.shortCursor != 1 {
+			t.Fatalf("cursors = %d, %d; want 1, 1", d.vBarCursor, d.shortCursor)
+		}
+		vPage0, vPageLast := d.vBars[0], d.vBars[vBarPageCount-1]
+		sPage0, sPageLast := d.shortVBars[0], d.shortVBars[shortVBarPageCount-1]
+		if vPage0 == nil || vPageLast == nil || sPage0 == nil || sPageLast == nil {
+			t.Fatal("sparse boundary pages not allocated")
+		}
+		for i := 1; i < vBarPageCount-1; i++ {
+			if d.vBars[i] != nil {
+				t.Fatalf("vBars page %d unexpectedly allocated", i)
+			}
+		}
+		for i := 1; i < shortVBarPageCount-1; i++ {
+			if d.shortVBars[i] != nil {
+				t.Fatalf("shortVBars page %d unexpectedly allocated", i)
+			}
+		}
+		if got := d.vBars[0][0].rgba[0]; got != px(cC) {
+			t.Fatalf("slot 0 before reset = %#x, want %#x", got, px(cC))
+		}
+
+		// Cache reset rewinds cursors from 1 to 0; D overwrites slot 0.
+		decodeTestBands(t, d, flagCacheReset, 3, w, h,
+			testBand(0, 0, 0, 0, 0, 0, 0, testShortMiss(0, cD...)))
+		if d.vBarCursor != 1 || d.shortCursor != 1 {
+			t.Fatalf("cursors after reset = %d, %d; want 1, 1", d.vBarCursor, d.shortCursor)
+		}
+		if d.vBars[0] != vPage0 || d.vBars[vBarPageCount-1] != vPageLast ||
+			d.shortVBars[0] != sPage0 || d.shortVBars[shortVBarPageCount-1] != sPageLast {
+			t.Fatal("cache reset reallocated existing pages")
+		}
+		for i := 1; i < vBarPageCount-1; i++ {
+			if d.vBars[i] != nil {
+				t.Fatalf("vBars page %d allocated after reset", i)
+			}
+		}
+		for i := 1; i < shortVBarPageCount-1; i++ {
+			if d.shortVBars[i] != nil {
+				t.Fatalf("shortVBars page %d allocated after reset", i)
+			}
+		}
+		if got := d.vBars[0][255].rgba[0]; got != px(cA) {
+			t.Errorf("slot 255 after reset = %#x, want %#x", got, px(cA))
+		}
+		if got := d.vBars[vBarPageCount-1][255].rgba[0]; got != px(cB) {
+			t.Errorf("slot 32767 after reset = %#x, want %#x", got, px(cB))
+		}
+		if got := d.vBars[0][0].rgba[0]; got != px(cD) {
+			t.Errorf("slot 0 after reset = %#x, want %#x", got, px(cD))
+		}
+		if got := d.shortVBars[0][255].rgba[0]; got != px(cA) {
+			t.Errorf("short slot 255 after reset = %#x, want %#x", got, px(cA))
+		}
+		if got := d.shortVBars[shortVBarPageCount-1][255].rgba[0]; got != px(cB) {
+			t.Errorf("short slot 16383 after reset = %#x, want %#x", got, px(cB))
+		}
+		if got := d.shortVBars[0][0].rgba[0]; got != px(cD) {
+			t.Errorf("short slot 0 after reset = %#x, want %#x", got, px(cD))
+		}
+	})
+
+	t.Run("full pages", func(t *testing.T) {
+		const width = vBarStorageSize
+		band := make([]byte, 0, 11+width*5)
+		band = append(band, testBandHeader(0, width-1, 0, 0, 0, 0, 0)...)
+		for i := range width {
+			// SHORT_VBAR_CACHE_MISS: yOn=0, yOff=1, one B,G,R pixel.
+			band = append(band, 0x00, 0x01, byte(i), byte(i>>8), 0x5A)
+		}
+		img := newImage(width, 1, 0)
+		d := NewDecoder()
+		if err := d.Decode(composition(0, 0, nil, band, nil), width, 1, img, width*4); err != nil {
+			t.Fatalf("full ring decode: %v", err)
+		}
+		for i, p := range d.vBars {
+			if p == nil {
+				t.Fatalf("vBars page %d not allocated after full ring", i)
+			}
+		}
+		for i, p := range d.shortVBars {
+			if p == nil {
+				t.Fatalf("shortVBars page %d not allocated after full ring", i)
+			}
+		}
+		if d.vBarCursor != 0 || d.shortCursor != 0 {
+			t.Fatalf("cursors after full ring = %d, %d; want 0, 0", d.vBarCursor, d.shortCursor)
+		}
+		last := bgrPx(0xFF, 0x7F, 0x5A)
+		if got := d.vBars[vBarPageCount-1][vBarPageSize-1].rgba[0]; got != last {
+			t.Fatalf("slot 32767 = %#x, want %#x", got, last)
+		}
+		if got := d.vBars[0][0].rgba[0]; got != bgrPx(0x00, 0x00, 0x5A) {
+			t.Fatalf("slot 0 = %#x", got)
+		}
+		if got := d.shortVBars[shortVBarPageCount-1][vBarPageSize-1].rgba[0]; got != last {
+			t.Fatalf("short slot 16383 = %#x, want %#x", got, last)
+		}
+
+		savedV := d.vBars
+		savedS := d.shortVBars
+		decodeTestBands(t, d, flagCacheReset, 1, w, h,
+			testBand(0, 0, 0, 0, 0, 0, 0, testShortMiss(0, cD...)))
+		if d.vBarCursor != 1 || d.shortCursor != 1 {
+			t.Fatalf("cursors after reset = %d, %d; want 1, 1", d.vBarCursor, d.shortCursor)
+		}
+		for i := range savedV {
+			if d.vBars[i] != savedV[i] {
+				t.Fatalf("vBars page %d reallocated by reset", i)
+			}
+		}
+		for i := range savedS {
+			if d.shortVBars[i] != savedS[i] {
+				t.Fatalf("shortVBars page %d reallocated by reset", i)
+			}
+		}
+		if got := d.vBars[vBarPageCount-1][vBarPageSize-1].rgba[0]; got != last {
+			t.Errorf("slot 32767 after reset = %#x, want %#x", got, last)
+		}
+		if got := d.vBars[0][0].rgba[0]; got != px(cD) {
+			t.Errorf("slot 0 after reset = %#x, want %#x", got, px(cD))
+		}
+		if got := d.shortVBars[0][0].rgba[0]; got != px(cD) {
+			t.Errorf("short slot 0 after reset = %#x, want %#x", got, px(cD))
+		}
+
+		img = decodeTestBands(t, d, 0, 2, 1, 1,
+			testBand(0, 0, 0, 0, 0, 0, 0, testVBarHit(vBarStorageSize-1)))
+		if got := pixelAt(img, 4, 0, 0); got != [4]byte{0x5A, 0x7F, 0xFF, 0xFF} {
+			t.Errorf("post-reset hit on slot 32767 = %x", got)
+		}
+	})
+}
+
+// TestGlyphStoreWidths checks glyph writeback clipping and alpha forcing for
+// edge widths and padded strides, with non-0xFF alpha bytes in the source.
+func TestGlyphStoreWidths(t *testing.T) {
+	widths := []int{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 64}
+	const height = 3
+	for _, width := range widths {
+		t.Run(fmt.Sprintf("width=%d", width), func(t *testing.T) {
+			rowBytes := width * 4
+			stride := rowBytes + 12
+			dst := make([]byte, height*stride)
+			for i := range dst {
+				dst[i] = 0xA5
+			}
+			for y := range height {
+				for x := range width {
+					o := y*stride + x*4
+					dst[o] = byte(1 + x*3 + y)
+					dst[o+1] = byte(2 + x*5 + y)
+					dst[o+2] = byte(3 + x*7 + y)
+					dst[o+3] = byte(0x10 + (x+y*width)%0xE0) // never 0xFF
+				}
+			}
+
+			glyph := glyphEntry{rgba: make([]byte, width*height*4)}
+			for i := range glyph.rgba {
+				glyph.rgba[i] = 0xCC
+			}
+			storeGlyph(&glyph, dst, stride, width, height)
+			for y := range height {
+				for x := range width {
+					so := y*stride + x*4
+					do := y*rowBytes + x*4
+					for k := range 3 {
+						if glyph.rgba[do+k] != dst[so+k] {
+							t.Fatalf("pixel %d,%d channel %d = %#x, want %#x",
+								x, y, k, glyph.rgba[do+k], dst[so+k])
+						}
+					}
+					if glyph.rgba[do+3] != 0xFF {
+						t.Fatalf("pixel %d,%d alpha = %#x, want 0xFF", x, y, glyph.rgba[do+3])
+					}
+				}
+				for i := y*stride + rowBytes; i < (y+1)*stride; i++ {
+					if dst[i] != 0xA5 {
+						t.Fatalf("row %d padding byte %d modified: %#x", y, i, dst[i])
+					}
+				}
+			}
+
+			if width == 0 {
+				// Decode rejects zero-width surfaces; the row helper above
+				// still covers the empty-row case.
+				return
+			}
+
+			// End-to-end writeback through Decode with a padded stride and no
+			// residual/bands/subcodec layers, so source alpha stays non-0xFF.
+			dec := NewDecoder()
+			decDst := make([]byte, height*stride)
+			copy(decDst, dst)
+			before := bytes.Clone(decDst)
+			pkt := []byte{flagGlyphIndex, 0}
+			pkt = binary.LittleEndian.AppendUint16(pkt, 9)
+			pkt = binary.LittleEndian.AppendUint32(pkt, 0)
+			pkt = binary.LittleEndian.AppendUint32(pkt, 0)
+			pkt = binary.LittleEndian.AppendUint32(pkt, 0)
+			if err := dec.Decode(pkt, width, height, decDst, stride); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if !bytes.Equal(decDst, before) {
+				t.Fatal("Decode modified destination with no residual/bands/subcodec layers")
+			}
+			entry := &dec.glyphs[9]
+			if entry.count != width*height {
+				t.Fatalf("glyph count = %d, want %d", entry.count, width*height)
+			}
+			for y := range height {
+				for x := range width {
+					so := y*stride + x*4
+					do := y*rowBytes + x*4
+					for k := range 3 {
+						if entry.rgba[do+k] != decDst[so+k] {
+							t.Fatalf("decoded glyph pixel %d,%d channel %d = %#x, want %#x",
+								x, y, k, entry.rgba[do+k], decDst[so+k])
+						}
+					}
+					if entry.rgba[do+3] != 0xFF {
+						t.Fatalf("decoded glyph pixel %d,%d alpha = %#x, want 0xFF",
+							x, y, entry.rgba[do+3])
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestFlushVBarBatch8Rows verifies the 8-wide V-bar batch writer writes every
+// row (even and odd heights) with distinct per-column, per-row pixels and
+// preserves padded stride bytes outside the 8-column span.
+func TestFlushVBarBatch8Rows(t *testing.T) {
+	for _, count := range []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 52} {
+		t.Run(fmt.Sprintf("count=%d", count), func(t *testing.T) {
+			var bars [8]vBar
+			var batch [8]*vBar
+			for k := range 8 {
+				bars[k].setCount(count)
+				for y := range count {
+					bars[k].rgba[y] = uint32(0xFF000000) | uint32(k+1)<<16 | uint32(y+1)<<8 | uint32((k*31+y*17)&0xFF)
+				}
+				batch[k] = &bars[k]
+			}
+			const bx, yStart, width = 3, 2, 16
+			stride := width*4 + 12
+			height := yStart + count + 2
+			got := make([]byte, height*stride)
+			want := make([]byte, len(got))
+			for i := range got {
+				got[i] = 0xAA
+				want[i] = 0xAA
+			}
+			for y := range count {
+				rowOff := (yStart+y)*stride + bx*4
+				for k := range 8 {
+					binary.LittleEndian.PutUint32(want[rowOff+k*4:], batch[k].rgba[y])
+				}
+			}
+			flushVBarBatch(got, stride, bx, yStart, count, &batch, 8)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("flushVBarBatch mismatch for count=%d", count)
+			}
+		})
 	}
 }
 

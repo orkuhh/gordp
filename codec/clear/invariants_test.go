@@ -5,6 +5,61 @@ import (
 	"testing"
 )
 
+// Verifies that the V-bar ring sizes are powers of two and the paged
+// addressing used by the lazy storage covers each ring slot exactly once.
+func TestInvariantClearVBarRingPaging(t *testing.T) {
+	if vBarStorageSize&(vBarStorageSize-1) != 0 {
+		t.Fatalf("vBarStorageSize %d is not a power of two", vBarStorageSize)
+	}
+	if shortVBarSize&(shortVBarSize-1) != 0 {
+		t.Fatalf("shortVBarSize %d is not a power of two", shortVBarSize)
+	}
+	if vBarPageSize&(vBarPageSize-1) != 0 {
+		t.Fatalf("vBarPageSize %d is not a power of two", vBarPageSize)
+	}
+	if vBarPageCount*vBarPageSize != vBarStorageSize {
+		t.Fatalf("vBar pages %dx%d != %d", vBarPageCount, vBarPageSize, vBarStorageSize)
+	}
+	if shortVBarPageCount*vBarPageSize != shortVBarSize {
+		t.Fatalf("short V-bar pages %dx%d != %d", shortVBarPageCount, vBarPageSize, shortVBarSize)
+	}
+
+	var d Decoder
+	if len(d.vBars) != vBarPageCount {
+		t.Fatalf("vBars pages = %d, want %d", len(d.vBars), vBarPageCount)
+	}
+	if len(d.shortVBars) != shortVBarPageCount {
+		t.Fatalf("shortVBars pages = %d, want %d", len(d.shortVBars), shortVBarPageCount)
+	}
+
+	seen := make([]bool, vBarStorageSize)
+	for idx := range vBarStorageSize {
+		page := idx >> vBarPageShift
+		slot := idx & vBarPageMask
+		if page < 0 || page >= vBarPageCount || slot < 0 || slot >= vBarPageSize {
+			t.Fatalf("slice idx %d -> page %d slot %d out of range", idx, page, slot)
+		}
+		flat := page*vBarPageSize + slot
+		if flat != idx || seen[flat] {
+			t.Fatalf("slice idx %d maps to flat %d (duplicate=%v)", idx, flat, seen[flat])
+		}
+		seen[flat] = true
+	}
+	for idx := range shortVBarSize {
+		page := idx >> vBarPageShift
+		slot := idx & vBarPageMask
+		if page < 0 || page >= shortVBarPageCount || slot < 0 || slot >= vBarPageSize {
+			t.Fatalf("slice short idx %d -> page %d slot %d out of range", idx, page, slot)
+		}
+	}
+	if got := (vBarStorageSize - 1) >> vBarPageShift; got != vBarPageCount-1 {
+		t.Fatalf("last vBar page = %d, want %d", got, vBarPageCount-1)
+	}
+	if got := (shortVBarSize - 1) >> vBarPageShift; got != shortVBarPageCount-1 {
+		t.Fatalf("last short V-bar page = %d, want %d", got, shortVBarPageCount-1)
+	}
+}
+
 // log2Floor returns floor(log2(n)) for 0 < n < 256, and 0 for n = 0.
 func log2Floor(n int) int {
 	if n <= 1 {
